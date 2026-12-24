@@ -26,7 +26,7 @@ use chrylux_policy::{DenyReason, FeatureId, Verdict, evaluate};
 use chrylux_transport::{Transport, TransportError};
 
 /// Software ID a device handle puts into its requests to recognize its own
-/// replies, until a request times out.
+/// replies, until a request stays without a reply.
 pub const SOFTWARE_ID: u8 = 0x0D;
 
 /// Lowest software ID a device handle uses. 0 marks events, and 1 is the ID
@@ -36,7 +36,8 @@ const FIRST_SOFTWARE_ID: u8 = 0x02;
 /// Highest software ID. The field is four bits wide.
 const LAST_SOFTWARE_ID: u8 = 0x0F;
 
-/// The software ID to continue with after a request timed out.
+/// The software ID to continue with after a request went out and its reply
+/// was not seen.
 const fn next_software_id(current: u8) -> u8 {
     if current >= LAST_SOFTWARE_ID || current < FIRST_SOFTWARE_ID {
         FIRST_SOFTWARE_ID
@@ -340,9 +341,9 @@ impl<T: Transport> Device<T> {
     /// the same device, and replies that `belongs` turns down are skipped
     /// until the timeout runs out.
     ///
-    /// After a timeout the reply may still arrive. The handle then continues
-    /// with another software ID, so that the late reply cannot be taken for
-    /// the reply to a later request.
+    /// After a timeout or a failed read the reply may still arrive. The
+    /// handle then continues with another software ID, so that the late
+    /// reply cannot be taken for the reply to a later request.
     fn exchange(
         &mut self,
         feature_index: u8,
@@ -364,13 +365,18 @@ impl<T: Transport> Device<T> {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let report = if remaining.is_zero() {
-                None
+                Ok(None)
             } else {
-                self.transport.read_report(remaining)?
+                self.transport.read_report(remaining)
             };
-            let Some(bytes) = report else {
-                self.software_id = next_software_id(self.software_id);
-                return Err(DeviceError::Timeout);
+            let bytes = match report {
+                Ok(Some(bytes)) => bytes,
+                unanswered => {
+                    self.software_id = next_software_id(self.software_id);
+                    return Err(unanswered
+                        .err()
+                        .map_or(DeviceError::Timeout, DeviceError::Transport));
+                }
             };
             let Ok(frame) = Frame::parse(&bytes) else {
                 continue;
@@ -476,6 +482,33 @@ mod tests {
         assert_eq!(device.name(), Err(DeviceError::Timeout));
 
         // Its answer arrives late, ahead of the answers to the next requests.
+        let next_id = next_software_id(SOFTWARE_ID);
+        let transport = &mut *device.transport;
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x03, 0, 0]));
+        transport.queue_report(reply_to(next_id, 0, ROOT_GET_FEATURE, &[0x01, 0, 2]));
+        transport.queue_report(reply_to(next_id, 0x01, FEATURE_SET_GET_COUNT, &[7]));
+
+        let count = device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+
+        assert_eq!(count.params().first(), Some(&7));
+        assert_eq!(
+            device.transport().written().last(),
+            Some(&reply_to(next_id, 0x01, FEATURE_SET_GET_COUNT, &[]))
+        );
+    }
+
+    #[test]
+    fn late_reply_after_a_failed_read_is_not_taken_for_the_next_request() {
+        let mut transport = MockTransport::new();
+        let failure = TransportError::Io("read failed".to_owned());
+        transport.queue_read_error(failure.clone());
+        let mut device = device(&mut transport);
+
+        // The lookup of the device name feature is sent, then reading fails.
+        assert_eq!(device.name(), Err(DeviceError::Transport(failure)));
+
         let next_id = next_software_id(SOFTWARE_ID);
         let transport = &mut *device.transport;
         transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x03, 0, 0]));

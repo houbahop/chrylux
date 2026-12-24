@@ -38,6 +38,16 @@ enum Token<'a> {
     Long,
 }
 
+/// Where the usage page of a usage comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageSource {
+    /// A four byte usage names its usage page itself.
+    Own(u16),
+    /// A shorter usage takes the global usage page. This is the page that
+    /// was in effect when the usage was declared.
+    Global(Option<u16>),
+}
+
 /// The descriptor ends in the middle of an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Truncated;
@@ -154,6 +164,11 @@ fn remember(ids: &mut Vec<u8>, id: Option<u8>) {
 /// it is truncated, unbalanced, uses long items, or a top-level collection
 /// is not preceded by exactly one plain usage. Global state saved with Push
 /// and restored with Pop is followed.
+///
+/// The HID specification joins a usage with the usage page that is in effect
+/// at the following main item. Some parsers use the page that was in effect
+/// at the usage instead. A top-level collection where the two differ is not
+/// classified.
 pub fn top_level_usage_pages(descriptor: &[u8]) -> Option<Vec<u16>> {
     let mut pages = Vec::new();
     let mut depth: usize = 0;
@@ -164,7 +179,7 @@ pub fn top_level_usage_pages(descriptor: &[u8]) -> Option<Vec<u16>> {
 
     // Local state, valid until the next main item.
     let mut usages: usize = 0;
-    let mut usage_page: Option<u16> = None;
+    let mut source: Option<UsageSource> = None;
     let mut ambiguous = false;
 
     for token in (Items { rest: descriptor }) {
@@ -187,11 +202,11 @@ pub fn top_level_usage_pages(descriptor: &[u8]) -> Option<Vec<u16>> {
                 }
                 usages += 1;
                 // A four byte usage carries its own usage page in the high half.
-                usage_page = if data.len() == 4 {
-                    Some(u16::try_from(value(data) >> 16).ok()?)
+                source = Some(if data.len() == 4 {
+                    UsageSource::Own(u16::try_from(value(data) >> 16).ok()?)
                 } else {
-                    None
-                };
+                    UsageSource::Global(page)
+                });
             }
             USAGE_MINIMUM | USAGE_MAXIMUM | DELIMITER => ambiguous = true,
             COLLECTION => {
@@ -199,7 +214,11 @@ pub fn top_level_usage_pages(descriptor: &[u8]) -> Option<Vec<u16>> {
                     if ambiguous || usages != 1 {
                         return None;
                     }
-                    pages.push(usage_page.or(page)?);
+                    pages.push(match source? {
+                        UsageSource::Own(own) => own,
+                        UsageSource::Global(at_usage) if at_usage == page => page?,
+                        UsageSource::Global(_) => return None,
+                    });
                 }
                 depth += 1;
             }
@@ -210,7 +229,7 @@ pub fn top_level_usage_pages(descriptor: &[u8]) -> Option<Vec<u16>> {
         if kind & TYPE_MASK == 0 {
             // Main items consume the local state.
             usages = 0;
-            usage_page = None;
+            source = None;
             ambiguous = false;
         }
     }
@@ -419,6 +438,30 @@ mod tests {
             Some(vec![0xFF43, 0x0001])
         );
         assert!(!is_vendor_only(PUSH_POP_KEYBOARD));
+    }
+
+    #[test]
+    fn usage_page_changed_between_usage_and_collection_is_not_classified() {
+        // Keyboard usage, then a vendor usage page, then the collection.
+        let keyboard_first = [0x05, 0x01, 0x09, 0x06, 0x06, 0x00, 0xFF, 0xA1, 0x01, 0xC0];
+        assert_eq!(top_level_usage_pages(&keyboard_first), None);
+        assert!(!is_vendor_only(&keyboard_first));
+
+        // Vendor usage, then the Generic Desktop page, then the collection.
+        let vendor_first = [0x06, 0x00, 0xFF, 0x09, 0x06, 0x05, 0x01, 0xA1, 0x01, 0xC0];
+        assert_eq!(top_level_usage_pages(&vendor_first), None);
+
+        // The page is restored by Pop between the usage and the collection.
+        let popped = [
+            0x05, 0x01, 0xA4, 0x06, 0x00, 0xFF, 0x09, 0x06, 0xB4, 0xA1, 0x01, 0xC0,
+        ];
+        assert_eq!(top_level_usage_pages(&popped), None);
+
+        // Declaring the same page again changes nothing.
+        let repeated = [
+            0x06, 0x00, 0xFF, 0x09, 0x01, 0x06, 0x00, 0xFF, 0xA1, 0x01, 0xC0,
+        ];
+        assert_eq!(top_level_usage_pages(&repeated), Some(vec![0xFF00]));
     }
 
     #[test]

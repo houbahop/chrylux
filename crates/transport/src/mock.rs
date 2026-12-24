@@ -11,7 +11,7 @@ use crate::{Transport, TransportError};
 #[derive(Debug, Default)]
 pub struct MockTransport {
     written: Vec<Vec<u8>>,
-    incoming: VecDeque<Vec<u8>>,
+    incoming: VecDeque<Result<Vec<u8>, TransportError>>,
     disconnected: bool,
 }
 
@@ -23,7 +23,13 @@ impl MockTransport {
 
     /// Queues a report that a later [`Transport::read_report`] returns.
     pub fn queue_report(&mut self, report: impl Into<Vec<u8>>) {
-        self.incoming.push_back(report.into());
+        self.incoming.push_back(Ok(report.into()));
+    }
+
+    /// Queues a failure that a later [`Transport::read_report`] returns
+    /// instead of a report.
+    pub fn queue_read_error(&mut self, error: TransportError) {
+        self.incoming.push_back(Err(error));
     }
 
     /// Reports written so far, oldest first.
@@ -50,7 +56,7 @@ impl Transport for MockTransport {
         if self.disconnected {
             return Err(TransportError::Disconnected);
         }
-        Ok(self.incoming.pop_front())
+        self.incoming.pop_front().transpose()
     }
 }
 
@@ -73,6 +79,19 @@ mod tests {
         assert_eq!(transport.read_report(TIMEOUT).unwrap(), Some(vec![1, 2]));
         assert_eq!(transport.read_report(TIMEOUT).unwrap(), Some(vec![3]));
         assert_eq!(transport.read_report(TIMEOUT).unwrap(), None);
+    }
+
+    #[test]
+    fn queued_read_error_is_returned_once() {
+        let mut transport = MockTransport::new();
+        transport.queue_read_error(TransportError::Io("failed".to_owned()));
+        transport.queue_report([1u8]);
+
+        assert_eq!(
+            transport.read_report(TIMEOUT),
+            Err(TransportError::Io("failed".to_owned()))
+        );
+        assert_eq!(transport.read_report(TIMEOUT).unwrap(), Some(vec![1]));
     }
 
     #[test]
