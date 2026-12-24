@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Scripted transport for tests.
+
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use crate::{Transport, TransportError};
+
+/// A transport that records what is written and replays queued reports.
+#[derive(Debug, Default)]
+pub struct MockTransport {
+    written: Vec<Vec<u8>>,
+    incoming: VecDeque<Vec<u8>>,
+    disconnected: bool,
+}
+
+impl MockTransport {
+    /// Creates a connected mock with nothing queued.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queues a report that a later [`Transport::read_report`] returns.
+    pub fn queue_report(&mut self, report: impl Into<Vec<u8>>) {
+        self.incoming.push_back(report.into());
+    }
+
+    /// Reports written so far, oldest first.
+    pub fn written(&self) -> &[Vec<u8>] {
+        &self.written
+    }
+
+    /// Makes every later call fail with [`TransportError::Disconnected`].
+    pub fn disconnect(&mut self) {
+        self.disconnected = true;
+    }
+}
+
+impl Transport for MockTransport {
+    fn write_report(&mut self, report: &[u8]) -> Result<(), TransportError> {
+        if self.disconnected {
+            return Err(TransportError::Disconnected);
+        }
+        self.written.push(report.to_vec());
+        Ok(())
+    }
+
+    fn read_report(&mut self, _timeout: Duration) -> Result<Option<Vec<u8>>, TransportError> {
+        if self.disconnected {
+            return Err(TransportError::Disconnected);
+        }
+        Ok(self.incoming.pop_front())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrylux_hidpp::{DEVICE_INDEX_DIRECT, Frame, ReportKind};
+
+    const TIMEOUT: Duration = Duration::from_millis(10);
+
+    #[test]
+    fn records_writes_and_replays_reports_in_order() {
+        let mut transport = MockTransport::new();
+        transport.queue_report([1u8, 2]);
+        transport.queue_report(vec![3u8]);
+
+        transport.write_report(&[9, 8, 7]).unwrap();
+
+        assert_eq!(transport.written(), &[vec![9u8, 8, 7]]);
+        assert_eq!(transport.read_report(TIMEOUT).unwrap(), Some(vec![1, 2]));
+        assert_eq!(transport.read_report(TIMEOUT).unwrap(), Some(vec![3]));
+        assert_eq!(transport.read_report(TIMEOUT).unwrap(), None);
+    }
+
+    #[test]
+    fn disconnect_fails_reads_and_writes() {
+        let mut transport = MockTransport::new();
+        transport.queue_report([1u8]);
+        transport.disconnect();
+
+        assert_eq!(
+            transport.write_report(&[0]),
+            Err(TransportError::Disconnected)
+        );
+        assert_eq!(
+            transport.read_report(TIMEOUT),
+            Err(TransportError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn hidpp_request_and_reply_pass_through() {
+        let mut transport = MockTransport::new();
+        let request = Frame::request(
+            ReportKind::Long,
+            DEVICE_INDEX_DIRECT,
+            0x00,
+            0x0,
+            0x0A,
+            &[0x80, 0x81],
+        )
+        .unwrap();
+        let mut reply = vec![0x11, 0xFF, 0x00, 0x0A, 0x09, 0x00, 0x02];
+        reply.resize(20, 0);
+        transport.queue_report(reply);
+
+        transport.write_report(&request.to_bytes()).unwrap();
+        let received = transport.read_report(TIMEOUT).unwrap().unwrap();
+        let frame = Frame::parse(&received).unwrap();
+
+        assert_eq!(transport.written(), &[request.to_bytes()]);
+        assert!(frame.is_reply_to(&request));
+        assert_eq!(frame.params().first(), Some(&0x09));
+    }
+}

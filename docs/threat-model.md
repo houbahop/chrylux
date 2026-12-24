@@ -1,0 +1,76 @@
+# Threat model and security requirements
+
+Status: draft, without independent review. Update it whenever a feature adds a new way to reach the device.
+
+## Changelog
+
+- 2026-12-24: new.
+
+## What Chrylux protects
+
+- **The device.** Its firmware, its stored configuration, its pairing with a receiver and the keys it sends to the computer.
+- **The computer.** Chrylux must not become a way to run code, read files or reach the network.
+- **The user's trust.** What the application shows must match what it sends to the device.
+
+## Why a lighting tool is a security topic
+
+HID++ is one protocol for everything a device can do. The same channel that sets a key color can also start a firmware update, pair a new device to a receiver, move the keyboard to another host, or store macros that type keystrokes on their own. A keyboard that types by itself can run commands on any computer it is plugged into. Chrylux therefore treats "can talk HID++" as a privileged capability and narrows it as far as possible.
+
+## Trust boundaries
+
+1. **User interface to Rust core.** A user interface is the least trusted part. It may be affected by a bug or by a compromised dependency.
+2. **Files to Rust core.** Configuration files can come from other people.
+3. **Device to Rust core.** Replies come from firmware Chrylux does not control, possibly from a counterfeit or malicious device.
+4. **Build and release.** Dependencies, CI and release artifacts.
+
+## Threats and requirements
+
+### A compromised user interface tries to misuse the device
+
+- A user interface must not be able to send HID data. It may only call typed commands, and the Rust core must validate every argument.
+- Every HID++ request must pass a default-deny allowlist of feature IDs and function IDs. Anything not listed is refused, known or unknown.
+- Firmware update, host switching, manufacturing and hidden features are refused. HID++ 1.0 register access, which covers receiver pairing, is refused completely.
+- A web view must have no shell, file system or network permissions, must load no remote content and must run under a strict content security policy.
+
+### A file carries something harmful
+
+- Files read by Chrylux must be plain data with a strict schema and size limits. Unknown fields are rejected.
+- There is no scripting, plugin or "run a program" feature.
+- There is no macro or key remapping feature. The HID++ features behind them are refused by the allowlist.
+
+### A device sends malformed or hostile data
+
+- All parsing must be bounds checked and must not be able to panic.
+- Reports with an unexpected length are rejected, not padded or truncated.
+- Reads from a device must have timeouts.
+
+### Chrylux gets more rights than it needs
+
+- No administrator rights, no driver, no background service, no listening socket.
+- On Linux, device access must come from a udev rule limited to the supported product IDs and to the logged-in user (`uaccess`), not from world-writable device nodes.
+- No network access: no telemetry and no automatic updates.
+
+### The supply chain is compromised
+
+- Few dependencies, lockfiles committed, crates only from crates.io.
+- CI runs with read-only permissions and without secrets, and third-party actions are pinned to a commit.
+- `cargo-deny` checks advisories, licenses and sources on every change.
+- Release artifacts must be signed. Any update mechanism must verify signatures.
+
+## Enforced in this repository
+
+- `crates/policy` implements the allowlist. A test walks the whole feature ID range and confirms that nothing outside the list is allowed.
+- In `crates/hidpp` and `crates/policy`, indexing, `unwrap`, `expect` and `panic!` are compile errors outside tests. `unsafe` is forbidden in the whole workspace.
+- The frame parser in `crates/hidpp` rejects every report whose length does not match its report ID, and is tested against every report length and report ID.
+- The CI and `cargo-deny` rules above are in `.github/workflows/ci.yml` and `deny.toml`.
+
+## Known limits
+
+- **Other local software.** Any program running as the same user can open the device and send HID++ itself. Chrylux can avoid adding attack surface. It cannot shield the device from other software on the computer.
+- **Firmware.** Chrylux cannot fix flaws in the device or receiver firmware, or in the radio link.
+- **Undocumented protocol.** The lighting features are known from community reverse engineering, not from an official specification. A function assumed to be harmless could behave differently on some firmware. Each feature must be tested on real hardware before it is allowlisted.
+- **Lighting is persistent on some devices.** A lighting change may be stored in the device. That is accepted, because it affects appearance only.
+
+## Not provided
+
+Chrylux has no macros, key remapping, onboard profile writes, firmware updates, receiver pairing or automatic updates.
