@@ -94,7 +94,7 @@ fn run() -> Result<bool, TransportError> {
     for interface in enumerator.interfaces() {
         if interface.shares_input_node {
             println!(
-                "{}: not opened, its vendor collection shares a device node with keyboard, mouse or other input collections\n",
+                "{}: not opened. Its device node also carries keyboard, mouse or other non-vendor collections, or that could not be ruled out.\n",
                 describe(&interface)
             );
         }

@@ -25,8 +25,25 @@ use chrylux_hidpp::{ErrorReply, Frame, FrameError, Hidpp20Error, ReportKind};
 use chrylux_policy::{DenyReason, FeatureId, Verdict, evaluate};
 use chrylux_transport::{Transport, TransportError};
 
-/// Software ID Chrylux puts into its requests to recognize its own replies.
+/// Software ID a device handle puts into its requests to recognize its own
+/// replies, until a request times out.
 pub const SOFTWARE_ID: u8 = 0x0D;
+
+/// Lowest software ID a device handle uses. 0 marks events, and 1 is the ID
+/// of the Linux kernel driver.
+const FIRST_SOFTWARE_ID: u8 = 0x02;
+
+/// Highest software ID. The field is four bits wide.
+const LAST_SOFTWARE_ID: u8 = 0x0F;
+
+/// The software ID to continue with after a request timed out.
+const fn next_software_id(current: u8) -> u8 {
+    if current >= LAST_SOFTWARE_ID || current < FIRST_SOFTWARE_ID {
+        FIRST_SOFTWARE_ID
+    } else {
+        current + 1
+    }
+}
 
 /// How long a device gets to answer one request.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -167,6 +184,8 @@ pub struct Device<T> {
     device_index: u8,
     kind: ReportKind,
     timeout: Duration,
+    /// Software ID of the next request.
+    software_id: u8,
     ping_data: u8,
     /// Feature index per feature ID, as resolved through the root feature.
     indexes: BTreeMap<FeatureId, u8>,
@@ -180,6 +199,7 @@ impl<T: Transport> Device<T> {
             device_index,
             kind,
             timeout: DEFAULT_TIMEOUT,
+            software_id: SOFTWARE_ID,
             ping_data: 0,
             indexes: BTreeMap::new(),
         }
@@ -213,16 +233,22 @@ impl<T: Transport> Device<T> {
     ) -> Result<Frame, DeviceError> {
         check(feature, function)?;
         let index = self.feature_index(feature)?;
-        self.exchange(index, function, params)
+        self.exchange(index, function, params, |_| true)
     }
 
     /// Asks the device for its HID++ protocol version.
+    ///
+    /// Every ping carries a different byte that the device echoes. A reply
+    /// with another echo belongs to an earlier ping and is skipped.
     pub fn protocol_version(&mut self) -> Result<ProtocolVersion, DeviceError> {
         self.ping_data = self.ping_data.wrapping_add(1);
         let ping_data = self.ping_data;
-        let reply = self.call(ROOT, ROOT_PING, &[0, 0, ping_data])?;
+        check(ROOT, ROOT_PING)?;
+        let reply = self.exchange(0, ROOT_PING, &[0, 0, ping_data], |reply| {
+            reply.params().get(2) == Some(&ping_data)
+        })?;
         match reply.params() {
-            [major, minor, echo, ..] if *echo == ping_data => Ok(ProtocolVersion {
+            [major, minor, ..] => Ok(ProtocolVersion {
                 major: *major,
                 minor: *minor,
             }),
@@ -297,7 +323,7 @@ impl<T: Transport> Device<T> {
         }
 
         check(ROOT, ROOT_GET_FEATURE)?;
-        let reply = self.exchange(0, ROOT_GET_FEATURE, &feature.0.to_be_bytes())?;
+        let reply = self.exchange(0, ROOT_GET_FEATURE, &feature.0.to_be_bytes(), |_| true)?;
         match reply.params().first().copied() {
             Some(0) => Err(DeviceError::FeatureNotSupported(feature)),
             Some(index) => {
@@ -310,20 +336,26 @@ impl<T: Transport> Device<T> {
 
     /// Writes one request and waits for the reply that belongs to it.
     ///
-    /// Reports that do not parse, events, and replies meant for other
-    /// software on the same device are skipped until the timeout runs out.
+    /// Reports that do not parse, events, replies meant for other software on
+    /// the same device, and replies that `belongs` turns down are skipped
+    /// until the timeout runs out.
+    ///
+    /// After a timeout the reply may still arrive. The handle then continues
+    /// with another software ID, so that the late reply cannot be taken for
+    /// the reply to a later request.
     fn exchange(
         &mut self,
         feature_index: u8,
         function: u8,
         params: &[u8],
+        belongs: impl Fn(&Frame) -> bool,
     ) -> Result<Frame, DeviceError> {
         let request = Frame::request(
             self.kind,
             self.device_index,
             feature_index,
             function,
-            SOFTWARE_ID,
+            self.software_id,
             params,
         )?;
         self.transport.write_report(&request.to_bytes())?;
@@ -331,10 +363,13 @@ impl<T: Transport> Device<T> {
         let deadline = Instant::now() + self.timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(DeviceError::Timeout);
-            }
-            let Some(bytes) = self.transport.read_report(remaining)? else {
+            let report = if remaining.is_zero() {
+                None
+            } else {
+                self.transport.read_report(remaining)?
+            };
+            let Some(bytes) = report else {
+                self.software_id = next_software_id(self.software_id);
                 return Err(DeviceError::Timeout);
             };
             let Ok(frame) = Frame::parse(&bytes) else {
@@ -343,11 +378,12 @@ impl<T: Transport> Device<T> {
             if !frame.is_reply_to(&request) {
                 continue;
             }
-            return match frame.error() {
-                Some(ErrorReply::Hidpp20 { code, .. }) => Err(DeviceError::Hidpp20(code)),
-                Some(ErrorReply::Hidpp10 { code, .. }) => Err(DeviceError::Hidpp10(code)),
-                None => Ok(frame),
-            };
+            match frame.error() {
+                Some(ErrorReply::Hidpp20 { code, .. }) => return Err(DeviceError::Hidpp20(code)),
+                Some(ErrorReply::Hidpp10 { code, .. }) => return Err(DeviceError::Hidpp10(code)),
+                None if belongs(&frame) => return Ok(frame),
+                None => {}
+            }
         }
     }
 }
@@ -374,18 +410,23 @@ mod tests {
         Device::new(transport, DEVICE_INDEX, ReportKind::Long)
     }
 
-    /// A long reply from the device under test, as Chrylux's software ID expects it.
-    fn reply(feature_index: u8, function: u8, params: &[u8]) -> Vec<u8> {
+    /// A long reply from the device under test to a request with `software_id`.
+    fn reply_to(software_id: u8, feature_index: u8, function: u8, params: &[u8]) -> Vec<u8> {
         Frame::request(
             ReportKind::Long,
             DEVICE_INDEX,
             feature_index,
             function,
-            SOFTWARE_ID,
+            software_id,
             params,
         )
         .unwrap()
         .to_bytes()
+    }
+
+    /// A long reply to a request with the software ID a new handle starts with.
+    fn reply(feature_index: u8, function: u8, params: &[u8]) -> Vec<u8> {
+        reply_to(SOFTWARE_ID, feature_index, function, params)
     }
 
     fn request(feature_index: u8, function: u8, params: &[u8]) -> Vec<u8> {
@@ -404,14 +445,93 @@ mod tests {
     }
 
     #[test]
-    fn ping_with_a_wrong_echo_is_rejected() {
+    fn ping_reply_with_another_echo_is_skipped() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_PING, &[9, 9, 0x77]));
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+
+        assert_eq!(
+            device(&mut transport).protocol_version(),
+            Ok(ProtocolVersion { major: 4, minor: 2 })
+        );
+    }
+
+    #[test]
+    fn ping_reply_with_a_wrong_echo_alone_is_a_timeout() {
         let mut transport = MockTransport::new();
         transport.queue_report(reply(0, ROOT_PING, &[4, 2, 0x77]));
 
         assert_eq!(
             device(&mut transport).protocol_version(),
-            Err(DeviceError::MalformedReply)
+            Err(DeviceError::Timeout)
         );
+    }
+
+    #[test]
+    fn late_reply_to_a_timed_out_request_is_not_taken_for_the_next_one() {
+        let mut transport = MockTransport::new();
+        let mut device = device(&mut transport);
+
+        // The lookup of the device name feature gets no answer in time.
+        assert_eq!(device.name(), Err(DeviceError::Timeout));
+
+        // Its answer arrives late, ahead of the answers to the next requests.
+        let next_id = next_software_id(SOFTWARE_ID);
+        let transport = &mut *device.transport;
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x03, 0, 0]));
+        transport.queue_report(reply_to(next_id, 0, ROOT_GET_FEATURE, &[0x01, 0, 2]));
+        transport.queue_report(reply_to(next_id, 0x01, FEATURE_SET_GET_COUNT, &[7]));
+
+        let count = device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+
+        assert_eq!(count.params().first(), Some(&7));
+        assert_eq!(
+            device.transport().written().last(),
+            Some(&reply_to(next_id, 0x01, FEATURE_SET_GET_COUNT, &[]))
+        );
+    }
+
+    #[test]
+    fn software_id_changes_after_every_timeout_and_avoids_reserved_ids() {
+        let mut transport = MockTransport::new();
+        let mut device = device(&mut transport);
+
+        let mut seen = Vec::new();
+        for _ in 0..14 {
+            assert_eq!(device.protocol_version(), Err(DeviceError::Timeout));
+            seen.push(device.software_id);
+        }
+
+        let mut distinct = seen.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 14);
+        assert!(seen.iter().all(|id| (0x02..=0x0F).contains(id)));
+        assert_eq!(seen.last(), Some(&SOFTWARE_ID));
+
+        let used: Vec<u8> = device
+            .transport()
+            .written()
+            .iter()
+            .map(|request| request[3] & 0x0F)
+            .collect();
+        assert_eq!(used.first(), Some(&SOFTWARE_ID));
+        assert_eq!(used.get(1), Some(&next_software_id(SOFTWARE_ID)));
+    }
+
+    #[test]
+    fn software_id_stays_the_same_without_a_timeout() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 2]));
+
+        let mut device = device(&mut transport);
+        device.protocol_version().unwrap();
+        device.protocol_version().unwrap();
+
+        assert_eq!(device.software_id, SOFTWARE_ID);
     }
 
     #[test]

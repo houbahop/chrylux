@@ -62,10 +62,10 @@ HID++ is one protocol for everything a device can do. The same channel that sets
 
 - `crates/policy` implements the allowlist. A test walks the whole feature ID range and confirms that nothing outside the list is allowed.
 - `crates/device` is the only code that turns a request into bytes for a device. It checks the allowlist before it writes, and a test confirms that a refused request sends nothing.
-- `crates/transport` opens only vendor-defined collections of devices with the Logitech vendor ID. It never opens the keyboard or mouse collections that carry what the user types. On Linux, where one device node delivers every report of its interface, a node that carries a vendor collection next to any non-vendor collection is not opened at all.
+- `crates/transport` opens only vendor-defined collections of devices with the Logitech vendor ID. It never opens the keyboard or mouse collections that carry what the user types. On Linux, where one device node delivers every report of its interface, a node that carries a vendor collection next to any non-vendor collection is not opened at all. This is decided from the node's report descriptor, which is read without opening the node. A descriptor that cannot be classified with certainty counts as shared.
 - In the library crates, indexing, `unwrap`, `expect` and `panic!` are compile errors outside tests. `unsafe` is forbidden in the whole workspace.
-- The frame parser in `crates/hidpp` rejects every report whose length does not match its report ID, and is tested against every report length and report ID. Windows pads reports with zeros to the longest report of a collection. That padding is removed on Windows only, and only if it is all zeros.
-- Requests to a device time out, and reports that are not the expected reply are skipped.
+- The frame parser in `crates/hidpp` rejects every report whose length does not match its report ID, and is tested against every report length and report ID. Windows pads reports with zeros to the longest report of a collection. That padding is removed on Windows only, and only if it is all zeros. Reports are read into a buffer longer than any report the operating system delivers, so a report is never cut down to a valid length.
+- Requests to a device time out, and reports that are not the expected reply are skipped. After a timeout the following requests carry another software ID, so a late reply is not taken for the reply to a later request.
 - Text that comes from a device, such as its name, has control characters removed before it is shown.
 - `hidapi` is built with its pure Rust backends for Windows and Linux, so no C code is compiled or linked.
 - The CI and `cargo-deny` rules above are in `.github/workflows/ci.yml` and `deny.toml`.

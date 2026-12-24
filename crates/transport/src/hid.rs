@@ -14,17 +14,19 @@
 //!
 //! Because a Linux device node delivers every report of its interface, a
 //! node that carries a vendor collection next to a keyboard, mouse or any
-//! other non-vendor collection is not opened at all.
+//! other non-vendor collection is not opened at all. That is decided from the
+//! node's report descriptor, read without opening the node, and a descriptor
+//! that cannot be classified with certainty counts as shared.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fmt;
 use std::time::{Duration, Instant};
 
 use chrylux_hidpp::ReportKind;
 use hidapi::{HidApi, HidDevice, HidError, MAX_REPORT_DESCRIPTOR_SIZE};
 
-use crate::descriptor::report_ids;
+use crate::descriptor::{is_vendor_only, report_ids};
 use crate::{Transport, TransportError};
 
 /// USB vendor ID of Logitech.
@@ -36,8 +38,10 @@ const VENDOR_USAGE_PAGE_START: u16 = 0xFF00;
 /// Longest time one collection is polled before the next one gets its turn.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Large enough for the longest HID++ report.
-const READ_BUFFER_LEN: usize = 64;
+/// Longer than any report the operating system delivers, so that a read
+/// never cuts a report short. Windows counts the length of an input report in
+/// 16 bits.
+const READ_BUFFER_LEN: usize = 1 << 16;
 
 fn io_error(error: HidError) -> TransportError {
     TransportError::Io(error.to_string())
@@ -53,7 +57,8 @@ pub struct HidInterface {
     /// USB interface number, or -1 if the operating system does not report one.
     pub interface_number: i32,
     /// A vendor collection was left out because its device node also carries
-    /// non-vendor collections, such as a keyboard or a mouse.
+    /// non-vendor collections, such as a keyboard or a mouse, or because that
+    /// could not be ruled out.
     pub shares_input_node: bool,
     paths: Vec<CString>,
 }
@@ -97,13 +102,15 @@ impl HidEnumerator {
                 path: info.path().to_owned(),
             })
             .collect();
-        group_interfaces(&entries)
+        group_interfaces(&entries, node_is_vendor_only)
     }
 
     /// Opens the collections of `interface` that declare a HID++ report ID.
     ///
-    /// Returns `Ok(None)` if the interface does not carry HID++ at all, or if
-    /// none of its collections may be opened.
+    /// A collection is kept only if the descriptor of the opened device shows
+    /// vendor-defined collections and nothing else. Returns `Ok(None)` if the
+    /// interface does not carry HID++ at all, or if none of its collections
+    /// may be used.
     pub fn open(&self, interface: &HidInterface) -> Result<Option<HidTransport>, TransportError> {
         let mut collections = Vec::new();
 
@@ -113,14 +120,22 @@ impl HidEnumerator {
             let len = device
                 .get_report_descriptor(&mut descriptor)
                 .map_err(io_error)?;
-            let hidpp_ids: Vec<u8> = report_ids(descriptor.get(..len).unwrap_or(&[]))
-                .into_iter()
-                .filter(|id| ReportKind::from_report_id(*id).is_some())
-                .collect();
-            if !hidpp_ids.is_empty() {
+            let descriptor = descriptor.get(..len).unwrap_or(&[]);
+            if !is_vendor_only(descriptor) {
+                // Dropping the device closes it again.
+                continue;
+            }
+
+            let mut ids = report_ids(descriptor);
+            ids.input
+                .retain(|id| ReportKind::from_report_id(*id).is_some());
+            ids.output
+                .retain(|id| ReportKind::from_report_id(*id).is_some());
+            if !ids.input.is_empty() || !ids.output.is_empty() {
                 collections.push(Collection {
                     device,
-                    report_ids: hidpp_ids,
+                    input_ids: ids.input,
+                    output_ids: ids.output,
                 });
             }
         }
@@ -131,22 +146,60 @@ impl HidEnumerator {
             Ok(Some(HidTransport {
                 collections,
                 next: 0,
+                buffer: vec![0u8; READ_BUFFER_LEN],
             }))
         }
     }
 }
 
+/// Whether the device node at `path` carries vendor-defined collections only.
+///
+/// The enumeration cannot be relied on for this on Linux, so the descriptor
+/// the kernel publishes for the node is read. The node itself is not opened.
+#[cfg(target_os = "linux")]
+fn node_is_vendor_only(path: &CStr) -> bool {
+    path.to_str()
+        .ok()
+        .and_then(sysfs_descriptor_path)
+        .and_then(|sysfs| std::fs::read(sysfs).ok())
+        .is_some_and(|descriptor| is_vendor_only(&descriptor))
+}
+
+/// Whether the device at `path` carries vendor-defined collections only.
+///
+/// Outside Linux every top-level collection is its own device and the
+/// enumeration reports its usage page directly.
+#[cfg(not(target_os = "linux"))]
+fn node_is_vendor_only(_path: &CStr) -> bool {
+    true
+}
+
+/// Where the kernel publishes the report descriptor of a `hidraw` node.
+///
+/// Returns `None` for anything that is not exactly `/dev/hidraw<number>`.
+#[cfg(any(target_os = "linux", test))]
+fn sysfs_descriptor_path(node: &str) -> Option<std::path::PathBuf> {
+    let name = node.strip_prefix("/dev/")?;
+    let number = name.strip_prefix("hidraw")?;
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("/sys/class/hidraw/{name}/device/report_descriptor").into())
+}
+
 /// Groups collections into interfaces of one physical device each.
 ///
-/// A device node that carries both vendor and non-vendor collections is left
-/// out, and the interface is marked with `shares_input_node`.
-fn group_interfaces(entries: &[Entry]) -> Vec<HidInterface> {
+/// A device node is left out, and its interface marked with
+/// `shares_input_node`, if the enumeration lists a non-vendor collection for
+/// it or if `vendor_only` does not confirm it.
+fn group_interfaces(entries: &[Entry], vendor_only: impl Fn(&CStr) -> bool) -> Vec<HidInterface> {
     let shared_nodes: BTreeSet<&CString> = entries
         .iter()
         .filter(|entry| entry.usage_page < VENDOR_USAGE_PAGE_START)
         .map(|entry| &entry.path)
         .collect();
 
+    let mut confirmed: BTreeMap<&CString, bool> = BTreeMap::new();
     let mut groups: BTreeMap<(u16, i32, String), HidInterface> = BTreeMap::new();
     for entry in entries {
         if entry.usage_page < VENDOR_USAGE_PAGE_START {
@@ -164,7 +217,11 @@ fn group_interfaces(entries: &[Entry]) -> Vec<HidInterface> {
             shares_input_node: false,
             paths: Vec::new(),
         });
-        if shared_nodes.contains(&entry.path) {
+        let usable = !shared_nodes.contains(&entry.path)
+            && *confirmed
+                .entry(&entry.path)
+                .or_insert_with(|| vendor_only(&entry.path));
+        if !usable {
             interface.shares_input_node = true;
         } else if !interface.paths.contains(&entry.path) {
             interface.paths.push(entry.path.clone());
@@ -201,7 +258,10 @@ fn physical_interface_key(path: &str) -> String {
 
 struct Collection {
     device: HidDevice,
-    report_ids: Vec<u8>,
+    /// HID++ report IDs the device sends through this collection.
+    input_ids: Vec<u8>,
+    /// HID++ report IDs the device accepts through this collection.
+    output_ids: Vec<u8>,
 }
 
 /// The HID++ collections of one opened interface.
@@ -209,26 +269,33 @@ pub struct HidTransport {
     collections: Vec<Collection>,
     /// Collection that is polled first by the next read.
     next: usize,
+    /// Reused for every read.
+    buffer: Vec<u8>,
 }
 
 impl HidTransport {
-    /// Whether the interface declares the report ID of `kind`.
+    /// Whether the interface accepts requests sent as `kind` reports.
     pub fn supports(&self, kind: ReportKind) -> bool {
         self.collections
             .iter()
-            .any(|collection| collection.report_ids.contains(&kind.report_id()))
+            .any(|collection| collection.output_ids.contains(&kind.report_id()))
     }
 }
 
 impl fmt::Debug for HidTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ids: Vec<&[u8]> = self
+        let ids: Vec<(&[u8], &[u8])> = self
             .collections
             .iter()
-            .map(|collection| collection.report_ids.as_slice())
+            .map(|collection| {
+                (
+                    collection.input_ids.as_slice(),
+                    collection.output_ids.as_slice(),
+                )
+            })
             .collect();
         f.debug_struct("HidTransport")
-            .field("report_ids", &ids)
+            .field("input_and_output_report_ids", &ids)
             .finish()
     }
 }
@@ -241,7 +308,7 @@ impl Transport for HidTransport {
         let collection = self
             .collections
             .iter()
-            .find(|collection| collection.report_ids.contains(id))
+            .find(|collection| collection.output_ids.contains(id))
             .ok_or(TransportError::UnsupportedReportId(*id))?;
         collection.device.write(report).map_err(io_error)?;
         Ok(())
@@ -269,12 +336,11 @@ impl Transport for HidTransport {
                 let wait = remaining.min(POLL_INTERVAL);
                 let wait_ms = i32::try_from(wait.as_millis()).unwrap_or(0);
 
-                let mut buffer = [0u8; READ_BUFFER_LEN];
                 let len = collection
                     .device
-                    .read_timeout(&mut buffer, wait_ms)
+                    .read_timeout(&mut self.buffer, wait_ms)
                     .map_err(io_error)?;
-                if let Some(report) = buffer.get(..len)
+                if let Some(report) = self.buffer.get(..len)
                     && !report.is_empty()
                 {
                     return Ok(Some(normalize(report).to_vec()));
@@ -348,11 +414,14 @@ mod tests {
 
     #[test]
     fn windows_collections_of_one_interface_form_one_group() {
-        let interfaces = group_interfaces(&[
-            entry(0xC541, 0, 0x0001, WIN_A_KEYBOARD),
-            entry(0xC541, 2, 0xFF00, WIN_A_COL1),
-            entry(0xC541, 2, 0xFF00, WIN_A_COL2),
-        ]);
+        let interfaces = group_interfaces(
+            &[
+                entry(0xC541, 0, 0x0001, WIN_A_KEYBOARD),
+                entry(0xC541, 2, 0xFF00, WIN_A_COL1),
+                entry(0xC541, 2, 0xFF00, WIN_A_COL2),
+            ],
+            |_| true,
+        );
 
         assert_eq!(interfaces.len(), 1);
         assert_eq!(paths(&interfaces[0]), vec![WIN_A_COL1, WIN_A_COL2]);
@@ -361,30 +430,39 @@ mod tests {
 
     #[test]
     fn identical_devices_stay_separate() {
-        let interfaces = group_interfaces(&[
-            entry(0xC541, 2, 0xFF00, WIN_A_COL1),
-            entry(0xC541, 2, 0xFF00, WIN_B_COL1),
-            entry(0xC541, 2, 0xFF00, WIN_A_COL2),
-            entry(0xC541, 2, 0xFF00, WIN_B_COL2),
-        ]);
+        let interfaces = group_interfaces(
+            &[
+                entry(0xC541, 2, 0xFF00, WIN_A_COL1),
+                entry(0xC541, 2, 0xFF00, WIN_B_COL1),
+                entry(0xC541, 2, 0xFF00, WIN_A_COL2),
+                entry(0xC541, 2, 0xFF00, WIN_B_COL2),
+            ],
+            |_| true,
+        );
 
         assert_eq!(interfaces.len(), 2);
         assert_eq!(paths(&interfaces[0]), vec![WIN_A_COL1, WIN_A_COL2]);
         assert_eq!(paths(&interfaces[1]), vec![WIN_B_COL1, WIN_B_COL2]);
 
-        let linux = group_interfaces(&[
-            entry(0xC541, 2, 0xFF00, "/dev/hidraw4"),
-            entry(0xC541, 2, 0xFF00, "/dev/hidraw7"),
-        ]);
+        let linux = group_interfaces(
+            &[
+                entry(0xC541, 2, 0xFF00, "/dev/hidraw4"),
+                entry(0xC541, 2, 0xFF00, "/dev/hidraw7"),
+            ],
+            |_| true,
+        );
         assert_eq!(linux.len(), 2);
     }
 
     #[test]
     fn linux_node_with_several_vendor_collections_is_opened_once() {
-        let interfaces = group_interfaces(&[
-            entry(0xC541, 2, 0xFF00, "/dev/hidraw4"),
-            entry(0xC541, 2, 0xFF00, "/dev/hidraw4"),
-        ]);
+        let interfaces = group_interfaces(
+            &[
+                entry(0xC541, 2, 0xFF00, "/dev/hidraw4"),
+                entry(0xC541, 2, 0xFF00, "/dev/hidraw4"),
+            ],
+            |_| true,
+        );
 
         assert_eq!(interfaces.len(), 1);
         assert_eq!(paths(&interfaces[0]), vec!["/dev/hidraw4"]);
@@ -394,11 +472,14 @@ mod tests {
     #[test]
     fn node_shared_with_input_collections_is_not_opened() {
         // One Linux node lists a keyboard, a consumer control and a vendor collection.
-        let interfaces = group_interfaces(&[
-            entry(0xC33E, 1, 0x0001, "/dev/hidraw2"),
-            entry(0xC33E, 1, 0x000C, "/dev/hidraw2"),
-            entry(0xC33E, 1, 0xFF43, "/dev/hidraw2"),
-        ]);
+        let interfaces = group_interfaces(
+            &[
+                entry(0xC33E, 1, 0x0001, "/dev/hidraw2"),
+                entry(0xC33E, 1, 0x000C, "/dev/hidraw2"),
+                entry(0xC33E, 1, 0xFF43, "/dev/hidraw2"),
+            ],
+            |_| true,
+        );
 
         assert_eq!(interfaces.len(), 1);
         assert!(interfaces[0].shares_input_node);
@@ -408,21 +489,65 @@ mod tests {
     #[test]
     fn node_with_unknown_usage_is_treated_as_shared() {
         // Usage page 0 is what the enumeration reports when it cannot read the descriptor.
-        let interfaces = group_interfaces(&[
-            entry(0xC33E, 1, 0x0000, "/dev/hidraw2"),
-            entry(0xC33E, 1, 0xFF43, "/dev/hidraw2"),
-        ]);
+        let interfaces = group_interfaces(
+            &[
+                entry(0xC33E, 1, 0x0000, "/dev/hidraw2"),
+                entry(0xC33E, 1, 0xFF43, "/dev/hidraw2"),
+            ],
+            |_| true,
+        );
 
         assert!(interfaces[0].shares_input_node);
         assert!(interfaces[0].paths.is_empty());
     }
 
     #[test]
+    fn node_that_is_not_confirmed_as_vendor_only_is_not_opened() {
+        // The enumeration lists vendor collections only, but the descriptor check disagrees.
+        let interfaces = group_interfaces(
+            &[
+                entry(0xC33E, 1, 0xFF43, "/dev/hidraw2"),
+                entry(0xC33E, 1, 0xFF00, "/dev/hidraw2"),
+                entry(0xC541, 2, 0xFF00, "/dev/hidraw4"),
+            ],
+            |path| path.to_bytes() == b"/dev/hidraw4",
+        );
+
+        assert_eq!(interfaces.len(), 2);
+        assert!(interfaces[0].shares_input_node);
+        assert!(interfaces[0].paths.is_empty());
+        assert!(!interfaces[1].shares_input_node);
+        assert_eq!(paths(&interfaces[1]), vec!["/dev/hidraw4"]);
+    }
+
+    #[test]
+    fn sysfs_path_is_built_for_hidraw_nodes_only() {
+        assert_eq!(
+            sysfs_descriptor_path("/dev/hidraw12"),
+            Some("/sys/class/hidraw/hidraw12/device/report_descriptor".into())
+        );
+        for node in [
+            "/dev/hidraw",
+            "/dev/hidraw1/../../etc",
+            "/dev/hidraw-1",
+            "/dev/input/hidraw1",
+            "hidraw1",
+            "/dev/sda1",
+            "",
+        ] {
+            assert_eq!(sysfs_descriptor_path(node), None, "{node}");
+        }
+    }
+
+    #[test]
     fn interfaces_without_vendor_collections_are_not_listed() {
-        let interfaces = group_interfaces(&[
-            entry(0xC541, 0, 0x0001, WIN_A_KEYBOARD),
-            entry(0xC541, 1, 0x000C, "/dev/hidraw1"),
-        ]);
+        let interfaces = group_interfaces(
+            &[
+                entry(0xC541, 0, 0x0001, WIN_A_KEYBOARD),
+                entry(0xC541, 1, 0x000C, "/dev/hidraw1"),
+            ],
+            |_| true,
+        );
 
         assert!(interfaces.is_empty());
     }
