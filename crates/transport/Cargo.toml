@@ -2,15 +2,16 @@
 
 [package]
 name = "chrylux-transport"
-description = "Device I/O abstraction for HID reports, with a scripted mock for tests"
+description = "Device I/O for HID reports: hidapi backend and a scripted mock for tests"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[dev-dependencies]
+[dependencies]
 chrylux-hidpp.workspace = true
+hidapi.workspace = true
 
 [lints]
 workspace = true

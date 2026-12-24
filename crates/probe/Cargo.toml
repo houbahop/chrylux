@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "chrylux-probe"
+description = "Read-only tool that lists the HID++ features of connected Logitech devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrylux-device.workspace = true
+chrylux-hidpp.workspace = true
+chrylux-policy.workspace = true
+chrylux-transport.workspace = true
+
+[lints]
+workspace = true

@@ -5,6 +5,7 @@ Status: draft, without independent review. Update it whenever a feature adds a n
 ## Changelog
 
 - 2026-12-24: new.
+- 2026-12-24: update. Added the device layer, the transport backend and the probe to the enforced controls.
 
 ## What Chrylux protects
 
@@ -60,8 +61,13 @@ HID++ is one protocol for everything a device can do. The same channel that sets
 ## Enforced in this repository
 
 - `crates/policy` implements the allowlist. A test walks the whole feature ID range and confirms that nothing outside the list is allowed.
-- In `crates/hidpp` and `crates/policy`, indexing, `unwrap`, `expect` and `panic!` are compile errors outside tests. `unsafe` is forbidden in the whole workspace.
+- `crates/device` is the only code that turns a request into bytes for a device. It checks the allowlist before it writes, and a test confirms that a refused request sends nothing.
+- `crates/transport` opens only vendor-defined collections of devices with the Logitech vendor ID. It never opens the keyboard or mouse collections that carry what the user types.
+- In the library crates, indexing, `unwrap`, `expect` and `panic!` are compile errors outside tests. `unsafe` is forbidden in the whole workspace.
 - The frame parser in `crates/hidpp` rejects every report whose length does not match its report ID, and is tested against every report length and report ID.
+- Requests to a device time out, and reports that are not the expected reply are skipped.
+- Text that comes from a device, such as its name, has control characters removed before it is shown.
+- `hidapi` is built with its pure Rust backends for Windows and Linux, so no C code is compiled or linked.
 - The CI and `cargo-deny` rules above are in `.github/workflows/ci.yml` and `deny.toml`.
 
 ## Known limits
