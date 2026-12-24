@@ -24,7 +24,7 @@ The probe finds connected Logitech devices and receivers and prints, for each de
 
 It only reads. It sends ping, feature lookup, feature table and device name queries, and nothing that changes the device. It does not read serial numbers.
 
-On Linux, the user running the probe needs read and write access to the device's `hidraw` node.
+On Linux, the user running the probe needs read and write access to the device's `hidraw` node. A node that carries the HID++ collection together with a keyboard, mouse or other input collection is not opened, and the probe reports it as such.
 
 ## Security
 

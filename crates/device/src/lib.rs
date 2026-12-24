@@ -241,14 +241,15 @@ impl<T: Transport> Device<T> {
         let mut entries = Vec::with_capacity(usize::from(count) + 1);
         for index in 0..=count {
             let reply = self.call(FEATURE_SET, FEATURE_SET_GET_FEATURE_ID, &[index])?;
-            let [high, low, flags, version, ..] = reply.params() else {
+            // A short reply has room for the ID and the flags only.
+            let [high, low, flags, rest @ ..] = reply.params() else {
                 return Err(DeviceError::MalformedReply);
             };
             entries.push(FeatureEntry {
                 index,
                 id: FeatureId(u16::from_be_bytes([*high, *low])),
                 flags: FeatureFlags(*flags),
-                version: *version,
+                version: rest.first().copied().unwrap_or(0),
             });
         }
         Ok(entries)
@@ -575,6 +576,49 @@ mod tests {
             ]
         );
         assert!(entries.last().unwrap().flags.hidden());
+    }
+
+    #[test]
+    fn features_accepts_short_replies_without_a_version() {
+        let short = |feature_index: u8, function: u8, params: &[u8]| {
+            Frame::request(
+                ReportKind::Short,
+                DEVICE_INDEX,
+                feature_index,
+                function,
+                SOFTWARE_ID,
+                params,
+            )
+            .unwrap()
+            .to_bytes()
+        };
+        let mut transport = MockTransport::new();
+        transport.queue_report(short(0, ROOT_GET_FEATURE, &[0x01, 0, 0]));
+        transport.queue_report(short(0x01, FEATURE_SET_GET_COUNT, &[1]));
+        transport.queue_report(short(0x01, FEATURE_SET_GET_FEATURE_ID, &[0x00, 0x00, 0]));
+        transport.queue_report(short(0x01, FEATURE_SET_GET_FEATURE_ID, &[0x80, 0x81, 0x40]));
+
+        let entries = Device::new(&mut transport, DEVICE_INDEX, ReportKind::Short)
+            .features()
+            .unwrap();
+
+        assert_eq!(
+            entries,
+            vec![
+                FeatureEntry {
+                    index: 0,
+                    id: FeatureId(0x0000),
+                    flags: FeatureFlags(0),
+                    version: 0
+                },
+                FeatureEntry {
+                    index: 1,
+                    id: FeatureId(0x8081),
+                    flags: FeatureFlags(0x40),
+                    version: 0
+                },
+            ]
+        );
     }
 
     #[test]

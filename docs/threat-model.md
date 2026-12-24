@@ -5,7 +5,7 @@ Status: draft, without independent review. Update it whenever a feature adds a n
 ## Changelog
 
 - 2026-12-24: new.
-- 2026-12-24: update. Added the device layer, the transport backend and the probe to the enforced controls.
+- 2026-12-24: update. Added the device layer, the transport backend and the probe to the enforced controls, and the shared device node limit on Linux.
 
 ## What Chrylux protects
 
@@ -62,9 +62,9 @@ HID++ is one protocol for everything a device can do. The same channel that sets
 
 - `crates/policy` implements the allowlist. A test walks the whole feature ID range and confirms that nothing outside the list is allowed.
 - `crates/device` is the only code that turns a request into bytes for a device. It checks the allowlist before it writes, and a test confirms that a refused request sends nothing.
-- `crates/transport` opens only vendor-defined collections of devices with the Logitech vendor ID. It never opens the keyboard or mouse collections that carry what the user types.
+- `crates/transport` opens only vendor-defined collections of devices with the Logitech vendor ID. It never opens the keyboard or mouse collections that carry what the user types. On Linux, where one device node delivers every report of its interface, a node that carries a vendor collection next to any non-vendor collection is not opened at all.
 - In the library crates, indexing, `unwrap`, `expect` and `panic!` are compile errors outside tests. `unsafe` is forbidden in the whole workspace.
-- The frame parser in `crates/hidpp` rejects every report whose length does not match its report ID, and is tested against every report length and report ID.
+- The frame parser in `crates/hidpp` rejects every report whose length does not match its report ID, and is tested against every report length and report ID. Windows pads reports with zeros to the longest report of a collection. That padding is removed on Windows only, and only if it is all zeros.
 - Requests to a device time out, and reports that are not the expected reply are skipped.
 - Text that comes from a device, such as its name, has control characters removed before it is shown.
 - `hidapi` is built with its pure Rust backends for Windows and Linux, so no C code is compiled or linked.
@@ -75,6 +75,7 @@ HID++ is one protocol for everything a device can do. The same channel that sets
 - **Other local software.** Any program running as the same user can open the device and send HID++ itself. Chrylux can avoid adding attack surface. It cannot shield the device from other software on the computer.
 - **Firmware.** Chrylux cannot fix flaws in the device or receiver firmware, or in the radio link.
 - **Undocumented protocol.** The lighting features are known from community reverse engineering, not from an official specification. A function assumed to be harmless could behave differently on some firmware. Each feature must be tested on real hardware before it is allowlisted.
+- **Shared device nodes on Linux.** A device that puts its HID++ collection on the same USB interface as a keyboard, mouse or other input collection cannot be used on Linux, because Chrylux does not open such a node.
 - **Lighting is persistent on some devices.** A lighting change may be stored in the device. That is accepted, because it affects appearance only.
 
 ## Not provided

@@ -73,7 +73,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => {
-            eprintln!("No Logitech HID++ interface found.");
+            eprintln!("No Logitech HID++ interface could be probed.");
             eprintln!(
                 "Check that the device is connected and that this user may open its HID device."
             );
@@ -92,6 +92,12 @@ fn run() -> Result<bool, TransportError> {
     let mut found = false;
 
     for interface in enumerator.interfaces() {
+        if interface.shares_input_node {
+            println!(
+                "{}: not opened, its vendor collection shares a device node with keyboard, mouse or other input collections\n",
+                describe(&interface)
+            );
+        }
         let mut transport = match enumerator.open(&interface) {
             Ok(Some(transport)) => transport,
             Ok(None) => continue,
@@ -141,11 +147,18 @@ fn report_kinds(transport: &HidTransport) -> String {
     .join(", ")
 }
 
+/// Picks the report kind for requests: long if the interface has it, then
+/// short, then very long.
+fn request_kind(supports: impl Fn(ReportKind) -> bool) -> Option<ReportKind> {
+    [ReportKind::Long, ReportKind::Short, ReportKind::VeryLong]
+        .into_iter()
+        .find(|kind| supports(*kind))
+}
+
 fn probe_interface(transport: &mut HidTransport) {
-    let kind = if transport.supports(ReportKind::Long) {
-        ReportKind::Long
-    } else {
-        ReportKind::Short
+    let Some(kind) = request_kind(|kind| transport.supports(kind)) else {
+        println!("  No HID++ report kind available");
+        return;
     };
 
     match probe_device(transport, DEVICE_INDEX_DIRECT, kind) {
@@ -299,6 +312,23 @@ mod tests {
             rows[3],
             "  0x0f   0xabcd   1        -            blocked  unknown feature (this feature is not allowlisted)"
         );
+    }
+
+    #[test]
+    fn request_kind_prefers_long_then_short_then_very_long() {
+        let only =
+            |supported: &'static [ReportKind]| request_kind(move |kind| supported.contains(&kind));
+
+        assert_eq!(
+            only(&[ReportKind::Short, ReportKind::Long, ReportKind::VeryLong]),
+            Some(ReportKind::Long)
+        );
+        assert_eq!(
+            only(&[ReportKind::Short, ReportKind::VeryLong]),
+            Some(ReportKind::Short)
+        );
+        assert_eq!(only(&[ReportKind::VeryLong]), Some(ReportKind::VeryLong));
+        assert_eq!(only(&[]), None);
     }
 
     #[test]
