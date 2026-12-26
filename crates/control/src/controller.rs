@@ -5,7 +5,7 @@
 use std::marker::PhantomData;
 use std::time::Duration;
 
-use chrylux_device::{Device, DeviceError};
+use chrylux_device::{Device, DeviceError, SoftwareIds};
 use chrylux_hidpp::{DEVICE_INDEX_DIRECT, ReportKind};
 use chrylux_lighting::{brightness, effects};
 use chrylux_transport::Transport;
@@ -63,19 +63,33 @@ struct Found {
 /// that started it ends. A controller that moved between threads would
 /// therefore see reads fail for no reason of the device. An application
 /// gives the controller a thread of its own and sends the work there.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Controller {
     found: Vec<Found>,
     next_id: u32,
     open: Option<(DeviceId, Session<HidTransport>)>,
+    /// The software IDs of the requests of every scan and session.
+    software_ids: SoftwareIds,
     /// Keeps the controller from being sent to another thread.
     one_thread: PhantomData<*const ()>,
+}
+
+impl Default for Controller {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Controller {
     /// A controller without devices. Nothing is opened until the first scan.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            found: Vec::new(),
+            next_id: 0,
+            open: None,
+            software_ids: SoftwareIds::of_this_process(),
+            one_thread: PhantomData,
+        }
     }
 
     /// Looks for connected devices with lighting.
@@ -124,7 +138,7 @@ impl Controller {
             return;
         }
 
-        for (device_index, name) in lighting_devices(&mut transport) {
+        for (device_index, name) in lighting_devices(&mut transport, &self.software_ids) {
             self.add(name, interface, device_index);
         }
     }
@@ -154,7 +168,8 @@ impl Controller {
         let Some(transport) = enumerator.open(&found.interface)? else {
             return Err(ControlError::DeviceGone);
         };
-        let device = Device::new(transport, found.device_index, ReportKind::Long);
+        let device = Device::new(transport, found.device_index, ReportKind::Long)
+            .with_software_ids(&self.software_ids);
         let session = Session::open(device)?;
         let (_, session) = self.open.insert((id, session));
         Ok(session)
@@ -204,23 +219,24 @@ enum Probe {
 /// with a HID++ 1.0 error and has its devices in the slots. The slots are
 /// also looked at if nothing usable comes from the direct index, because a
 /// receiver that stays silent there can still pass on what its devices say.
-fn lighting_devices<T: Transport>(transport: &mut T) -> Vec<(u8, String)> {
-    match probe(transport, DEVICE_INDEX_DIRECT) {
+fn lighting_devices<T: Transport>(transport: &mut T, ids: &SoftwareIds) -> Vec<(u8, String)> {
+    match probe(transport, DEVICE_INDEX_DIRECT, ids) {
         Probe::Lighting(name) => return vec![(DEVICE_INDEX_DIRECT, name)],
         Probe::NoLighting => return Vec::new(),
         Probe::Hidpp10 | Probe::Silent => {}
     }
     RECEIVER_SLOTS
-        .filter_map(|device_index| match probe(transport, device_index) {
+        .filter_map(|device_index| match probe(transport, device_index, ids) {
             Probe::Lighting(name) => Some((device_index, name)),
             _ => None,
         })
         .collect()
 }
 
-fn probe<T: Transport>(transport: &mut T, device_index: u8) -> Probe {
-    let mut device =
-        Device::new(transport, device_index, ReportKind::Long).with_timeout(SCAN_TIMEOUT);
+fn probe<T: Transport>(transport: &mut T, device_index: u8, ids: &SoftwareIds) -> Probe {
+    let mut device = Device::new(transport, device_index, ReportKind::Long)
+        .with_timeout(SCAN_TIMEOUT)
+        .with_software_ids(ids);
     match device.protocol_version() {
         Ok(_) => {}
         Err(DeviceError::Hidpp10(_)) => return Probe::Hidpp10,
@@ -249,26 +265,29 @@ mod tests {
     const EFFECTS: u8 = 0x0A;
     const NAME: u8 = 0x03;
 
-    fn reply(device_index: u8, feature_index: u8, function: u8, params: &[u8]) -> Vec<u8> {
-        Frame::request(
-            ReportKind::Long,
-            device_index,
-            feature_index,
-            function,
-            SOFTWARE_ID,
-            params,
-        )
-        .unwrap()
-        .to_bytes()
+    /// What a keyboard with effects and the name "Kb" answers to a probe
+    /// whose requests carry `software_id`.
+    fn queue_keyboard(transport: &mut MockTransport, device_index: u8, software_id: u8) {
+        let mut queue = |feature_index: u8, function: u8, params: &[u8]| {
+            let reply = Frame::request(
+                ReportKind::Long,
+                device_index,
+                feature_index,
+                function,
+                software_id,
+                params,
+            );
+            transport.queue_report(reply.unwrap().to_bytes());
+        };
+        queue(0, 1, &[4, 2, 1]);
+        queue(0, 0, &[EFFECTS]);
+        queue(0, 0, &[NAME]);
+        queue(NAME, 0, &[2]);
+        queue(NAME, 1, b"Kb");
     }
 
-    /// What a keyboard with effects and the name "Kb" answers to a probe.
-    fn queue_keyboard(transport: &mut MockTransport, device_index: u8) {
-        transport.queue_report(reply(device_index, 0, 1, &[4, 2, 1]));
-        transport.queue_report(reply(device_index, 0, 0, &[EFFECTS]));
-        transport.queue_report(reply(device_index, 0, 0, &[NAME]));
-        transport.queue_report(reply(device_index, NAME, 0, &[2]));
-        transport.queue_report(reply(device_index, NAME, 1, b"Kb"));
+    fn software_ids() -> SoftwareIds {
+        SoftwareIds::starting_at(SOFTWARE_ID)
     }
 
     fn queue_no_answer(transport: &mut MockTransport) {
@@ -278,10 +297,10 @@ mod tests {
     #[test]
     fn device_at_the_direct_index_ends_the_search() {
         let mut transport = MockTransport::new();
-        queue_keyboard(&mut transport, DEVICE_INDEX_DIRECT);
+        queue_keyboard(&mut transport, DEVICE_INDEX_DIRECT, SOFTWARE_ID);
 
         assert_eq!(
-            lighting_devices(&mut transport),
+            lighting_devices(&mut transport, &software_ids()),
             vec![(DEVICE_INDEX_DIRECT, "Kb".to_owned())]
         );
         assert_eq!(transport.written().len(), 5);
@@ -292,12 +311,30 @@ mod tests {
         let mut transport = MockTransport::new();
         queue_no_answer(&mut transport);
         queue_no_answer(&mut transport); // slot 1
-        queue_keyboard(&mut transport, 2);
+        // Each request without an answer moved the software ID on by one.
+        queue_keyboard(&mut transport, 2, SOFTWARE_ID + 2);
         for _ in 3..=6 {
             queue_no_answer(&mut transport);
         }
 
-        assert_eq!(lighting_devices(&mut transport), vec![(2, "Kb".to_owned())]);
+        let ids = software_ids();
+        assert_eq!(
+            lighting_devices(&mut transport, &ids),
+            vec![(2, "Kb".to_owned())]
+        );
+
+        // A handle that is opened next starts with an ID that none of the
+        // unanswered requests carried.
+        let used: Vec<u8> = transport
+            .written()
+            .iter()
+            .map(|request| request[3] & 0x0F)
+            .collect();
+        let mut next = MockTransport::new();
+        let mut device = Device::new(&mut next, 1, ReportKind::Long).with_software_ids(&ids);
+        assert!(device.protocol_version().is_err());
+        let first = next.written()[0][3] & 0x0F;
+        assert!(!used.contains(&first), "{first:#04x} in {used:02x?}");
     }
 
     #[test]

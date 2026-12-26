@@ -18,7 +18,11 @@
 )]
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrylux_hidpp::{ErrorReply, Frame, FrameError, Hidpp20Error, ReportKind};
@@ -26,7 +30,8 @@ use chrylux_policy::{DenyReason, FeatureId, Verdict, evaluate};
 use chrylux_transport::{Transport, TransportError};
 
 /// Software ID a device handle puts into its requests to recognize its own
-/// replies, until a request stays without a reply.
+/// replies, until a request stays without a reply, unless it was given
+/// [`SoftwareIds`] to take its IDs from.
 pub const SOFTWARE_ID: u8 = 0x0D;
 
 /// Lowest software ID a device handle uses. 0 marks events, and 1 is the ID
@@ -44,6 +49,70 @@ const fn next_software_id(current: u8) -> u8 {
     } else {
         current + 1
     }
+}
+
+/// The software IDs that the device handles of one program take turns with.
+///
+/// Every program that has a device open sees all of its replies, and knows
+/// its own by the software ID alone. A program therefore starts with an ID
+/// picked by chance, so that two programs seldom use the same one, and all
+/// of its handles share the IDs: after a request stayed without a reply, no
+/// handle uses the ID of that request until the thirteen other IDs had
+/// their turn. A handle that is opened while a late reply to an earlier
+/// handle is still on its way does therefore not take it for its own.
+///
+/// Clones share the same IDs.
+#[derive(Debug, Clone)]
+pub struct SoftwareIds {
+    /// The ID a new handle starts with.
+    current: Arc<AtomicU8>,
+}
+
+impl SoftwareIds {
+    /// IDs that start at `first`, for requests that must look the same in
+    /// every run. A value that is not a usable software ID counts as the
+    /// lowest usable one.
+    pub fn starting_at(first: u8) -> Self {
+        let first = if (FIRST_SOFTWARE_ID..=LAST_SOFTWARE_ID).contains(&first) {
+            first
+        } else {
+            FIRST_SOFTWARE_ID
+        };
+        Self {
+            current: Arc::new(AtomicU8::new(first)),
+        }
+    }
+
+    /// The IDs of this process. They start at an ID picked by chance when
+    /// they are asked for the first time.
+    pub fn of_this_process() -> Self {
+        static IDS: OnceLock<SoftwareIds> = OnceLock::new();
+        IDS.get_or_init(|| Self::starting_at(software_id_by_chance()))
+            .clone()
+    }
+
+    /// The ID a new handle starts with.
+    fn current(&self) -> u8 {
+        self.current.load(Ordering::Relaxed)
+    }
+
+    /// Moves on to the next ID and returns it.
+    fn advance(&self) -> u8 {
+        let before = self
+            .current
+            .update(Ordering::Relaxed, Ordering::Relaxed, next_software_id);
+        next_software_id(before)
+    }
+}
+
+/// A usable software ID, picked by chance.
+///
+/// The chance comes from the keys the standard library draws for its hash
+/// maps, which the operating system seeds.
+fn software_id_by_chance() -> u8 {
+    let count = u64::from(LAST_SOFTWARE_ID - FIRST_SOFTWARE_ID) + 1;
+    let chance = RandomState::new().build_hasher().finish() % count;
+    u8::try_from(chance).map_or(FIRST_SOFTWARE_ID, |offset| FIRST_SOFTWARE_ID + offset)
 }
 
 /// First value of the sub ID byte that is not a feature index. The values
@@ -196,6 +265,8 @@ pub struct Device<T> {
     timeout: Duration,
     /// Software ID of the next request.
     software_id: u8,
+    /// Where the next software ID comes from after an unanswered request.
+    software_ids: SoftwareIds,
     ping_data: u8,
     /// A request went out and its reply was not seen. It may still arrive.
     unanswered: bool,
@@ -212,6 +283,7 @@ impl<T: Transport> Device<T> {
             kind,
             timeout: DEFAULT_TIMEOUT,
             software_id: SOFTWARE_ID,
+            software_ids: SoftwareIds::starting_at(SOFTWARE_ID),
             ping_data: 0,
             unanswered: false,
             indexes: BTreeMap::new(),
@@ -221,6 +293,14 @@ impl<T: Transport> Device<T> {
     /// Sets how long the device gets to answer one request.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Takes the software IDs of the requests from `ids`, which the handle
+    /// shares with every other handle that was given the same ones.
+    pub fn with_software_ids(mut self, ids: &SoftwareIds) -> Self {
+        self.software_id = ids.current();
+        self.software_ids = ids.clone();
         self
     }
 
@@ -400,7 +480,7 @@ impl<T: Transport> Device<T> {
     /// assigns its own indexes.
     fn mark_unanswered(&mut self) {
         self.unanswered = true;
-        self.software_id = next_software_id(self.software_id);
+        self.software_id = self.software_ids.advance();
         self.indexes.clear();
     }
 
@@ -806,6 +886,76 @@ mod tests {
             .collect();
         assert_eq!(used.first(), Some(&SOFTWARE_ID));
         assert_eq!(used.get(1), Some(&next_software_id(SOFTWARE_ID)));
+    }
+
+    #[test]
+    fn handle_does_not_start_with_the_id_another_one_left_unanswered() {
+        let ids = SoftwareIds::starting_at(SOFTWARE_ID);
+        let next_id = next_software_id(SOFTWARE_ID);
+
+        let mut transport = MockTransport::new();
+        let mut first = device(&mut transport).with_software_ids(&ids);
+        assert_eq!(first.protocol_version(), Err(DeviceError::Timeout));
+
+        // The reply to the first handle comes late, to a handle that asks
+        // the same. It is not the reply to that request.
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+        transport.queue_report(reply_to(next_id, 0, ROOT_PING, &[2, 0, 1]));
+        let mut second = device(&mut transport).with_software_ids(&ids);
+        assert_eq!(
+            second.protocol_version(),
+            Ok(ProtocolVersion { major: 2, minor: 0 })
+        );
+
+        let used: Vec<u8> = transport
+            .written()
+            .iter()
+            .map(|request| request[3] & 0x0F)
+            .collect();
+        assert_eq!(used, [SOFTWARE_ID, next_id]);
+    }
+
+    #[test]
+    fn handles_take_turns_with_the_ids_they_share() {
+        let ids = SoftwareIds::starting_at(SOFTWARE_ID);
+        let mut one = MockTransport::new();
+        let mut other = MockTransport::new();
+        let mut first = device(&mut one).with_software_ids(&ids);
+        let mut second = device(&mut other).with_software_ids(&ids);
+
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            assert_eq!(first.protocol_version(), Err(DeviceError::Timeout));
+            seen.push(first.software_id);
+            assert_eq!(second.protocol_version(), Err(DeviceError::Timeout));
+            seen.push(second.software_id);
+        }
+
+        let mut distinct = seen.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 14);
+        assert!(seen.iter().all(|id| (0x02..=0x0F).contains(id)));
+    }
+
+    #[test]
+    fn software_ids_of_the_process_are_usable_and_shared() {
+        let ids = SoftwareIds::of_this_process();
+        assert!((0x02..=0x0F).contains(&ids.current()));
+
+        let advanced = ids.advance();
+        assert_eq!(SoftwareIds::of_this_process().current(), advanced);
+        for _ in 0..1000 {
+            assert!((0x02..=0x0F).contains(&software_id_by_chance()));
+        }
+    }
+
+    #[test]
+    fn software_ids_start_at_a_usable_id() {
+        for unusable in [0x00, 0x01, 0x10, 0xFF] {
+            assert_eq!(SoftwareIds::starting_at(unusable).current(), 0x02);
+        }
+        assert_eq!(SoftwareIds::starting_at(0x0F).advance(), 0x02);
     }
 
     #[test]

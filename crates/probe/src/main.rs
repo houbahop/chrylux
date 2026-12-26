@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use chrylux_device::{Device, DeviceError, FeatureEntry};
+use chrylux_device::{Device, DeviceError, FeatureEntry, SoftwareIds};
 use chrylux_hidpp::{DEVICE_INDEX_DIRECT, ReportKind};
 use chrylux_policy::{Verdict, evaluate};
 use chrylux_transport::TransportError;
@@ -198,7 +198,9 @@ enum Outcome {
 }
 
 fn probe_device(transport: &mut HidTransport, index: u8, kind: ReportKind) -> Outcome {
-    let mut device = Device::new(transport, index, kind).with_timeout(PROBE_TIMEOUT);
+    let mut device = Device::new(transport, index, kind)
+        .with_timeout(PROBE_TIMEOUT)
+        .with_software_ids(&SoftwareIds::of_this_process());
 
     let version = match device.protocol_version() {
         Ok(version) => version,
