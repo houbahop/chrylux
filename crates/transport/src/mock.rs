@@ -11,7 +11,7 @@ use crate::{Transport, TransportError};
 #[derive(Debug, Default)]
 pub struct MockTransport {
     written: Vec<Vec<u8>>,
-    incoming: VecDeque<Result<Vec<u8>, TransportError>>,
+    incoming: VecDeque<Result<Option<Vec<u8>>, TransportError>>,
     write_errors: VecDeque<TransportError>,
     disconnected: bool,
 }
@@ -24,7 +24,14 @@ impl MockTransport {
 
     /// Queues a report that a later [`Transport::read_report`] returns.
     pub fn queue_report(&mut self, report: impl Into<Vec<u8>>) {
-        self.incoming.push_back(Ok(report.into()));
+        self.incoming.push_back(Ok(Some(report.into())));
+    }
+
+    /// Queues a wait in which no report arrives: one later
+    /// [`Transport::read_report`] returns nothing, although more is queued
+    /// behind it.
+    pub fn queue_nothing(&mut self) {
+        self.incoming.push_back(Ok(None));
     }
 
     /// Queues a failure that a later [`Transport::read_report`] returns
@@ -66,7 +73,7 @@ impl Transport for MockTransport {
         if self.disconnected {
             return Err(TransportError::Disconnected);
         }
-        self.incoming.pop_front().transpose()
+        self.incoming.pop_front().unwrap_or(Ok(None))
     }
 }
 

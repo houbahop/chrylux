@@ -294,6 +294,7 @@ impl From<ControlError> for CommandError {
             ControlError::UnknownCluster(_) => "unknown_cluster",
             ControlError::NoKeyColors => "no_key_colors",
             ControlError::ZoneNamedTwice(_) => "zone_named_twice",
+            ControlError::DeviceChanged => "device_changed",
             ControlError::Transport(_) => "transport",
             _ => "lighting",
         };

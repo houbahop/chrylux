@@ -3,7 +3,7 @@
 //! Finding devices and holding the session with one of them.
 
 use std::marker::PhantomData;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrylux_device::{Device, DeviceError, SoftwareIds};
 use chrylux_hidpp::{DEVICE_INDEX_DIRECT, ReportKind};
@@ -188,6 +188,24 @@ impl Controller {
         }
     }
 
+    /// Whether the open session has something to show again, so that
+    /// calling [`Controller::attend`] from time to time is of use.
+    pub fn wants_attention(&self) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|(_, session)| session.wants_attention())
+    }
+
+    /// Shows the lighting of the open session again if its device took it
+    /// back and said that something changed. Returns whether it was shown
+    /// again. See [`Session::attend`].
+    pub fn attend(&mut self, now: Instant) -> Result<bool, ControlError> {
+        match self.open.as_mut() {
+            Some((_, session)) => session.attend(now),
+            None => Ok(false),
+        }
+    }
+
     /// Hands the lighting back to the device of the open session and closes
     /// the session.
     ///
@@ -350,6 +368,8 @@ mod tests {
             controller.session().map(|_| ()),
             Err(ControlError::NoDeviceOpen)
         );
+        assert!(!controller.wants_attention());
+        assert_eq!(controller.attend(Instant::now()), Ok(false));
         assert_eq!(controller.close(), Ok(()));
     }
 }

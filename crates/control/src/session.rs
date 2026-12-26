@@ -2,7 +2,8 @@
 
 //! Lighting of one open device.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::time::{Duration, Instant};
 
 use chrylux_device::{Device, DeviceError};
 use chrylux_lighting::brightness::{self, BrightnessRange};
@@ -15,6 +16,16 @@ use crate::ControlError;
 
 /// Shown for a device that does not report a name.
 const UNNAMED: &str = "Logitech device";
+
+/// How long the events of a device are left alone after they made the
+/// session look at its state. A device sends several in a row, and one look
+/// is enough for them.
+const QUIET: Duration = Duration::from_secs(2);
+
+/// How long after the lighting was shown again the session looks once more
+/// whether the device still shows it. A device that is back in reach may
+/// not be done with starting when it says so.
+const LOOK_AGAIN: Duration = Duration::from_secs(2);
 
 /// What a device reported about its lighting when the session was opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,10 +88,30 @@ pub struct State {
     pub brightness: Option<u16>,
 }
 
+/// What a device was asked to show and confirmed, kept to show it again.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Lighting {
+    /// The effect of each cluster, by the index of the cluster.
+    effects: BTreeMap<u8, Effect>,
+    /// The colors of single keys, by zone. Empty while the keys show an
+    /// effect.
+    key_colors: BTreeMap<u8, Rgb>,
+}
+
+impl Lighting {
+    fn is_empty(&self) -> bool {
+        self.effects.is_empty() && self.key_colors.is_empty()
+    }
+}
+
 /// The lighting of one open device.
 ///
 /// The session takes control of the lighting when the first effect is
 /// shown, and hands it back in [`Session::hand_back`] or when it is dropped.
+///
+/// A device can take the lighting back on its own, as a wireless keyboard
+/// does when it wakes up after it was left alone. [`Session::attend`] shows
+/// the lighting again then.
 #[derive(Debug)]
 pub struct Session<T: Transport> {
     device: Device<T>,
@@ -91,6 +122,18 @@ pub struct Session<T: Transport> {
     /// Whether the keys show the colors they were given one by one, and
     /// not an effect.
     key_colors_shown: bool,
+    /// What the device was asked to show since the host took control.
+    lighting: Lighting,
+    /// Whether the device sent events that the session did not look at its
+    /// state for.
+    unseen_events: bool,
+    /// When the session last looked at the state because of events.
+    looked_at: Option<Instant>,
+    /// When the session looks at the state once more without an event.
+    look_again: Option<Instant>,
+    /// Whether the transport failed while the session took events. Nothing
+    /// is taken from it until a request went through again.
+    deaf: bool,
 }
 
 impl<T: Transport> Session<T> {
@@ -98,11 +141,7 @@ impl<T: Transport> Session<T> {
     ///
     /// Nothing on the device is changed.
     pub fn open(mut device: Device<T>) -> Result<Self, ControlError> {
-        let name = match device.name() {
-            Ok(name) if !name.trim().is_empty() => name,
-            Ok(_) | Err(DeviceError::FeatureNotSupported(_)) => UNNAMED.to_owned(),
-            Err(error) => return Err(error.into()),
-        };
+        let name = name_of(&mut device)?;
         let brightness = if_supported(brightness::range(&mut device))?;
         let clusters = if_supported(effects::clusters(&mut device))?;
         let power = match clusters {
@@ -129,6 +168,11 @@ impl<T: Transport> Session<T> {
             },
             before: None,
             key_colors_shown: false,
+            lighting: Lighting::default(),
+            unseen_events: false,
+            looked_at: None,
+            look_again: None,
+            deaf: false,
         })
     }
 
@@ -141,14 +185,14 @@ impl<T: Transport> Session<T> {
     ///
     /// A device can take the lighting back on its own, for example when it
     /// is switched off and on. The session notices that here and no longer
-    /// counts the host as in control.
+    /// counts the host as in control. What was shown is not shown again
+    /// then: whoever asked knows from the answer that it is gone.
     pub fn state(&mut self) -> Result<State, ControlError> {
         Self::notice_lost_control(&mut self.device, &mut self.before)?;
-        let suspended = self.before.is_some()
-            && self.capabilities.power
-            && effects::power_state(&mut self.device)? != Some(PowerState::ACTIVE);
+        let suspended = self.suspended()?;
         if self.before.is_none() || suspended {
             self.key_colors_shown = false;
+            self.forget_lighting();
         }
         let brightness = match self.capabilities.brightness {
             Some(_) => Some(brightness::get(&mut self.device)?),
@@ -193,6 +237,9 @@ impl<T: Transport> Session<T> {
 
         let took_control =
             Self::claim(&mut self.device, &mut self.before, self.capabilities.power)?;
+        if took_control {
+            self.lighting = Lighting::default();
+        }
         let shown = effects::set_effect(&mut self.device, target, effect);
         // An effect on the keys takes the place of their colors. Not so if
         // the device answered with a refusal: then the keys are as before.
@@ -207,6 +254,11 @@ impl<T: Transport> Session<T> {
             self.key_colors_shown = false;
         }
         shown?;
+        if target.location() == Location::Primary {
+            self.lighting.key_colors.clear();
+        }
+        self.lighting.effects.insert(cluster, effect);
+        self.deaf = false;
         Ok(Shown { took_control })
     }
 
@@ -237,6 +289,7 @@ impl<T: Transport> Session<T> {
             Self::claim(&mut self.device, &mut self.before, self.capabilities.power)?;
         if took_control {
             self.key_colors_shown = false;
+            self.lighting = Lighting::default();
         }
         if !self.key_colors_shown {
             let dark = Effect::Static { color: Rgb::BLACK };
@@ -251,7 +304,125 @@ impl<T: Transport> Session<T> {
         per_key::set_colors(&mut self.device, zones, colors)?;
         per_key::commit(&mut self.device)?;
         self.key_colors_shown = true;
+        let clusters = &self.capabilities.clusters;
+        self.lighting.effects.retain(|index, _| {
+            !clusters
+                .iter()
+                .any(|cluster| cluster.index() == *index && cluster.location() == Location::Primary)
+        });
+        self.lighting.key_colors.extend(colors.iter().copied());
+        self.deaf = false;
         Ok(Shown { took_control })
+    }
+
+    /// Whether the session has something to show again, so that calling
+    /// [`Session::attend`] from time to time is of use.
+    pub fn wants_attention(&self) -> bool {
+        !self.lighting.is_empty() && !self.deaf
+    }
+
+    /// Shows the lighting again if the device took it back and said that
+    /// something changed. Returns whether it was shown again.
+    ///
+    /// A device says so with an event, which a wireless keyboard sends when
+    /// it is in reach again after it was asleep. The events that wait are
+    /// taken without waiting for more. If there were any, the device is
+    /// asked whether the host is still in control and whether it still
+    /// shows what it is sent, at most once in two seconds. If not, every
+    /// effect and key color the device confirmed since the host took
+    /// control is sent again, and the state is looked at once more two
+    /// seconds later.
+    ///
+    /// Before anything is shown again, the device is asked for its name,
+    /// and nothing is shown if another device answers.
+    ///
+    /// Without events nothing is asked, and nothing is written unless the
+    /// device took the lighting back. Does nothing after
+    /// [`Session::hand_back`], and after [`Session::state`] reported the
+    /// lighting as taken back.
+    pub fn attend(&mut self, now: Instant) -> Result<bool, ControlError> {
+        if !self.wants_attention() {
+            return Ok(false);
+        }
+        match self.device.take_events() {
+            Ok(0) => {}
+            Ok(_) => self.unseen_events = true,
+            Err(error) => {
+                self.deaf = true;
+                return Err(error.into());
+            }
+        }
+
+        let quiet = self
+            .looked_at
+            .is_some_and(|at| now.saturating_duration_since(at) < QUIET);
+        let by_event = self.unseen_events && !quiet;
+        let again = self.look_again.is_some_and(|at| now >= at);
+        if !by_event && !again {
+            return Ok(false);
+        }
+        self.unseen_events = false;
+        self.looked_at = Some(now);
+        self.look_again = None;
+
+        Self::notice_lost_control(&mut self.device, &mut self.before)?;
+        if self.before.is_some() && !self.suspended()? {
+            return Ok(false);
+        }
+        self.show_again()?;
+        // Looking again is not a reason to look yet another time.
+        if by_event {
+            self.look_again = now.checked_add(LOOK_AGAIN);
+        }
+        Ok(true)
+    }
+
+    /// Whether the device shows its own lighting although the host is in
+    /// control.
+    fn suspended(&mut self) -> Result<bool, ControlError> {
+        Ok(self.before.is_some()
+            && self.capabilities.power
+            && effects::power_state(&mut self.device)? != Some(PowerState::ACTIVE))
+    }
+
+    /// Sends everything the device was asked to show once more. If that
+    /// fails, all of it stays to be shown again.
+    fn show_again(&mut self) -> Result<(), ControlError> {
+        let wanted = self.lighting.clone();
+        let shown = self.replay(&wanted);
+        if shown.is_err() {
+            self.lighting = wanted;
+        }
+        shown
+    }
+
+    fn replay(&mut self, wanted: &Lighting) -> Result<(), ControlError> {
+        // The device was out of reach, and another one can have taken its
+        // place. What is known about the device is not true for that one.
+        self.device.forget_features();
+        if name_of(&mut self.device)? != self.capabilities.name {
+            return Err(ControlError::DeviceChanged);
+        }
+        for (cluster, effect) in &wanted.effects {
+            self.show_effect(*cluster, *effect)?;
+        }
+        if !wanted.key_colors.is_empty() {
+            let colors: Vec<(u8, Rgb)> = wanted
+                .key_colors
+                .iter()
+                .map(|(zone, color)| (*zone, *color))
+                .collect();
+            self.show_key_colors(&colors)?;
+        }
+        Ok(())
+    }
+
+    /// Stops keeping what was shown, and looking for the device to take
+    /// it back.
+    fn forget_lighting(&mut self) {
+        self.lighting = Lighting::default();
+        self.unseen_events = false;
+        self.look_again = None;
     }
 
     /// Hands the lighting back to the device.
@@ -265,6 +436,7 @@ impl<T: Transport> Session<T> {
     /// back can be tried again.
     pub fn hand_back(&mut self) -> Result<(), ControlError> {
         Self::restore(&mut self.device, &mut self.before)?;
+        self.forget_lighting();
         Ok(())
     }
 
@@ -348,6 +520,15 @@ impl<T: Transport> Drop for Session<T> {
     }
 }
 
+/// The name of a device, or a placeholder for a device without a name.
+fn name_of<T: Transport>(device: &mut Device<T>) -> Result<String, ControlError> {
+    match device.name() {
+        Ok(name) if !name.trim().is_empty() => Ok(name),
+        Ok(_) | Err(DeviceError::FeatureNotSupported(_)) => Ok(UNNAMED.to_owned()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Turns "the device does not have this feature" into `None`.
 fn if_supported<V>(result: Result<V, LightingError>) -> Result<Option<V>, ControlError> {
     match result {
@@ -362,6 +543,7 @@ mod tests {
     use super::*;
     use chrylux_device::SOFTWARE_ID;
     use chrylux_hidpp::{Frame, ReportKind};
+    use chrylux_transport::TransportError;
     use chrylux_transport::mock::MockTransport;
 
     const DEVICE_INDEX: u8 = 0x01;
@@ -1022,6 +1204,299 @@ mod tests {
                 long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]),
             ]
         );
+    }
+
+    /// A report the device sends without being asked.
+    fn event() -> Vec<u8> {
+        let mut event = vec![0x11, DEVICE_INDEX, 0x04, 0x00, 0x01, 0x01, 0x01];
+        event.resize(20, 0);
+        event
+    }
+
+    /// Replies to the first effect of a session on a device with a power
+    /// state: control is taken, the lighting is active.
+    fn queue_first_effect(transport: &mut MockTransport) {
+        queue_take(transport);
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+    }
+
+    /// Replies to the question for the name after the features were
+    /// forgotten.
+    fn queue_name(transport: &mut MockTransport, name: &[u8]) {
+        transport.queue_report(lookup(NAME));
+        transport.queue_report(long(NAME, 0, &[2]));
+        transport.queue_report(long(NAME, 1, name));
+    }
+
+    /// Replies to an effect that is shown again on a device that took the
+    /// lighting back: the name, then control is taken as for the first one.
+    fn queue_effect_again(transport: &mut MockTransport) {
+        queue_name(transport, b"Kb");
+        transport.queue_report(lookup(EFFECTS));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x00, 0x00]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+    }
+
+    #[test]
+    fn lighting_is_shown_again_when_the_device_says_it_is_back() {
+        let device_in_control = long(EFFECTS, CONTROL, &[0x00, 0x00, 0x00]);
+        let take = long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]);
+
+        let mut transport = MockTransport::new();
+        queue_open_with_power(&mut transport);
+        queue_first_effect(&mut transport);
+        // No event waits: nothing is asked.
+        transport.queue_nothing();
+        // Events wait, and the device has the lighting back.
+        transport.queue_report(event());
+        transport.queue_report(event());
+        transport.queue_nothing();
+        transport.queue_report(device_in_control.clone());
+        queue_effect_again(&mut transport);
+        // A second later nothing waits, and nothing is asked.
+        transport.queue_nothing();
+        // Two seconds later the session looks again without an event. The
+        // device took the lighting back once more.
+        transport.queue_nothing();
+        transport.queue_report(device_in_control);
+        queue_effect_again(&mut transport);
+        // After that, nothing is asked without an event.
+        transport.queue_nothing();
+
+        let mut session = open(&mut transport);
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        assert!(!session.wants_attention());
+        session.show_effect(0, RED).unwrap();
+        assert!(session.wants_attention());
+
+        assert_eq!(session.attend(at(0)), Ok(false));
+        assert_eq!(session.attend(at(400)), Ok(true));
+        assert_eq!(session.attend(at(401)), Ok(false));
+        assert_eq!(session.attend(at(402)), Ok(true));
+        assert_eq!(session.attend(at(404)), Ok(false));
+        assert_eq!(session.attend(at(900)), Ok(false));
+        std::mem::forget(session);
+
+        assert_eq!(
+            writes(&transport),
+            vec![
+                take.clone(),
+                static_red(),
+                take.clone(),
+                static_red(),
+                take,
+                static_red(),
+            ]
+        );
+    }
+
+    #[test]
+    fn events_of_a_device_that_still_shows_the_lighting_change_nothing() {
+        let mut transport = MockTransport::new();
+        queue_open_with_power(&mut transport);
+        queue_first_effect(&mut transport);
+        transport.queue_report(event());
+        transport.queue_nothing();
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        // The same a second later: not even asked.
+        transport.queue_report(event());
+        transport.queue_nothing();
+
+        let mut session = open(&mut transport);
+        session.show_effect(0, RED).unwrap();
+        let asked = session.device.transport().written().len();
+        let start = Instant::now();
+
+        assert_eq!(session.attend(start), Ok(false));
+        assert_eq!(session.device.transport().written().len(), asked + 2);
+        assert_eq!(session.attend(start + Duration::from_secs(1)), Ok(false));
+        assert_eq!(session.device.transport().written().len(), asked + 2);
+        std::mem::forget(session);
+
+        assert_eq!(
+            writes(&transport),
+            vec![long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]), static_red()]
+        );
+    }
+
+    #[test]
+    fn lighting_that_is_no_longer_active_is_shown_again() {
+        let mut transport = MockTransport::new();
+        queue_open_with_power(&mut transport);
+        queue_first_effect(&mut transport);
+        // The host is in control, but the lighting is not active.
+        transport.queue_report(event());
+        transport.queue_nothing();
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x02]));
+        queue_name(&mut transport, b"Kb");
+        transport.queue_report(lookup(EFFECTS));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x02]));
+        transport.queue_report(long(EFFECTS, POWER, &[0x01, 0x00]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+
+        let mut session = open(&mut transport);
+        session.show_effect(0, RED).unwrap();
+        assert_eq!(session.attend(Instant::now()), Ok(true));
+        std::mem::forget(session);
+
+        assert_eq!(
+            writes(&transport),
+            vec![
+                long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]),
+                static_red(),
+                long(EFFECTS, POWER, &[0x01, 0x01]),
+                static_red(),
+            ]
+        );
+    }
+
+    #[test]
+    fn key_colors_are_shown_again_with_every_key_they_were_given() {
+        let red = Rgb::new(0xFF, 0, 0);
+        let blue = Rgb::new(0, 0, 0xFF);
+        let take = long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]);
+        let dark = long(
+            EFFECTS,
+            SET_EFFECT,
+            &[0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01],
+        );
+        let one = [1, 0xFF, 0, 0];
+        let two = [2, 0, 0, 0xFF];
+        let end = long(KEYS, 7, &[0; 5]);
+
+        let mut transport = MockTransport::new();
+        queue_open_with_keys(&mut transport);
+        // Red on one key, then blue on another.
+        queue_take(&mut transport);
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(long(KEYS, 1, &[]));
+        transport.queue_report(long(KEYS, 7, &[]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
+        transport.queue_report(long(KEYS, 1, &[]));
+        transport.queue_report(long(KEYS, 7, &[]));
+        // The device is back and has the lighting.
+        transport.queue_report(event());
+        transport.queue_nothing();
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x00, 0x00]));
+        queue_name(&mut transport, b"Kb");
+        transport.queue_report(lookup(EFFECTS));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x00, 0x00]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(lookup(KEYS));
+        transport.queue_report(long(KEYS, 1, &[]));
+        transport.queue_report(long(KEYS, 7, &[]));
+
+        let mut session = open(&mut transport);
+        session.show_key_colors(&[(1, red)]).unwrap();
+        session.show_key_colors(&[(2, blue)]).unwrap();
+        assert_eq!(session.attend(Instant::now()), Ok(true));
+        std::mem::forget(session);
+
+        let both = [one.as_slice(), &two.repeat(3)].concat();
+        assert_eq!(
+            writes(&transport),
+            vec![
+                take.clone(),
+                dark.clone(),
+                long(KEYS, 1, &one.repeat(4)),
+                end.clone(),
+                long(KEYS, 1, &two.repeat(4)),
+                end.clone(),
+                take,
+                dark,
+                long(KEYS, 1, &both),
+                end,
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_is_shown_again_on_another_device() {
+        let mut transport = MockTransport::new();
+        queue_open_with_power(&mut transport);
+        queue_first_effect(&mut transport);
+        transport.queue_report(event());
+        transport.queue_nothing();
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x00, 0x00]));
+        queue_name(&mut transport, b"Xy");
+
+        let mut session = open(&mut transport);
+        session.show_effect(0, RED).unwrap();
+        assert_eq!(
+            session.attend(Instant::now()),
+            Err(ControlError::DeviceChanged)
+        );
+        std::mem::forget(session);
+
+        assert_eq!(
+            writes(&transport),
+            vec![long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]), static_red()]
+        );
+    }
+
+    #[test]
+    fn lighting_that_was_handed_back_or_reported_lost_is_not_shown_again() {
+        let mut transport = MockTransport::new();
+        queue_open_with_power(&mut transport);
+        // An effect, and the lighting is handed back.
+        queue_first_effect(&mut transport);
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]));
+        // Another effect, and the state says that the device took the
+        // lighting back.
+        queue_first_effect(&mut transport);
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x00, 0x00]));
+        transport.queue_report(long(BRIGHTNESS, 1, &[0x00, 0x32]));
+        // An event that nobody takes.
+        transport.queue_report(event());
+
+        let mut session = open(&mut transport);
+        session.show_effect(0, RED).unwrap();
+        session.hand_back().unwrap();
+        assert!(!session.wants_attention());
+        assert_eq!(session.attend(Instant::now()), Ok(false));
+
+        session.show_effect(0, RED).unwrap();
+        assert!(session.wants_attention());
+        assert!(!session.state().unwrap().host_in_control);
+        assert!(!session.wants_attention());
+        let asked = session.device.transport().written().len();
+        assert_eq!(session.attend(Instant::now()), Ok(false));
+        assert_eq!(session.device.transport().written().len(), asked);
+        assert_eq!(session.device.take_events(), Ok(1));
+    }
+
+    #[test]
+    fn transport_that_fails_is_left_alone_until_something_is_shown() {
+        let mut transport = MockTransport::new();
+        queue_open_with_power(&mut transport);
+        queue_first_effect(&mut transport);
+        transport.queue_read_error(TransportError::Io("gone".to_owned()));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+
+        let mut session = open(&mut transport);
+        session.show_effect(0, RED).unwrap();
+        assert_eq!(
+            session.attend(Instant::now()),
+            Err(ControlError::Lighting(LightingError::Device(
+                DeviceError::Transport(TransportError::Io("gone".to_owned()))
+            )))
+        );
+        assert!(!session.wants_attention());
+        assert_eq!(session.attend(Instant::now()), Ok(false));
+
+        session.show_effect(0, RED).unwrap();
+        assert!(session.wants_attention());
+        std::mem::forget(session);
     }
 
     #[test]

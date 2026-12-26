@@ -7,6 +7,11 @@
 //! there and waits for the result without blocking the window. Commands are
 //! therefore handled one after the other, in the order they arrive.
 //!
+//! While a device shows lighting of the host, the worker also looks a few
+//! times a second whether the device sent an event, and shows the lighting
+//! again if the device took it back. No command is needed for that, so it
+//! also happens while the window is closed.
+//!
 //! Only a few commands can wait for the worker. The user interface sends
 //! one at a time, so more than that is not its normal use, and a command
 //! that finds the queue full is refused at once. When the application ends,
@@ -14,9 +19,10 @@
 //! interface sent can keep the lighting from being handed back.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver as Inbox, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use chrylux_control::{ControlError, Controller, DeviceId};
 use tauri::State;
@@ -29,6 +35,10 @@ use crate::dto::{
 
 /// How many commands can wait while the worker is busy with another one.
 const QUEUE: usize = 16;
+
+/// How long the worker waits for a command before it looks for events of
+/// a device that shows lighting of the host.
+const ATTEND_EVERY: Duration = Duration::from_millis(250);
 
 /// One piece of work for the worker.
 type Job = Box<dyn FnOnce(&mut Controller) + Send>;
@@ -60,12 +70,19 @@ impl AppState {
             .spawn(move || {
                 // The controller is created here and never leaves this thread.
                 let mut controller = Controller::new();
-                for job in inbox {
+                // Leaving the loop drops the work that still waits.
+                while let Some(job) = next_job(&inbox, controller.wants_attention()) {
                     if stop.load(Ordering::Acquire) {
-                        // Leaving the loop drops the work that still waits.
                         break;
                     }
-                    job(&mut controller);
+                    // Before a command, so that it meets the lighting the
+                    // device was asked to show.
+                    if let Err(error) = controller.attend(Instant::now()) {
+                        eprintln!("chrylux: the lighting could not be shown again: {error}");
+                    }
+                    if let Some(job) = job {
+                        job(&mut controller);
+                    }
                 }
                 // The application is ending.
                 if let Err(error) = controller.close() {
@@ -149,6 +166,22 @@ impl AppState {
             },
             None => Err(stopped()),
         }
+    }
+}
+
+/// Waits for the next piece of work. `None` means that the application is
+/// ending.
+///
+/// With `attentive`, the wait ends after a short time also without work,
+/// which is `Some(None)`.
+fn next_job(inbox: &Inbox<Job>, attentive: bool) -> Option<Option<Job>> {
+    if !attentive {
+        return inbox.recv().ok().map(Some);
+    }
+    match inbox.recv_timeout(ATTEND_EVERY) {
+        Ok(job) => Some(Some(job)),
+        Err(RecvTimeoutError::Timeout) => Some(None),
+        Err(RecvTimeoutError::Disconnected) => None,
     }
 }
 
@@ -239,6 +272,20 @@ pub async fn hand_back(state: State<'_, AppState>) -> Result<(), CommandError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_that_is_attentive_does_not_wait_for_work_without_end() {
+        let (jobs, inbox) = mpsc::sync_channel::<Job>(1);
+
+        assert!(matches!(next_job(&inbox, true), Some(None)));
+        jobs.send(Box::new(|_| {})).unwrap();
+        assert!(matches!(next_job(&inbox, true), Some(Some(_))));
+        jobs.send(Box::new(|_| {})).unwrap();
+        assert!(matches!(next_job(&inbox, false), Some(Some(_))));
+        drop(jobs);
+        assert!(next_job(&inbox, true).is_none());
+        assert!(next_job(&inbox, false).is_none());
+    }
 
     #[test]
     fn full_queue_refuses_work_and_ending_drops_what_has_not_started() {

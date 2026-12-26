@@ -115,6 +115,10 @@ fn software_id_by_chance() -> u8 {
     u8::try_from(chance).map_or(FIRST_SOFTWARE_ID, |offset| FIRST_SOFTWARE_ID + offset)
 }
 
+/// How many waiting reports are taken from a transport in one go. A device
+/// that never stops sending cannot keep a program busy with more.
+const WAITING_REPORTS: usize = 64;
+
 /// First value of the sub ID byte that is not a feature index. The values
 /// from here on are HID++ 1.0 sub IDs, among them the register accesses, and
 /// the markers of error replies.
@@ -272,6 +276,8 @@ pub struct Device<T> {
     unanswered: bool,
     /// Feature index per feature ID, as resolved through the root feature.
     indexes: BTreeMap<FeatureId, u8>,
+    /// Events the device sent since they were last asked for.
+    events: usize,
 }
 
 impl<T: Transport> Device<T> {
@@ -287,6 +293,7 @@ impl<T: Transport> Device<T> {
             ping_data: 0,
             unanswered: false,
             indexes: BTreeMap::new(),
+            events: 0,
         }
     }
 
@@ -312,6 +319,43 @@ impl<T: Transport> Device<T> {
     /// The transport, for inspection.
     pub const fn transport(&self) -> &T {
         &self.transport
+    }
+
+    /// Takes the reports that wait in the transport, without waiting for
+    /// more, and returns how many events the device sent since this was
+    /// last asked. Events that arrived while a request waited for its reply
+    /// count as well.
+    ///
+    /// An event is a report a device sends without being asked, for example
+    /// when it is in reach again. Nothing is written.
+    pub fn take_events(&mut self) -> Result<usize, DeviceError> {
+        for _ in 0..WAITING_REPORTS {
+            let Some(bytes) = self.transport.read_report(Duration::ZERO)? else {
+                break;
+            };
+            if let Ok(frame) = Frame::parse(&bytes) {
+                self.note_event(&frame);
+            }
+        }
+        Ok(std::mem::take(&mut self.events))
+    }
+
+    /// Forgets the feature indexes learned so far, so that they are looked
+    /// up again. For a device that was out of reach: another device can
+    /// have taken its place, and that device assigns its own indexes.
+    pub fn forget_features(&mut self) {
+        self.indexes.clear();
+    }
+
+    /// Counts `frame` if it is an event of this device: a report with a
+    /// feature index and without the software ID of a request.
+    fn note_event(&mut self, frame: &Frame) {
+        if frame.device_index() == self.device_index
+            && frame.sub_id() < FIRST_RESERVED_SUB_ID
+            && frame.software_id() == 0
+        {
+            self.events = self.events.saturating_add(1);
+        }
     }
 
     /// Sends one request and returns the device's reply.
@@ -536,6 +580,7 @@ impl<T: Transport> Device<T> {
                 continue;
             };
             if !frame.is_reply_to(&request) {
+                self.note_event(&frame);
                 continue;
             }
             match frame.error() {
@@ -956,6 +1001,92 @@ mod tests {
             assert_eq!(SoftwareIds::starting_at(unusable).current(), 0x02);
         }
         assert_eq!(SoftwareIds::starting_at(0x0F).advance(), 0x02);
+    }
+
+    /// A report the device sends without being asked.
+    fn event(device_index: u8, feature_index: u8) -> Vec<u8> {
+        let mut event = vec![0x11, device_index, feature_index, 0x00, 0x01, 0x01, 0x01];
+        event.resize(20, 0);
+        event
+    }
+
+    #[test]
+    fn events_are_counted_also_between_replies_and_nothing_is_written() {
+        let mut transport = MockTransport::new();
+        // One event arrives before the reply to a request.
+        transport.queue_report(event(DEVICE_INDEX, 0x04));
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+        // Two wait afterwards, among reports that are no events of this
+        // device: the reply to other software, an event of another device,
+        // a notification of the receiver and a report that does not parse.
+        transport.queue_report(event(DEVICE_INDEX, 0x0A));
+        transport.queue_report(reply_to(0x03, 0x0A, 5, &[0, 3, 4]));
+        transport.queue_report(event(0x02, 0x04));
+        transport.queue_report([0x10, DEVICE_INDEX, 0x41, 0x11, 0xA1, 0x7C, 0x40]);
+        transport.queue_report([0x11, DEVICE_INDEX, 0x04]);
+        transport.queue_report(event(DEVICE_INDEX, 0x04));
+        transport.queue_nothing();
+        // What arrives later is left for later.
+        transport.queue_report(event(DEVICE_INDEX, 0x04));
+
+        let mut device = device(&mut transport);
+        device.protocol_version().unwrap();
+        assert_eq!(device.take_events(), Ok(3));
+        assert_eq!(device.take_events(), Ok(1));
+        assert_eq!(device.take_events(), Ok(0));
+        assert_eq!(device.transport().written().len(), 1);
+    }
+
+    #[test]
+    fn reports_without_end_do_not_keep_taking_events_busy() {
+        let mut transport = MockTransport::new();
+        for _ in 0..WAITING_REPORTS + 5 {
+            transport.queue_report(event(DEVICE_INDEX, 0x04));
+        }
+
+        let mut device = device(&mut transport);
+        assert_eq!(device.take_events(), Ok(WAITING_REPORTS));
+        assert_eq!(device.take_events(), Ok(5));
+    }
+
+    #[test]
+    fn failed_read_keeps_the_events_counted_so_far() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(event(DEVICE_INDEX, 0x04));
+        transport.queue_read_error(TransportError::Disconnected);
+
+        let mut device = device(&mut transport);
+        assert_eq!(
+            device.take_events(),
+            Err(DeviceError::Transport(TransportError::Disconnected))
+        );
+        assert_eq!(device.take_events(), Ok(1));
+    }
+
+    #[test]
+    fn forgotten_features_are_looked_up_again() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x05, 0, 0]));
+        transport.queue_report(reply(0x05, 0, &[1]));
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x06, 0, 0]));
+        transport.queue_report(reply(0x06, 0, &[1]));
+
+        let mut device = device(&mut transport);
+        device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+        device.forget_features();
+        device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+
+        let indexes: Vec<u8> = device
+            .transport()
+            .written()
+            .iter()
+            .map(|request| request[2])
+            .collect();
+        assert_eq!(indexes, [0x00, 0x05, 0x00, 0x06]);
     }
 
     #[test]
