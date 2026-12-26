@@ -11,7 +11,8 @@ use crate::{Transport, TransportError};
 #[derive(Debug, Default)]
 pub struct MockTransport {
     written: Vec<Vec<u8>>,
-    incoming: VecDeque<Vec<u8>>,
+    incoming: VecDeque<Result<Vec<u8>, TransportError>>,
+    write_errors: VecDeque<TransportError>,
     disconnected: bool,
 }
 
@@ -23,7 +24,19 @@ impl MockTransport {
 
     /// Queues a report that a later [`Transport::read_report`] returns.
     pub fn queue_report(&mut self, report: impl Into<Vec<u8>>) {
-        self.incoming.push_back(report.into());
+        self.incoming.push_back(Ok(report.into()));
+    }
+
+    /// Queues a failure that a later [`Transport::read_report`] returns
+    /// instead of a report.
+    pub fn queue_read_error(&mut self, error: TransportError) {
+        self.incoming.push_back(Err(error));
+    }
+
+    /// Makes one later [`Transport::write_report`] fail with `error`. The
+    /// report of that call is not recorded.
+    pub fn queue_write_error(&mut self, error: TransportError) {
+        self.write_errors.push_back(error);
     }
 
     /// Reports written so far, oldest first.
@@ -42,6 +55,9 @@ impl Transport for MockTransport {
         if self.disconnected {
             return Err(TransportError::Disconnected);
         }
+        if let Some(error) = self.write_errors.pop_front() {
+            return Err(error);
+        }
         self.written.push(report.to_vec());
         Ok(())
     }
@@ -50,7 +66,7 @@ impl Transport for MockTransport {
         if self.disconnected {
             return Err(TransportError::Disconnected);
         }
-        Ok(self.incoming.pop_front())
+        self.incoming.pop_front().transpose()
     }
 }
 
@@ -73,6 +89,33 @@ mod tests {
         assert_eq!(transport.read_report(TIMEOUT).unwrap(), Some(vec![1, 2]));
         assert_eq!(transport.read_report(TIMEOUT).unwrap(), Some(vec![3]));
         assert_eq!(transport.read_report(TIMEOUT).unwrap(), None);
+    }
+
+    #[test]
+    fn queued_read_error_is_returned_once() {
+        let mut transport = MockTransport::new();
+        transport.queue_read_error(TransportError::Io("failed".to_owned()));
+        transport.queue_report([1u8]);
+
+        assert_eq!(
+            transport.read_report(TIMEOUT),
+            Err(TransportError::Io("failed".to_owned()))
+        );
+        assert_eq!(transport.read_report(TIMEOUT).unwrap(), Some(vec![1]));
+    }
+
+    #[test]
+    fn queued_write_error_fails_one_write() {
+        let mut transport = MockTransport::new();
+        transport.queue_write_error(TransportError::Io("failed".to_owned()));
+
+        assert_eq!(
+            transport.write_report(&[1]),
+            Err(TransportError::Io("failed".to_owned()))
+        );
+        transport.write_report(&[2]).unwrap();
+
+        assert_eq!(transport.written(), &[vec![2u8]]);
     }
 
     #[test]

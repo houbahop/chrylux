@@ -12,9 +12,15 @@ repository = "https://github.com/houbahop/chrylux"
 publish = false
 
 [workspace.dependencies]
+chrylux-device = { path = "crates/device" }
 chrylux-hidpp = { path = "crates/hidpp" }
 chrylux-policy = { path = "crates/policy" }
 chrylux-transport = { path = "crates/transport" }
+# Pure Rust backends on both platforms: no C code is compiled or linked.
+hidapi = { version = "2.6.7", default-features = false, features = [
+    "linux-native-basic-udev",
+    "windows-native",
+] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

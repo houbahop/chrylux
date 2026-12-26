@@ -6,11 +6,25 @@ Chrylux speaks HID++ 2.0 to the device directly. It does not need Logitech G HUB
 
 ## Status
 
-This repository contains the protocol foundation. It is not a usable application.
+This repository contains the protocol foundation and a read-only probe. It does not control lighting.
 
 - `crates/hidpp`: HID++ report framing and parsing, without any I/O
 - `crates/policy`: the default-deny allowlist of HID++ features
-- `crates/transport`: the device I/O abstraction, with a scripted mock for tests
+- `crates/transport`: device I/O through `hidapi`, with a scripted mock for tests
+- `crates/device`: HID++ 2.0 requests to one device, each checked against the allowlist
+- `crates/probe`: a command line tool that lists the HID++ features of connected devices
+
+## Probe
+
+```
+cargo run -p chrylux-probe
+```
+
+The probe finds connected Logitech devices and receivers and prints, for each device, its HID++ version, name and feature table, with a column showing whether the allowlist permits each feature.
+
+It only reads. It sends ping, feature lookup, feature table and device name queries, and nothing that changes the device. It does not read serial numbers.
+
+On Linux, the user running the probe needs read and write access to the device's `hidraw` node. A node that carries the HID++ collection together with a keyboard, mouse or other input collection is not opened, and the probe reports it as such.
 
 ## Security
 

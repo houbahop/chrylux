@@ -5,6 +5,8 @@ Status: draft, without independent review. Update it whenever a feature adds a n
 ## Changelog
 
 - 2026-12-24: new.
+- 2026-12-24: update. Added the device layer, the transport backend and the probe to the enforced controls, and the shared device node limit on Linux.
+- 2026-12-26: update. Added the feature index check and the handling of unanswered requests to the enforced controls, and the order of replies on Windows to the known limits.
 
 ## What Chrylux protects
 
@@ -60,8 +62,14 @@ HID++ is one protocol for everything a device can do. The same channel that sets
 ## Enforced in this repository
 
 - `crates/policy` implements the allowlist. A test walks the whole feature ID range and confirms that nothing outside the list is allowed.
-- In `crates/hidpp` and `crates/policy`, indexing, `unwrap`, `expect` and `panic!` are compile errors outside tests. `unsafe` is forbidden in the whole workspace.
-- The frame parser in `crates/hidpp` rejects every report whose length does not match its report ID, and is tested against every report length and report ID.
+- `crates/device` is the only code that turns a request into bytes for a device. It checks the allowlist before it writes, and a test confirms that a refused request sends nothing.
+- A feature index reported by a device is rejected if it lies in the range of HID++ 1.0 sub IDs. A device can therefore not turn a request to an allowed feature into a register access.
+- `crates/transport` opens only vendor-defined collections of devices with the Logitech vendor ID. It never opens the keyboard or mouse collections that carry what the user types. On Linux, where one device node delivers every report of its interface, a node that carries a vendor collection next to any non-vendor collection is not opened at all. This is decided from the node's report descriptor, which is read without opening the node. A descriptor that cannot be classified with certainty, or that parsers may read differently, counts as shared.
+- In the library crates, indexing, `unwrap`, `expect` and `panic!` are compile errors outside tests. `unsafe` is forbidden in the whole workspace.
+- The frame parser in `crates/hidpp` rejects every report whose length does not match its report ID, and is tested against every report length and report ID. Windows pads reports with zeros to the longest report of a collection. That padding is removed on Windows only, and only if it is all zeros. Reports are read into a buffer longer than any report the operating system delivers, so a report is never cut down to a valid length.
+- Requests to a device time out, and reports that are not the expected reply are skipped. After a timeout, a failed read or a failed write the following requests carry another software ID, and nothing but a ping is sent until the device has echoed one. A late reply is therefore not taken for the reply to a later request. The feature indexes learned before are looked up again, because another device may answer at the same address afterwards. The same holds after a HID++ 1.0 error, which is how a receiver reports a device it cannot reach.
+- Text that comes from a device, such as its name, has control characters removed before it is shown.
+- `hidapi` is built with its pure Rust backends for Windows and Linux, so no C code is compiled or linked.
 - The CI and `cargo-deny` rules above are in `.github/workflows/ci.yml` and `deny.toml`.
 
 ## Known limits
@@ -69,6 +77,8 @@ HID++ is one protocol for everything a device can do. The same channel that sets
 - **Other local software.** Any program running as the same user can open the device and send HID++ itself. Chrylux can avoid adding attack surface. It cannot shield the device from other software on the computer.
 - **Firmware.** Chrylux cannot fix flaws in the device or receiver firmware, or in the radio link.
 - **Undocumented protocol.** The lighting features are known from community reverse engineering, not from an official specification. A function assumed to be harmless could behave differently on some firmware. Each feature must be tested on real hardware before it is allowlisted.
+- **Order of replies on Windows.** After an unanswered request Chrylux waits for a ping echo, which relies on replies arriving in the order of the requests. Windows queues the short and the long reports of a device separately, so that order is not guaranteed between a short and a long reply.
+- **Shared device nodes on Linux.** A device that puts its HID++ collection on the same USB interface as a keyboard, mouse or other input collection cannot be used on Linux, because Chrylux does not open such a node.
 - **Lighting is persistent on some devices.** A lighting change may be stored in the device. That is accepted, because it affects appearance only.
 
 ## Not provided

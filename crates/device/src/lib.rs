@@ -1,0 +1,1076 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! HID++ 2.0 requests to one device.
+//!
+//! [`Device`] is the only place in Chrylux that turns a request into bytes
+//! for a transport. Every request names its feature by ID and passes the
+//! allowlist in `chrylux-policy` before anything is written, so a refused
+//! request never reaches the device.
+
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::indexing_slicing,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic
+    )
+)]
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use chrylux_hidpp::{ErrorReply, Frame, FrameError, Hidpp20Error, ReportKind};
+use chrylux_policy::{DenyReason, FeatureId, Verdict, evaluate};
+use chrylux_transport::{Transport, TransportError};
+
+/// Software ID a device handle puts into its requests to recognize its own
+/// replies, until a request stays without a reply.
+pub const SOFTWARE_ID: u8 = 0x0D;
+
+/// Lowest software ID a device handle uses. 0 marks events, and 1 is the ID
+/// of the Linux kernel driver.
+const FIRST_SOFTWARE_ID: u8 = 0x02;
+
+/// Highest software ID. The field is four bits wide.
+const LAST_SOFTWARE_ID: u8 = 0x0F;
+
+/// The software ID to continue with after a request went out and its reply
+/// was not seen.
+const fn next_software_id(current: u8) -> u8 {
+    if current >= LAST_SOFTWARE_ID || current < FIRST_SOFTWARE_ID {
+        FIRST_SOFTWARE_ID
+    } else {
+        current + 1
+    }
+}
+
+/// First value of the sub ID byte that is not a feature index. The values
+/// from here on are HID++ 1.0 sub IDs, among them the register accesses, and
+/// the markers of error replies.
+const FIRST_RESERVED_SUB_ID: u8 = 0x80;
+
+/// How long a device gets to answer one request.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1);
+
+const ROOT: FeatureId = FeatureId(0x0000);
+const FEATURE_SET: FeatureId = FeatureId(0x0001);
+const DEVICE_NAME: FeatureId = FeatureId(0x0005);
+
+const ROOT_GET_FEATURE: u8 = 0;
+const ROOT_PING: u8 = 1;
+const FEATURE_SET_GET_COUNT: u8 = 0;
+const FEATURE_SET_GET_FEATURE_ID: u8 = 1;
+const DEVICE_NAME_GET_COUNT: u8 = 0;
+const DEVICE_NAME_GET_NAME: u8 = 1;
+
+/// HID++ protocol version a device reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtocolVersion {
+    /// Major version. 2 or higher means the device has a feature set.
+    pub major: u8,
+    /// Minor version.
+    pub minor: u8,
+}
+
+impl fmt::Display for ProtocolVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
+
+/// Flags a device attaches to a feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeatureFlags(pub u8);
+
+impl FeatureFlags {
+    /// The feature is obsolete.
+    pub const fn obsolete(self) -> bool {
+        self.0 & 0x80 != 0
+    }
+
+    /// The feature is hidden from end-user software.
+    pub const fn hidden(self) -> bool {
+        self.0 & 0x40 != 0
+    }
+
+    /// The feature is for engineering use.
+    pub const fn engineering(self) -> bool {
+        self.0 & 0x20 != 0
+    }
+}
+
+/// One row of a device's feature table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeatureEntry {
+    /// Index the device assigned to the feature.
+    pub index: u8,
+    /// Feature ID.
+    pub id: FeatureId,
+    /// Flags reported for the feature.
+    pub flags: FeatureFlags,
+    /// Version of the feature.
+    pub version: u8,
+}
+
+/// Why a request did not produce a result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DeviceError {
+    /// The allowlist refused the request. Nothing was sent.
+    Denied {
+        /// Feature the request named.
+        feature: FeatureId,
+        /// Function the request named.
+        function: u8,
+        /// Reason given by the policy.
+        reason: DenyReason,
+    },
+    /// The device does not have this feature.
+    FeatureNotSupported(FeatureId),
+    /// The request could not be encoded.
+    Frame(FrameError),
+    /// The transport failed.
+    Transport(TransportError),
+    /// No reply arrived in time.
+    Timeout,
+    /// The device refused the request with a HID++ 2.0 error.
+    Hidpp20(Hidpp20Error),
+    /// The device refused the request with a HID++ 1.0 error code.
+    Hidpp10(u8),
+    /// The reply did not have the expected content.
+    MalformedReply,
+}
+
+impl fmt::Display for DeviceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Denied {
+                feature,
+                function,
+                reason,
+            } => write!(
+                f,
+                "request to feature {feature} function {function} refused: {reason}"
+            ),
+            Self::FeatureNotSupported(feature) => {
+                write!(f, "device does not support feature {feature}")
+            }
+            Self::Frame(error) => write!(f, "invalid request: {error}"),
+            Self::Transport(error) => write!(f, "{error}"),
+            Self::Timeout => f.write_str("device did not answer in time"),
+            Self::Hidpp20(code) => write!(f, "device refused the request: {code:?}"),
+            Self::Hidpp10(code) => {
+                write!(f, "device refused the request: HID++ 1.0 error {code:#04x}")
+            }
+            Self::MalformedReply => f.write_str("device sent an unexpected reply"),
+        }
+    }
+}
+
+impl std::error::Error for DeviceError {}
+
+impl From<FrameError> for DeviceError {
+    fn from(error: FrameError) -> Self {
+        Self::Frame(error)
+    }
+}
+
+impl From<TransportError> for DeviceError {
+    fn from(error: TransportError) -> Self {
+        Self::Transport(error)
+    }
+}
+
+/// One HID++ device behind a transport.
+#[derive(Debug)]
+pub struct Device<T> {
+    transport: T,
+    device_index: u8,
+    kind: ReportKind,
+    timeout: Duration,
+    /// Software ID of the next request.
+    software_id: u8,
+    ping_data: u8,
+    /// A request went out and its reply was not seen. It may still arrive.
+    unanswered: bool,
+    /// Feature index per feature ID, as resolved through the root feature.
+    indexes: BTreeMap<FeatureId, u8>,
+}
+
+impl<T: Transport> Device<T> {
+    /// Addresses the device at `device_index`, sending requests as `kind` reports.
+    pub fn new(transport: T, device_index: u8, kind: ReportKind) -> Self {
+        Self {
+            transport,
+            device_index,
+            kind,
+            timeout: DEFAULT_TIMEOUT,
+            software_id: SOFTWARE_ID,
+            ping_data: 0,
+            unanswered: false,
+            indexes: BTreeMap::new(),
+        }
+    }
+
+    /// Sets how long the device gets to answer one request.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Device index this handle addresses.
+    pub const fn device_index(&self) -> u8 {
+        self.device_index
+    }
+
+    /// The transport, for inspection.
+    pub const fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    /// Sends one request and returns the device's reply.
+    ///
+    /// The request is checked against the allowlist first. A refused request
+    /// returns [`DeviceError::Denied`] without touching the transport.
+    pub fn call(
+        &mut self,
+        feature: FeatureId,
+        function: u8,
+        params: &[u8],
+    ) -> Result<Frame, DeviceError> {
+        check(feature, function)?;
+        let index = self.feature_index(feature)?;
+        self.exchange(index, function, params, |_| true)
+    }
+
+    /// Asks the device for its HID++ protocol version.
+    pub fn protocol_version(&mut self) -> Result<ProtocolVersion, DeviceError> {
+        let reply = self.ping()?;
+        match reply.params() {
+            [major, minor, ..] => Ok(ProtocolVersion {
+                major: *major,
+                minor: *minor,
+            }),
+            _ => Err(DeviceError::MalformedReply),
+        }
+    }
+
+    /// Reads the device's feature table, root feature included.
+    pub fn features(&mut self) -> Result<Vec<FeatureEntry>, DeviceError> {
+        let reply = self.call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])?;
+        let Some(count) = reply.params().first().copied() else {
+            return Err(DeviceError::MalformedReply);
+        };
+
+        // The count excludes the root feature at index 0.
+        let mut entries = Vec::with_capacity(usize::from(count) + 1);
+        for index in 0..=count {
+            let reply = self.call(FEATURE_SET, FEATURE_SET_GET_FEATURE_ID, &[index])?;
+            // A short reply has room for the ID and the flags only.
+            let [high, low, flags, rest @ ..] = reply.params() else {
+                return Err(DeviceError::MalformedReply);
+            };
+            entries.push(FeatureEntry {
+                index,
+                id: FeatureId(u16::from_be_bytes([*high, *low])),
+                flags: FeatureFlags(*flags),
+                version: rest.first().copied().unwrap_or(0),
+            });
+        }
+        Ok(entries)
+    }
+
+    /// Reads the device's marketing name.
+    ///
+    /// The name comes from the device and may be shown to the user, so
+    /// control characters are dropped.
+    pub fn name(&mut self) -> Result<String, DeviceError> {
+        let reply = self.call(DEVICE_NAME, DEVICE_NAME_GET_COUNT, &[])?;
+        let Some(length) = reply.params().first().copied() else {
+            return Err(DeviceError::MalformedReply);
+        };
+        let length = usize::from(length);
+
+        let mut bytes: Vec<u8> = Vec::with_capacity(length);
+        while bytes.len() < length {
+            let offset = u8::try_from(bytes.len()).map_err(|_| DeviceError::MalformedReply)?;
+            let reply = self.call(DEVICE_NAME, DEVICE_NAME_GET_NAME, &[offset])?;
+            let missing = length - bytes.len();
+            let chunk = reply.params();
+            let chunk = chunk.get(..missing).unwrap_or(chunk);
+            if chunk.is_empty() {
+                return Err(DeviceError::MalformedReply);
+            }
+            bytes.extend_from_slice(chunk);
+        }
+
+        Ok(String::from_utf8_lossy(&bytes)
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect())
+    }
+
+    /// Resolves the index the device assigned to `feature`.
+    ///
+    /// Only called for features that already passed the allowlist.
+    fn feature_index(&mut self, feature: FeatureId) -> Result<u8, DeviceError> {
+        if feature == ROOT {
+            return Ok(0);
+        }
+        if let Some(index) = self.indexes.get(&feature) {
+            return Ok(*index);
+        }
+
+        check(ROOT, ROOT_GET_FEATURE)?;
+        let reply = self.exchange(0, ROOT_GET_FEATURE, &feature.0.to_be_bytes(), |_| true)?;
+        match reply.params().first().copied() {
+            Some(0) => Err(DeviceError::FeatureNotSupported(feature)),
+            // The index comes from the device and becomes the sub ID byte of
+            // later requests. A reserved value there would turn a request to
+            // an allowed feature into something else, such as a register write.
+            Some(index) if index < FIRST_RESERVED_SUB_ID => {
+                self.indexes.insert(feature, index);
+                Ok(index)
+            }
+            Some(_) | None => Err(DeviceError::MalformedReply),
+        }
+    }
+
+    /// Pings the device and returns the reply that echoes this ping.
+    ///
+    /// Every ping carries a different byte that the device echoes. A reply
+    /// with another echo belongs to an earlier ping and is skipped.
+    ///
+    /// A device answers in the order it was asked. Once the echo is here,
+    /// every late reply to an earlier request has arrived before it and was
+    /// dropped, so the handle is in step with the device again.
+    fn ping(&mut self) -> Result<Frame, DeviceError> {
+        check(ROOT, ROOT_PING)?;
+        self.ping_data = self.ping_data.wrapping_add(1);
+        let ping_data = self.ping_data;
+        let reply = self.round_trip(0, ROOT_PING, &[0, 0, ping_data], |reply| {
+            reply.params().get(2) == Some(&ping_data)
+        })?;
+        self.unanswered = false;
+        Ok(reply)
+    }
+
+    /// Sends one request and returns its reply.
+    ///
+    /// If an earlier request stayed without a reply, the device is pinged
+    /// first. Nothing else is sent until a ping was answered.
+    fn exchange(
+        &mut self,
+        feature_index: u8,
+        function: u8,
+        params: &[u8],
+        belongs: impl Fn(&Frame) -> bool,
+    ) -> Result<Frame, DeviceError> {
+        if self.unanswered {
+            self.ping()?;
+        }
+        self.round_trip(feature_index, function, params, belongs)
+    }
+
+    /// Notes that a request may be out without its reply having been seen.
+    ///
+    /// The feature indexes learned so far are forgotten as well. While a
+    /// device is out of reach, another device can take its place, for
+    /// example by being paired to the same receiver slot, and that device
+    /// assigns its own indexes.
+    fn mark_unanswered(&mut self) {
+        self.unanswered = true;
+        self.software_id = next_software_id(self.software_id);
+        self.indexes.clear();
+    }
+
+    /// Writes one request and waits for the reply that belongs to it.
+    ///
+    /// Reports that do not parse, events, replies meant for other software on
+    /// the same device, and replies that `belongs` turns down are skipped
+    /// until the timeout runs out.
+    ///
+    /// After a timeout, a failed read or a failed write the reply may still
+    /// arrive: a write can go out although the transport reported a failure.
+    /// The handle then continues with another software ID and is marked as
+    /// out of step with the device, so that the late reply cannot be taken
+    /// for the reply to a later request.
+    fn round_trip(
+        &mut self,
+        feature_index: u8,
+        function: u8,
+        params: &[u8],
+        belongs: impl Fn(&Frame) -> bool,
+    ) -> Result<Frame, DeviceError> {
+        let request = Frame::request(
+            self.kind,
+            self.device_index,
+            feature_index,
+            function,
+            self.software_id,
+            params,
+        )?;
+        if let Err(error) = self.transport.write_report(&request.to_bytes()) {
+            self.mark_unanswered();
+            return Err(error.into());
+        }
+
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let report = if remaining.is_zero() {
+                Ok(None)
+            } else {
+                self.transport.read_report(remaining)
+            };
+            let bytes = match report {
+                Ok(Some(bytes)) => bytes,
+                unanswered => {
+                    self.mark_unanswered();
+                    return Err(unanswered
+                        .err()
+                        .map_or(DeviceError::Timeout, DeviceError::Transport));
+                }
+            };
+            let Ok(frame) = Frame::parse(&bytes) else {
+                continue;
+            };
+            if !frame.is_reply_to(&request) {
+                continue;
+            }
+            match frame.error() {
+                Some(ErrorReply::Hidpp20 { code, .. }) => return Err(DeviceError::Hidpp20(code)),
+                Some(ErrorReply::Hidpp10 { code, .. }) => {
+                    // A HID++ 1.0 error comes from a receiver that cannot
+                    // reach the device, or from a device without features.
+                    // The device that answers next may be another one, so
+                    // the indexes learned so far are forgotten.
+                    self.indexes.clear();
+                    return Err(DeviceError::Hidpp10(code));
+                }
+                None if belongs(&frame) => return Ok(frame),
+                None => {}
+            }
+        }
+    }
+}
+
+fn check(feature: FeatureId, function: u8) -> Result<(), DeviceError> {
+    match evaluate(feature, function) {
+        Verdict::Allowed => Ok(()),
+        Verdict::Denied(reason) => Err(DeviceError::Denied {
+            feature,
+            function,
+            reason,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrylux_transport::mock::MockTransport;
+
+    const DEVICE_INDEX: u8 = 0x01;
+
+    fn device(transport: &mut MockTransport) -> Device<&mut MockTransport> {
+        Device::new(transport, DEVICE_INDEX, ReportKind::Long)
+    }
+
+    /// A long reply from the device under test to a request with `software_id`.
+    fn reply_to(software_id: u8, feature_index: u8, function: u8, params: &[u8]) -> Vec<u8> {
+        Frame::request(
+            ReportKind::Long,
+            DEVICE_INDEX,
+            feature_index,
+            function,
+            software_id,
+            params,
+        )
+        .unwrap()
+        .to_bytes()
+    }
+
+    /// A long reply to a request with the software ID a new handle starts with.
+    fn reply(feature_index: u8, function: u8, params: &[u8]) -> Vec<u8> {
+        reply_to(SOFTWARE_ID, feature_index, function, params)
+    }
+
+    fn request(feature_index: u8, function: u8, params: &[u8]) -> Vec<u8> {
+        reply(feature_index, function, params)
+    }
+
+    #[test]
+    fn protocol_version_pings_the_root_feature() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+
+        let version = device(&mut transport).protocol_version().unwrap();
+
+        assert_eq!(version, ProtocolVersion { major: 4, minor: 2 });
+        assert_eq!(transport.written(), &[request(0, ROOT_PING, &[0, 0, 1])]);
+    }
+
+    #[test]
+    fn ping_reply_with_another_echo_is_skipped() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_PING, &[9, 9, 0x77]));
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+
+        assert_eq!(
+            device(&mut transport).protocol_version(),
+            Ok(ProtocolVersion { major: 4, minor: 2 })
+        );
+    }
+
+    #[test]
+    fn ping_reply_with_a_wrong_echo_alone_is_a_timeout() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 0x77]));
+
+        assert_eq!(
+            device(&mut transport).protocol_version(),
+            Err(DeviceError::Timeout)
+        );
+    }
+
+    #[test]
+    fn late_reply_to_a_timed_out_request_is_not_taken_for_the_next_one() {
+        let mut transport = MockTransport::new();
+        let mut device = device(&mut transport);
+
+        // The lookup of the device name feature gets no answer in time.
+        assert_eq!(device.name(), Err(DeviceError::Timeout));
+
+        // Its answer arrives late, ahead of the answers to the next requests.
+        let next_id = next_software_id(SOFTWARE_ID);
+        let transport = &mut *device.transport;
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x03, 0, 0]));
+        transport.queue_report(reply_to(next_id, 0, ROOT_PING, &[4, 2, 1]));
+        transport.queue_report(reply_to(next_id, 0, ROOT_GET_FEATURE, &[0x01, 0, 2]));
+        transport.queue_report(reply_to(next_id, 0x01, FEATURE_SET_GET_COUNT, &[7]));
+
+        let count = device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+
+        assert_eq!(count.params().first(), Some(&7));
+        assert_eq!(
+            device.transport().written(),
+            &[
+                request(0, ROOT_GET_FEATURE, &[0x00, 0x05]),
+                reply_to(next_id, 0, ROOT_PING, &[0, 0, 1]),
+                reply_to(next_id, 0, ROOT_GET_FEATURE, &[0x00, 0x01]),
+                reply_to(next_id, 0x01, FEATURE_SET_GET_COUNT, &[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_but_pings_is_sent_until_the_device_answers_one() {
+        let mut transport = MockTransport::new();
+        let mut device = device(&mut transport);
+
+        assert_eq!(device.name(), Err(DeviceError::Timeout));
+        assert_eq!(
+            device.call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[]),
+            Err(DeviceError::Timeout)
+        );
+        assert_eq!(device.name(), Err(DeviceError::Timeout));
+
+        let functions: Vec<u8> = device
+            .transport()
+            .written()
+            .iter()
+            .map(|request| request[3] >> 4)
+            .collect();
+        assert_eq!(functions, vec![ROOT_GET_FEATURE, ROOT_PING, ROOT_PING]);
+    }
+
+    #[test]
+    fn late_reply_is_dropped_even_after_every_software_id_was_used() {
+        let mut transport = MockTransport::new();
+        let mut device = device(&mut transport);
+
+        // One lookup and 13 pings stay without a reply. The software ID is
+        // back at the one the lookup was sent with.
+        assert_eq!(device.name(), Err(DeviceError::Timeout));
+        for _ in 0..13 {
+            assert_eq!(
+                device.call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[]),
+                Err(DeviceError::Timeout)
+            );
+        }
+        assert_eq!(device.software_id, SOFTWARE_ID);
+
+        // The reply to the lookup arrives now, with a software ID that is in use again.
+        let transport = &mut *device.transport;
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x03, 0, 0]));
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 14]));
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x01, 0, 2]));
+        transport.queue_report(reply(0x01, FEATURE_SET_GET_COUNT, &[7]));
+
+        let count = device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+
+        assert_eq!(count.params().first(), Some(&7));
+        assert_eq!(
+            device.transport().written().last(),
+            Some(&request(0x01, FEATURE_SET_GET_COUNT, &[]))
+        );
+    }
+
+    #[test]
+    fn late_reply_after_a_failed_read_is_not_taken_for_the_next_request() {
+        let mut transport = MockTransport::new();
+        let failure = TransportError::Io("read failed".to_owned());
+        transport.queue_read_error(failure.clone());
+        let mut device = device(&mut transport);
+
+        // The lookup of the device name feature is sent, then reading fails.
+        assert_eq!(device.name(), Err(DeviceError::Transport(failure)));
+
+        let next_id = next_software_id(SOFTWARE_ID);
+        let transport = &mut *device.transport;
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x03, 0, 0]));
+        transport.queue_report(reply_to(next_id, 0, ROOT_PING, &[4, 2, 1]));
+        transport.queue_report(reply_to(next_id, 0, ROOT_GET_FEATURE, &[0x01, 0, 2]));
+        transport.queue_report(reply_to(next_id, 0x01, FEATURE_SET_GET_COUNT, &[7]));
+
+        let count = device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+
+        assert_eq!(count.params().first(), Some(&7));
+        assert_eq!(
+            device.transport().written().last(),
+            Some(&reply_to(next_id, 0x01, FEATURE_SET_GET_COUNT, &[]))
+        );
+    }
+
+    #[test]
+    fn late_reply_after_a_failed_write_is_not_taken_for_the_next_request() {
+        let mut transport = MockTransport::new();
+        let failure = TransportError::Io("write failed".to_owned());
+        transport.queue_write_error(failure.clone());
+        let mut device = device(&mut transport);
+
+        // The transport reports a failure for the lookup of the device name
+        // feature, but the request reaches the device.
+        assert_eq!(device.name(), Err(DeviceError::Transport(failure)));
+
+        let next_id = next_software_id(SOFTWARE_ID);
+        let transport = &mut *device.transport;
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x03, 0, 0]));
+        transport.queue_report(reply_to(next_id, 0, ROOT_PING, &[4, 2, 1]));
+        transport.queue_report(reply_to(next_id, 0, ROOT_GET_FEATURE, &[0x01, 0, 2]));
+        transport.queue_report(reply_to(next_id, 0x01, FEATURE_SET_GET_COUNT, &[7]));
+
+        let count = device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+
+        assert_eq!(count.params().first(), Some(&7));
+        assert_eq!(
+            device.transport().written(),
+            &[
+                reply_to(next_id, 0, ROOT_PING, &[0, 0, 1]),
+                reply_to(next_id, 0, ROOT_GET_FEATURE, &[0x00, 0x01]),
+                reply_to(next_id, 0x01, FEATURE_SET_GET_COUNT, &[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn feature_indexes_are_looked_up_again_after_an_unanswered_request() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x0C, 0, 2]));
+        transport.queue_report(reply(0x0C, 0, &[0xAA]));
+        let mut device = device(&mut transport);
+
+        device.call(FeatureId(0x8081), 0, &[]).unwrap();
+        assert_eq!(
+            device.call(FeatureId(0x8081), 1, &[]),
+            Err(DeviceError::Timeout)
+        );
+
+        // The device that answers now has the feature at another index.
+        let next_id = next_software_id(SOFTWARE_ID);
+        let transport = &mut *device.transport;
+        transport.queue_report(reply_to(next_id, 0, ROOT_PING, &[4, 2, 1]));
+        transport.queue_report(reply_to(next_id, 0, ROOT_GET_FEATURE, &[0x05, 0, 2]));
+        transport.queue_report(reply_to(next_id, 0x05, 0, &[0xBB]));
+
+        let reply = device.call(FeatureId(0x8081), 0, &[]).unwrap();
+
+        assert_eq!(reply.params().first(), Some(&0xBB));
+        assert_eq!(
+            device.transport().written(),
+            &[
+                request(0, ROOT_GET_FEATURE, &[0x80, 0x81]),
+                request(0x0C, 0, &[]),
+                request(0x0C, 1, &[]),
+                reply_to(next_id, 0, ROOT_PING, &[0, 0, 1]),
+                reply_to(next_id, 0, ROOT_GET_FEATURE, &[0x80, 0x81]),
+                reply_to(next_id, 0x05, 0, &[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn feature_indexes_are_looked_up_again_after_a_hidpp10_error() {
+        // 0x08: unknown device, 0x09: the receiver cannot reach the device.
+        for code in [0x08u8, 0x09] {
+            let mut transport = MockTransport::new();
+            transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x0C, 0, 2]));
+            transport.queue_report(reply(0x0C, 0, &[0xAA]));
+            transport.queue_report([
+                0x10,
+                DEVICE_INDEX,
+                0x8F,
+                0x0C,
+                0x10 | SOFTWARE_ID,
+                code,
+                0x00,
+            ]);
+            // The device that answers afterwards has the feature at another index.
+            transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x05, 0, 2]));
+            transport.queue_report(reply(0x05, 0, &[0xBB]));
+            let mut device = device(&mut transport);
+
+            device.call(FeatureId(0x8081), 0, &[]).unwrap();
+            assert_eq!(
+                device.call(FeatureId(0x8081), 1, &[]),
+                Err(DeviceError::Hidpp10(code))
+            );
+            let reply = device.call(FeatureId(0x8081), 0, &[]).unwrap();
+
+            assert_eq!(reply.params().first(), Some(&0xBB));
+            assert_eq!(
+                device.transport().written(),
+                &[
+                    request(0, ROOT_GET_FEATURE, &[0x80, 0x81]),
+                    request(0x0C, 0, &[]),
+                    request(0x0C, 1, &[]),
+                    request(0, ROOT_GET_FEATURE, &[0x80, 0x81]),
+                    request(0x05, 0, &[]),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn software_id_changes_after_every_timeout_and_avoids_reserved_ids() {
+        let mut transport = MockTransport::new();
+        let mut device = device(&mut transport);
+
+        let mut seen = Vec::new();
+        for _ in 0..14 {
+            assert_eq!(device.protocol_version(), Err(DeviceError::Timeout));
+            seen.push(device.software_id);
+        }
+
+        let mut distinct = seen.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 14);
+        assert!(seen.iter().all(|id| (0x02..=0x0F).contains(id)));
+        assert_eq!(seen.last(), Some(&SOFTWARE_ID));
+
+        let used: Vec<u8> = device
+            .transport()
+            .written()
+            .iter()
+            .map(|request| request[3] & 0x0F)
+            .collect();
+        assert_eq!(used.first(), Some(&SOFTWARE_ID));
+        assert_eq!(used.get(1), Some(&next_software_id(SOFTWARE_ID)));
+    }
+
+    #[test]
+    fn software_id_stays_the_same_without_a_timeout() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 2]));
+
+        let mut device = device(&mut transport);
+        device.protocol_version().unwrap();
+        device.protocol_version().unwrap();
+
+        assert_eq!(device.software_id, SOFTWARE_ID);
+    }
+
+    #[test]
+    fn hidpp10_device_answers_ping_with_an_error() {
+        let mut transport = MockTransport::new();
+        // Short HID++ 1.0 error: invalid sub ID, for sub ID 0x00 and address 0x1D.
+        transport.queue_report([0x10, DEVICE_INDEX, 0x8F, 0x00, 0x1D, 0x01, 0x00]);
+
+        assert_eq!(
+            device(&mut transport).protocol_version(),
+            Err(DeviceError::Hidpp10(0x01))
+        );
+    }
+
+    #[test]
+    fn denied_request_sends_nothing() {
+        let mut transport = MockTransport::new();
+        // A reply is queued so that a request, if one were sent, would succeed.
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x0E, 0, 0]));
+
+        for feature in [0x00C2, 0x00D0, 0x1814, 0x1B04, 0x1C00, 0x1E00, 0x8100] {
+            let result = device(&mut transport).call(FeatureId(feature), 0, &[]);
+            assert!(
+                matches!(result, Err(DeviceError::Denied { .. })),
+                "feature {feature:#06x} was not denied"
+            );
+        }
+
+        assert!(transport.written().is_empty());
+    }
+
+    #[test]
+    fn call_resolves_the_feature_index_once() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x0C, 0, 2]));
+        transport.queue_report(reply(0x0C, 0, &[0xAA]));
+        transport.queue_report(reply(0x0C, 1, &[0xBB]));
+
+        let mut device = device(&mut transport);
+        let first = device.call(FeatureId(0x8081), 0, &[]).unwrap();
+        let second = device.call(FeatureId(0x8081), 1, &[0x05]).unwrap();
+
+        assert_eq!(first.params().first(), Some(&0xAA));
+        assert_eq!(second.params().first(), Some(&0xBB));
+        assert_eq!(
+            transport.written(),
+            &[
+                request(0, ROOT_GET_FEATURE, &[0x80, 0x81]),
+                request(0x0C, 0, &[]),
+                request(0x0C, 1, &[0x05]),
+            ]
+        );
+    }
+
+    #[test]
+    fn reserved_feature_index_is_rejected_and_nothing_is_sent_to_it() {
+        // 0x80 and 0x82 are the HID++ 1.0 register writes, 0x8F and 0xFF mark errors.
+        for index in [0x80u8, 0x81, 0x82, 0x83, 0x8F, 0xFF] {
+            let mut transport = MockTransport::new();
+            transport.queue_report(reply(0, ROOT_GET_FEATURE, &[index, 0, 0]));
+            // A reply is queued so that a request to that index, if one were sent, would succeed.
+            transport.queue_report(reply(index, 0, &[0xAA]));
+
+            let mut device = device(&mut transport);
+            assert_eq!(
+                device.call(FeatureId(0x8081), 0, &[]),
+                Err(DeviceError::MalformedReply),
+                "index {index:#04x}"
+            );
+            assert!(device.indexes.is_empty());
+            assert_eq!(
+                device.transport().written(),
+                &[request(0, ROOT_GET_FEATURE, &[0x80, 0x81])]
+            );
+        }
+    }
+
+    #[test]
+    fn highest_feature_index_below_the_reserved_range_is_accepted() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x7F, 0, 0]));
+        transport.queue_report(reply(0x7F, 0, &[0xAA]));
+
+        let reply = device(&mut transport)
+            .call(FeatureId(0x8081), 0, &[])
+            .unwrap();
+
+        assert_eq!(reply.params().first(), Some(&0xAA));
+    }
+
+    #[test]
+    fn feature_missing_on_the_device_is_reported() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0, 0, 0]));
+
+        assert_eq!(
+            device(&mut transport).call(FeatureId(0x8081), 0, &[]),
+            Err(DeviceError::FeatureNotSupported(FeatureId(0x8081)))
+        );
+        assert_eq!(transport.written().len(), 1);
+    }
+
+    #[test]
+    fn hidpp20_error_reply_is_returned_as_an_error() {
+        let mut transport = MockTransport::new();
+        let mut error = vec![0x11, DEVICE_INDEX, 0xFF, 0x00, 0x10 | SOFTWARE_ID, 0x02];
+        error.resize(20, 0);
+        transport.queue_report(error);
+
+        assert_eq!(
+            device(&mut transport).protocol_version(),
+            Err(DeviceError::Hidpp20(Hidpp20Error::InvalidArgument))
+        );
+    }
+
+    #[test]
+    fn unrelated_reports_are_skipped() {
+        let mut transport = MockTransport::new();
+        // Not HID++ at all.
+        transport.queue_report([0x01u8, 0x02, 0x03]);
+        // An event: software ID 0.
+        let mut event = vec![0x11, DEVICE_INDEX, 0x00, 0x10, 9, 9, 9];
+        event.resize(20, 0);
+        transport.queue_report(event);
+        // A reply to other software on the same device.
+        let mut foreign = vec![0x11, DEVICE_INDEX, 0x00, 0x15, 9, 9, 9];
+        foreign.resize(20, 0);
+        transport.queue_report(foreign);
+        // A reply from another device on the same receiver.
+        let mut other_device = vec![0x11, 0x02, 0x00, 0x10 | SOFTWARE_ID, 9, 9, 1];
+        other_device.resize(20, 0);
+        transport.queue_report(other_device);
+        transport.queue_report(reply(0, ROOT_PING, &[4, 5, 1]));
+
+        assert_eq!(
+            device(&mut transport).protocol_version(),
+            Ok(ProtocolVersion { major: 4, minor: 5 })
+        );
+    }
+
+    #[test]
+    fn silence_is_a_timeout() {
+        let mut transport = MockTransport::new();
+
+        assert_eq!(
+            device(&mut transport).protocol_version(),
+            Err(DeviceError::Timeout)
+        );
+    }
+
+    #[test]
+    fn transport_failure_is_passed_on() {
+        let mut transport = MockTransport::new();
+        transport.disconnect();
+
+        assert_eq!(
+            device(&mut transport).protocol_version(),
+            Err(DeviceError::Transport(TransportError::Disconnected))
+        );
+    }
+
+    #[test]
+    fn features_lists_the_whole_table() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x01, 0, 2]));
+        transport.queue_report(reply(0x01, FEATURE_SET_GET_COUNT, &[2]));
+        transport.queue_report(reply(0x01, FEATURE_SET_GET_FEATURE_ID, &[0x00, 0x00, 0, 2]));
+        transport.queue_report(reply(0x01, FEATURE_SET_GET_FEATURE_ID, &[0x00, 0x01, 0, 2]));
+        transport.queue_report(reply(
+            0x01,
+            FEATURE_SET_GET_FEATURE_ID,
+            &[0x00, 0xC2, 0x40, 0],
+        ));
+
+        let entries = device(&mut transport).features().unwrap();
+
+        assert_eq!(
+            entries,
+            vec![
+                FeatureEntry {
+                    index: 0,
+                    id: FeatureId(0x0000),
+                    flags: FeatureFlags(0),
+                    version: 2
+                },
+                FeatureEntry {
+                    index: 1,
+                    id: FeatureId(0x0001),
+                    flags: FeatureFlags(0),
+                    version: 2
+                },
+                FeatureEntry {
+                    index: 2,
+                    id: FeatureId(0x00C2),
+                    flags: FeatureFlags(0x40),
+                    version: 0
+                },
+            ]
+        );
+        assert!(entries.last().unwrap().flags.hidden());
+    }
+
+    #[test]
+    fn features_accepts_short_replies_without_a_version() {
+        let short = |feature_index: u8, function: u8, params: &[u8]| {
+            Frame::request(
+                ReportKind::Short,
+                DEVICE_INDEX,
+                feature_index,
+                function,
+                SOFTWARE_ID,
+                params,
+            )
+            .unwrap()
+            .to_bytes()
+        };
+        let mut transport = MockTransport::new();
+        transport.queue_report(short(0, ROOT_GET_FEATURE, &[0x01, 0, 0]));
+        transport.queue_report(short(0x01, FEATURE_SET_GET_COUNT, &[1]));
+        transport.queue_report(short(0x01, FEATURE_SET_GET_FEATURE_ID, &[0x00, 0x00, 0]));
+        transport.queue_report(short(0x01, FEATURE_SET_GET_FEATURE_ID, &[0x80, 0x81, 0x40]));
+
+        let entries = Device::new(&mut transport, DEVICE_INDEX, ReportKind::Short)
+            .features()
+            .unwrap();
+
+        assert_eq!(
+            entries,
+            vec![
+                FeatureEntry {
+                    index: 0,
+                    id: FeatureId(0x0000),
+                    flags: FeatureFlags(0),
+                    version: 0
+                },
+                FeatureEntry {
+                    index: 1,
+                    id: FeatureId(0x8081),
+                    flags: FeatureFlags(0x40),
+                    version: 0
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn name_is_read_in_chunks_and_sanitized() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x03, 0, 0]));
+        transport.queue_report(reply(0x03, DEVICE_NAME_GET_COUNT, &[20]));
+        // 16 bytes per long reply. An escape character is embedded in the name.
+        transport.queue_report(reply(0x03, DEVICE_NAME_GET_NAME, b"G915 KEY\x1bBOARD X"));
+        transport.queue_report(reply(0x03, DEVICE_NAME_GET_NAME, b"YZ!!trailing"));
+
+        let name = device(&mut transport).name().unwrap();
+
+        assert_eq!(name, "G915 KEYBOARD XYZ!!");
+        assert_eq!(
+            transport.written().last(),
+            Some(&request(0x03, DEVICE_NAME_GET_NAME, &[16]))
+        );
+    }
+
+    #[test]
+    fn empty_name_needs_no_chunk_requests() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x03, 0, 0]));
+        transport.queue_report(reply(0x03, DEVICE_NAME_GET_COUNT, &[0]));
+
+        assert_eq!(device(&mut transport).name().unwrap(), "");
+        assert_eq!(transport.written().len(), 2);
+    }
+}
