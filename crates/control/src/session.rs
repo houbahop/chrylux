@@ -2,10 +2,13 @@
 
 //! Lighting of one open device.
 
+use std::collections::HashSet;
+
 use chrylux_device::{Device, DeviceError};
-use chrylux_lighting::LightingError;
 use chrylux_lighting::brightness::{self, BrightnessRange};
 use chrylux_lighting::effects::{self, Cluster, Control, Effect};
+use chrylux_lighting::per_key::{self, Zones};
+use chrylux_lighting::{LightingError, Rgb};
 use chrylux_transport::Transport;
 
 use crate::ControlError;
@@ -19,6 +22,7 @@ pub struct Capabilities {
     name: String,
     brightness: Option<BrightnessRange>,
     clusters: Vec<Cluster>,
+    key_zones: Option<Zones>,
 }
 
 impl Capabilities {
@@ -35,6 +39,14 @@ impl Capabilities {
     /// The clusters of the device with their effects.
     pub fn clusters(&self) -> &[Cluster] {
         &self.clusters
+    }
+
+    /// The zones whose color can be set one by one, if the device has any.
+    ///
+    /// A zone is a key or another single light. They are only offered if
+    /// the device also has the feature that puts the host in control.
+    pub const fn key_zones(&self) -> Option<&Zones> {
+        self.key_zones.as_ref()
     }
 }
 
@@ -82,7 +94,13 @@ impl<T: Transport> Session<T> {
             Err(error) => return Err(error.into()),
         };
         let brightness = if_supported(brightness::range(&mut device))?;
-        let clusters = if_supported(effects::clusters(&mut device))?.unwrap_or_default();
+        let clusters = if_supported(effects::clusters(&mut device))?;
+        // Key colors need the host in control, which is part of the effects.
+        let key_zones = match clusters {
+            Some(_) => if_supported(per_key::zones(&mut device))?.filter(|zones| !zones.is_empty()),
+            None => None,
+        };
+        let clusters = clusters.unwrap_or_default();
         if brightness.is_none() && clusters.is_empty() {
             return Err(ControlError::NoLighting);
         }
@@ -92,6 +110,7 @@ impl<T: Transport> Session<T> {
                 name,
                 brightness,
                 clusters,
+                key_zones,
             },
             before: None,
         })
@@ -154,6 +173,36 @@ impl<T: Transport> Session<T> {
             Self::take_control(&mut self.device, &mut self.before)?;
         }
         effects::set_effect(&mut self.device, target, effect)?;
+        Ok(Shown { took_control })
+    }
+
+    /// Shows `colors`, pairs of a zone and its color, on single keys.
+    ///
+    /// The host takes control of the lighting first, as for an effect.
+    /// Zones that are not named keep what they show. A zone the device does
+    /// not have and a zone that is named twice are refused before anything
+    /// is sent, control included.
+    pub fn show_key_colors(&mut self, colors: &[(u8, Rgb)]) -> Result<Shown, ControlError> {
+        let Some(zones) = &self.capabilities.key_zones else {
+            return Err(ControlError::NoKeyColors);
+        };
+        let mut named = HashSet::with_capacity(colors.len());
+        for (zone, _) in colors {
+            if !zones.contains(*zone) {
+                return Err(LightingError::UnknownZone(*zone).into());
+            }
+            if !named.insert(*zone) {
+                return Err(ControlError::ZoneNamedTwice(*zone));
+            }
+        }
+
+        Self::notice_lost_control(&mut self.device, &mut self.before)?;
+        let took_control = self.before.is_none();
+        if took_control {
+            Self::take_control(&mut self.device, &mut self.before)?;
+        }
+        per_key::set_colors(&mut self.device, zones, colors)?;
+        per_key::commit(&mut self.device)?;
         Ok(Shown { took_control })
     }
 
@@ -248,13 +297,13 @@ mod tests {
     use super::*;
     use chrylux_device::SOFTWARE_ID;
     use chrylux_hidpp::{Frame, ReportKind};
-    use chrylux_lighting::Rgb;
     use chrylux_transport::mock::MockTransport;
 
     const DEVICE_INDEX: u8 = 0x01;
     const NAME: u8 = 0x03;
     const BRIGHTNESS: u8 = 0x14;
     const EFFECTS: u8 = 0x0A;
+    const KEYS: u8 = 0x0B;
 
     const SET_EFFECT: u8 = 1;
     const CONTROL: u8 = 5;
@@ -284,6 +333,26 @@ mod tests {
     /// Replies for opening a device named "Kb" with a brightness from 0 to
     /// 100 and one cluster with the effects off, static and cycle.
     fn queue_open(transport: &mut MockTransport) {
+        queue_open_without_keys(transport);
+        transport.queue_report(lookup(0)); // no key colors
+    }
+
+    /// The same device, with the zones 1 to 7 for key colors.
+    fn queue_open_with_keys(transport: &mut MockTransport) {
+        queue_open_without_keys(transport);
+        transport.queue_report(lookup(KEYS));
+        let mut page = [0u8; 16];
+        page[2] = 0b1111_1110;
+        transport.queue_report(long(KEYS, 0, &page));
+        for number in 1..=2 {
+            let mut page = [0u8; 16];
+            page[1] = number;
+            transport.queue_report(long(KEYS, 0, &page));
+        }
+    }
+
+    /// The replies up to the question for key colors.
+    fn queue_open_without_keys(transport: &mut MockTransport) {
         transport.queue_report(lookup(NAME));
         transport.queue_report(long(NAME, 0, &[2]));
         transport.queue_report(long(NAME, 1, b"Kb"));
@@ -317,6 +386,7 @@ mod tests {
                 match request[2] {
                     EFFECTS => function == SET_EFFECT || (function == CONTROL && request[4] == 1),
                     BRIGHTNESS => function == 2,
+                    KEYS => function != 0,
                     _ => false,
                 }
             })
@@ -347,7 +417,7 @@ mod tests {
         drop(session);
 
         assert!(writes(&transport).is_empty());
-        assert_eq!(transport.written().len(), 11);
+        assert_eq!(transport.written().len(), 12);
     }
 
     #[test]
@@ -370,6 +440,7 @@ mod tests {
         transport.queue_report(long(EFFECTS, 0, &[0xFF, 0x00, 0x01]));
         transport.queue_report(long(EFFECTS, 0, &[0x00, 0x00, 0x00, 0x01, 0x01]));
         transport.queue_report(long(EFFECTS, 0, &[0x00, 0x00, 0x00, 0x01]));
+        transport.queue_report(lookup(0)); // no key colors
 
         let mut session = open(&mut transport);
 
@@ -634,6 +705,77 @@ mod tests {
                 long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]),
                 long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]),
             ]
+        );
+    }
+
+    #[test]
+    fn key_colors_take_control_and_end_with_the_frame() {
+        const BLUE: Rgb = Rgb::new(0, 0, 0xFF);
+        let red = Rgb::new(0xFF, 0, 0);
+        let mut transport = MockTransport::new();
+        queue_open_with_keys(&mut transport);
+        queue_take(&mut transport);
+        transport.queue_report(long(KEYS, 6, &[]));
+        transport.queue_report(long(KEYS, 1, &[]));
+        transport.queue_report(long(KEYS, 7, &[]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]));
+
+        let mut session = open(&mut transport);
+        let zones: Vec<u8> = session.capabilities().key_zones().unwrap().iter().collect();
+        assert_eq!(zones, vec![1, 2, 3, 4, 5, 6, 7]);
+        let colors = [(1, red), (2, red), (3, red), (4, red), (7, BLUE)];
+        assert_eq!(
+            session.show_key_colors(&colors),
+            Ok(Shown { took_control: true })
+        );
+        session.hand_back().unwrap();
+        drop(session);
+
+        assert_eq!(
+            writes(&transport),
+            vec![
+                long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]),
+                long(
+                    KEYS,
+                    6,
+                    &[0xFF, 0, 0, 1, 2, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]
+                ),
+                long(
+                    KEYS,
+                    1,
+                    &[7, 0, 0, 0xFF, 7, 0, 0, 0xFF, 7, 0, 0, 0xFF, 7, 0, 0, 0xFF]
+                ),
+                long(KEYS, 7, &[0; 5]),
+                long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]),
+            ]
+        );
+    }
+
+    #[test]
+    fn refused_key_colors_do_not_take_control() {
+        let mut transport = MockTransport::new();
+        queue_open_with_keys(&mut transport);
+
+        let mut session = open(&mut transport);
+        assert_eq!(
+            session.show_key_colors(&[(1, Rgb::BLACK), (9, Rgb::BLACK)]),
+            Err(ControlError::Lighting(LightingError::UnknownZone(9)))
+        );
+        assert_eq!(
+            session.show_key_colors(&[(1, Rgb::BLACK), (1, Rgb::BLACK)]),
+            Err(ControlError::ZoneNamedTwice(1))
+        );
+        drop(session);
+        assert!(writes(&transport).is_empty());
+
+        // A device without key colors refuses them all.
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        let mut session = open(&mut transport);
+        assert_eq!(session.capabilities().key_zones(), None);
+        assert_eq!(
+            session.show_key_colors(&[(1, Rgb::BLACK)]),
+            Err(ControlError::NoKeyColors)
         );
     }
 

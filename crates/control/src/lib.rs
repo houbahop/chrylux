@@ -58,6 +58,10 @@ pub enum ControlError {
     NoBrightness,
     /// The device has no cluster with this index. Nothing was sent.
     UnknownCluster(u8),
+    /// The device has no keys with a color of their own. Nothing was sent.
+    NoKeyColors,
+    /// A zone was given more than one color. Nothing was sent.
+    ZoneNamedTwice(u8),
 }
 
 impl fmt::Display for ControlError {
@@ -71,6 +75,8 @@ impl fmt::Display for ControlError {
             Self::NoLighting => f.write_str("the device has no lighting that can be set"),
             Self::NoBrightness => f.write_str("the device has no brightness that can be set"),
             Self::UnknownCluster(index) => write!(f, "the device has no cluster {index}"),
+            Self::NoKeyColors => f.write_str("the device has no key colors that can be set"),
+            Self::ZoneNamedTwice(zone) => write!(f, "zone {zone} is named more than once"),
         }
     }
 }
