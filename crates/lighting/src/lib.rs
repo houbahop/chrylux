@@ -64,6 +64,14 @@ pub enum LightingError {
     },
     /// The device did not report this zone. Nothing was sent.
     UnknownZone(u8),
+    /// Taking control of the lighting failed, and so did writing back the
+    /// control state the device was in. The device may be under host control.
+    ControlNotRestored {
+        /// Why control could not be taken.
+        taking: Box<LightingError>,
+        /// Why the previous state could not be written back.
+        restoring: Box<LightingError>,
+    },
 }
 
 impl fmt::Display for LightingError {
@@ -78,6 +86,11 @@ impl fmt::Display for LightingError {
                 write!(f, "cluster {cluster} does not have effect {effect:#06x}")
             }
             Self::UnknownZone(zone) => write!(f, "device does not have zone {zone}"),
+            Self::ControlNotRestored { taking, restoring } => write!(
+                f,
+                "{taking}. In addition, the previous lighting control state \
+                 could not be written back: {restoring}"
+            ),
         }
     }
 }

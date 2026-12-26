@@ -245,6 +245,20 @@ impl<T: Transport> Device<T> {
         self.exchange(index, function, params, |_| true)
     }
 
+    /// Asks the device whether it has `feature`.
+    ///
+    /// For the allowlist this counts as a request to function 0 of the
+    /// feature. A refused feature returns [`DeviceError::Denied`] without
+    /// touching the transport.
+    pub fn supports(&mut self, feature: FeatureId) -> Result<bool, DeviceError> {
+        check(feature, 0)?;
+        match self.feature_index(feature) {
+            Ok(_) => Ok(true),
+            Err(DeviceError::FeatureNotSupported(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Asks the device for its HID++ protocol version.
     pub fn protocol_version(&mut self) -> Result<ProtocolVersion, DeviceError> {
         let reply = self.ping()?;
@@ -829,6 +843,40 @@ mod tests {
             );
         }
 
+        assert!(transport.written().is_empty());
+    }
+
+    #[test]
+    fn supports_asks_the_device_and_keeps_the_index() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x0C, 0, 2]));
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x00, 0, 0]));
+        transport.queue_report(reply(0x0C, 0, &[0xAA]));
+        let mut device = device(&mut transport);
+
+        assert_eq!(device.supports(FeatureId(0x8081)), Ok(true));
+        assert_eq!(device.supports(FeatureId(0x8040)), Ok(false));
+        device.call(FeatureId(0x8081), 0, &[]).unwrap();
+
+        assert_eq!(
+            device.transport().written(),
+            &[
+                request(0, ROOT_GET_FEATURE, &[0x80, 0x81]),
+                request(0, ROOT_GET_FEATURE, &[0x80, 0x40]),
+                request(0x0C, 0, &[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn supports_refuses_a_denied_feature_without_asking() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x0E, 0, 0]));
+
+        assert!(matches!(
+            device(&mut transport).supports(FeatureId(0x8100)),
+            Err(DeviceError::Denied { .. })
+        ));
         assert!(transport.written().is_empty());
     }
 

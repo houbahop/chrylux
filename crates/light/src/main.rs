@@ -14,11 +14,14 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use chrylux_device::{Device, DeviceError};
+#[cfg(test)]
+use chrylux_hidpp::Frame;
 use chrylux_hidpp::{DEVICE_INDEX_DIRECT, ReportKind};
 use chrylux_lighting::effects::{self, Cluster, Control, Effect, HostControl, Location};
 use chrylux_lighting::{LightingError, Rgb, brightness, per_key};
-use chrylux_transport::TransportError;
+use chrylux_policy::FeatureId;
 use chrylux_transport::hid::{HidEnumerator, HidTransport};
+use chrylux_transport::{Transport, TransportError};
 
 use args::Command;
 
@@ -63,6 +66,9 @@ const SCAN_ATTEMPTS: usize = 3;
 /// Pause before the devices are looked at again.
 const SCAN_PAUSE: Duration = Duration::from_millis(500);
 
+/// The lighting features, any of which makes a device worth showing.
+const LIGHTING_FEATURES: [FeatureId; 3] = [brightness::FEATURE, effects::FEATURE, per_key::FEATURE];
+
 /// Device indexes to look at: the device itself, then the slots of a receiver.
 const DEVICE_INDEXES: [u8; 7] = [DEVICE_INDEX_DIRECT, 1, 2, 3, 4, 5, 6];
 
@@ -75,7 +81,7 @@ enum Failure {
     NoClusterWithEffect,
     /// Lighting control could not be handed back.
     NotHandedBack {
-        /// What went wrong while applying the lighting, if anything.
+        /// What went wrong before that, if anything.
         applying: Option<LightingError>,
         /// What went wrong while handing control back.
         handback: LightingError,
@@ -88,7 +94,7 @@ impl fmt::Display for Failure {
             Self::Transport(error) => write!(f, "{error}"),
             Self::Lighting(error) => write!(f, "{error}"),
             Self::NoDevice => f.write_str(
-                "no connected Logitech device with lighting effects answered. \
+                "no connected Logitech device with the lighting feature for this command answered. \
                  Check that it is switched on and that this user may open its HID device.",
             ),
             Self::NoClusterWithEffect => f.write_str("the device does not have this effect"),
@@ -146,13 +152,20 @@ fn main() -> ExitCode {
             println!("chrylux-light {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        Command::Info => with_device(info),
-        Command::Brightness(value) => with_device(|device| show_or_set_brightness(device, value)),
-        Command::Release => with_device(release),
-        Command::Effect { effect, hold } => with_device(|device| show_effect(device, effect, hold)),
-        Command::Keys { color, zones, hold } => {
-            with_device(|device| light_keys(device, color, &zones, hold))
+        Command::Info => with_device(Needs::Any(&LIGHTING_FEATURES), info),
+        Command::Brightness(value) => with_device(Needs::All(&[brightness::FEATURE]), |device| {
+            show_or_set_brightness(device, value)
+        }),
+        Command::Release => with_device(Needs::All(&[effects::FEATURE]), release),
+        Command::Effect { effect, hold } => {
+            with_device(Needs::All(&[effects::FEATURE]), |device| {
+                show_effect(device, effect, hold)
+            })
         }
+        Command::Keys { color, zones, hold } => with_device(
+            Needs::All(&[effects::FEATURE, per_key::FEATURE]),
+            |device| light_keys(device, color, &zones, hold),
+        ),
     };
 
     match outcome {
@@ -164,11 +177,23 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs `action` on the first connected device that has lighting effects.
+/// The features a device must have for a command.
+#[derive(Debug, Clone, Copy)]
+enum Needs {
+    /// Every one of these.
+    All(&'static [FeatureId]),
+    /// At least one of these.
+    Any(&'static [FeatureId]),
+}
+
+/// Runs `action` on the first connected device that has the needed features.
 ///
 /// A wireless device that is asleep can miss the first requests, so the
 /// devices are looked at again after a pause if none answered.
-fn with_device(action: impl FnOnce(&mut Handle<'_>) -> Result<(), Failure>) -> Result<(), Failure> {
+fn with_device(
+    needs: Needs,
+    action: impl FnOnce(&mut Handle<'_>) -> Result<(), Failure>,
+) -> Result<(), Failure> {
     let enumerator = HidEnumerator::new()?;
     for attempt in 0..SCAN_ATTEMPTS {
         if attempt > 0 {
@@ -182,7 +207,9 @@ fn with_device(action: impl FnOnce(&mut Handle<'_>) -> Result<(), Failure>) -> R
                 continue;
             }
             for index in DEVICE_INDEXES {
-                if has_lighting_effects(&mut transport, index) {
+                let mut scan =
+                    Device::new(&mut transport, index, ReportKind::Long).with_timeout(SCAN_TIMEOUT);
+                if scan.protocol_version().is_ok() && has_features(&mut scan, needs) {
                     let mut device = Device::new(&mut transport, index, ReportKind::Long);
                     return action(&mut device);
                 }
@@ -192,9 +219,14 @@ fn with_device(action: impl FnOnce(&mut Handle<'_>) -> Result<(), Failure>) -> R
     Err(Failure::NoDevice)
 }
 
-fn has_lighting_effects(transport: &mut HidTransport, index: u8) -> bool {
-    let mut device = Device::new(transport, index, ReportKind::Long).with_timeout(SCAN_TIMEOUT);
-    device.protocol_version().is_ok() && effects::control(&mut device).is_ok()
+/// Whether the device has what `needs` asks for. A failed lookup counts as
+/// "does not have".
+fn has_features<T: Transport>(device: &mut Device<T>, needs: Needs) -> bool {
+    let mut has = |feature: &FeatureId| device.supports(*feature).unwrap_or(false);
+    match needs {
+        Needs::All(features) => features.iter().all(&mut has),
+        Needs::Any(features) => features.iter().any(&mut has),
+    }
 }
 
 /// Turns "the device does not have this feature" into `None`.
@@ -209,17 +241,19 @@ fn if_supported<T>(result: Result<T, LightingError>) -> Result<Option<T>, Failur
 fn info(device: &mut Handle<'_>) -> Result<(), Failure> {
     println!("Device: {}", device.name()?);
 
-    let control = effects::control(device)?;
-    println!(
-        "Lighting control: mode {}, flags {:#04x}{}",
-        control.mode,
-        control.flags,
-        match control {
-            Control::HOST => " (host)",
-            Control::DEVICE => " (device)",
-            _ => "",
-        }
-    );
+    match if_supported(effects::control(device))? {
+        Some(control) => println!(
+            "Lighting control: mode {}, flags {:#04x}{}",
+            control.mode,
+            control.flags,
+            match control {
+                Control::HOST => " (host)",
+                Control::DEVICE => " (device)",
+                _ => "",
+            }
+        ),
+        None => println!("Lighting control: not available"),
+    }
 
     match if_supported(brightness::range(device))? {
         Some(range) => {
@@ -232,7 +266,7 @@ fn info(device: &mut Handle<'_>) -> Result<(), Failure> {
         None => println!("Brightness: not available"),
     }
 
-    for cluster in effects::clusters(device)? {
+    for cluster in if_supported(effects::clusters(device))?.unwrap_or_default() {
         let names: Vec<String> = cluster
             .effects()
             .iter()
@@ -374,7 +408,13 @@ fn under_host_control(
     hold: Duration,
     apply: impl FnOnce(&mut Handle<'_>) -> Result<(), LightingError>,
 ) -> Result<(), Failure> {
-    let mut host = HostControl::take(device)?;
+    let mut host = HostControl::take(device).map_err(|error| match error {
+        LightingError::ControlNotRestored { taking, restoring } => Failure::NotHandedBack {
+            applying: Some(*taking),
+            handback: *restoring,
+        },
+        other => other.into(),
+    })?;
     let applied = apply(host.device());
     if applied.is_ok() {
         println!("Holding the lighting for {} s.", hold.as_secs());
@@ -424,6 +464,61 @@ mod tests {
     }
 
     #[test]
+    fn devices_are_chosen_by_the_features_a_command_needs() {
+        use chrylux_transport::mock::MockTransport;
+
+        // Root lookups: brightness present, effects absent, per-key absent.
+        fn lookups(transport: &mut MockTransport, indexes: &[u8]) {
+            for index in indexes {
+                let reply = Frame::request(
+                    ReportKind::Long,
+                    1,
+                    0,
+                    0,
+                    chrylux_device::SOFTWARE_ID,
+                    &[*index, 0, 0],
+                )
+                .unwrap();
+                transport.queue_report(reply.to_bytes());
+            }
+        }
+
+        let mut transport = MockTransport::new();
+        lookups(&mut transport, &[0x14]);
+        let mut device = Device::new(&mut transport, 1, ReportKind::Long);
+        assert!(has_features(
+            &mut device,
+            Needs::All(&[brightness::FEATURE])
+        ));
+
+        let mut transport = MockTransport::new();
+        lookups(&mut transport, &[0x00]);
+        let mut device = Device::new(&mut transport, 1, ReportKind::Long);
+        assert!(!has_features(&mut device, Needs::All(&[effects::FEATURE])));
+
+        // Effects present, per-key absent: not enough for key colors.
+        let mut transport = MockTransport::new();
+        lookups(&mut transport, &[0x0A, 0x00]);
+        let mut device = Device::new(&mut transport, 1, ReportKind::Long);
+        assert!(!has_features(
+            &mut device,
+            Needs::All(&[effects::FEATURE, per_key::FEATURE])
+        ));
+
+        // Brightness absent, effects present: enough for the info command.
+        let mut transport = MockTransport::new();
+        lookups(&mut transport, &[0x00, 0x0A]);
+        let mut device = Device::new(&mut transport, 1, ReportKind::Long);
+        assert!(has_features(&mut device, Needs::Any(&LIGHTING_FEATURES)));
+
+        // No answer at all counts as "does not have".
+        let mut transport = MockTransport::new();
+        let mut device =
+            Device::new(&mut transport, 1, ReportKind::Long).with_timeout(Duration::from_millis(1));
+        assert!(!has_features(&mut device, Needs::Any(&LIGHTING_FEATURES)));
+    }
+
+    #[test]
     fn failed_handback_is_always_reported() {
         let unknown_zone = LightingError::UnknownZone(7);
         let malformed = LightingError::MalformedReply;
@@ -453,9 +548,7 @@ mod tests {
 
     #[test]
     fn missing_feature_is_not_a_failure() {
-        let missing = LightingError::Device(DeviceError::FeatureNotSupported(
-            chrylux_policy::FeatureId(0x8040),
-        ));
+        let missing = LightingError::Device(DeviceError::FeatureNotSupported(FeatureId(0x8040)));
         assert!(matches!(if_supported::<()>(Err(missing)), Ok(None)));
         assert!(matches!(if_supported(Ok(5)), Ok(Some(5))));
         assert!(if_supported::<()>(Err(LightingError::MalformedReply)).is_err());

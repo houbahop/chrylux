@@ -17,7 +17,8 @@ use chrylux_transport::Transport;
 
 use crate::{LightingError, Rgb};
 
-const FEATURE: FeatureId = FeatureId(0x8071);
+/// The HID++ feature behind this module.
+pub const FEATURE: FeatureId = FeatureId(0x8071);
 
 const GET_INFO: u8 = 0;
 const SET_CLUSTER_EFFECT: u8 = 1;
@@ -347,21 +348,26 @@ pub struct HostControl<'a, T: Transport> {
 impl<'a, T: Transport> HostControl<'a, T> {
     /// Reads the control state of the device, then puts the host in control.
     ///
-    /// If the state cannot be read, control is not taken.
+    /// If the state cannot be read, control is not taken. If taking control
+    /// fails, the state read before is written back, because the request may
+    /// have reached the device without its reply coming back. If that fails
+    /// as well, the error is [`LightingError::ControlNotRestored`].
     pub fn take(device: &'a mut Device<T>) -> Result<Self, LightingError> {
         let previous = control(device)?;
-        let host = Self {
+        if let Err(taking) = set_control(device, Control::HOST) {
+            return Err(match set_control(device, previous) {
+                Ok(()) => taking,
+                Err(restoring) => LightingError::ControlNotRestored {
+                    taking: Box::new(taking),
+                    restoring: Box::new(restoring),
+                },
+            });
+        }
+        Ok(Self {
             device,
             previous,
             released: false,
-        };
-        if let Err(error) = set_control(host.device, Control::HOST) {
-            // The request may have reached the device without its reply
-            // coming back, so the previous state is written again on drop.
-            drop(host);
-            return Err(error);
-        }
-        Ok(host)
+        })
     }
 
     /// The device, for lighting requests under host control.
@@ -769,6 +775,37 @@ mod tests {
         assert_eq!(
             requests(&transport),
             vec![long(INDEX, SOFTWARE_CONTROL, &[READ_CONTROL])]
+        );
+    }
+
+    #[test]
+    fn failed_take_and_failed_restore_are_both_reported() {
+        let mut transport = ready();
+        transport.queue_report(long(INDEX, SOFTWARE_CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(crate::testing::error_reply(INDEX, SOFTWARE_CONTROL, 0x02));
+        transport.queue_report(crate::testing::error_reply(INDEX, SOFTWARE_CONTROL, 0x08));
+
+        let mut device = device(&mut transport);
+        let error = HostControl::take(&mut device).unwrap_err();
+
+        let LightingError::ControlNotRestored { taking, restoring } = &error else {
+            panic!("unexpected error {error:?}");
+        };
+        assert!(matches!(**taking, LightingError::Device(_)));
+        assert!(matches!(**restoring, LightingError::Device(_)));
+        assert_ne!(taking, restoring);
+        assert!(
+            error
+                .to_string()
+                .contains("the previous lighting control state could not be written back")
+        );
+        assert_eq!(
+            requests(&transport),
+            vec![
+                long(INDEX, SOFTWARE_CONTROL, &[READ_CONTROL]),
+                long(INDEX, SOFTWARE_CONTROL, &[WRITE_CONTROL, 0x03, 0x04]),
+                long(INDEX, SOFTWARE_CONTROL, &[WRITE_CONTROL, 0x02, 0x06]),
+            ]
         );
     }
 

@@ -13,10 +13,8 @@ publish.workspace = true
 chrylux-device.workspace = true
 chrylux-hidpp.workspace = true
 chrylux-lighting.workspace = true
-chrylux-transport.workspace = true
-
-[dev-dependencies]
 chrylux-policy.workspace = true
+chrylux-transport.workspace = true
 
 [lints]
 workspace = true

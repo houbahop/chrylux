@@ -16,7 +16,8 @@ use chrylux_transport::Transport;
 
 use crate::{LightingError, Rgb};
 
-const FEATURE: FeatureId = FeatureId(0x8081);
+/// The HID++ feature behind this module.
+pub const FEATURE: FeatureId = FeatureId(0x8081);
 
 const GET_INFO: u8 = 0;
 const SET_ZONES: u8 = 1;
