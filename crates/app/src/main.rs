@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Chrylux desktop application.
+//!
+//! The window shows a user interface that is compiled into the binary. The
+//! user interface is the least trusted part of the application, so it gets
+//! exactly six commands, all of them about lighting, and no other way to
+//! reach the device, the file system, the network or other programs:
+//!
+//! - The commands are declared in `build.rs`, and the single capability in
+//!   `capabilities/main.json` allows them for the main window and allows
+//!   nothing else.
+//! - Each command takes typed values, see [`dto`], and passes them to
+//!   `chrylux-control`, where they are checked against what the device
+//!   reported.
+//! - The window cannot leave the pages of the application, see
+//!   [`is_app_url`], and the content security policy in `tauri.conf.json`
+//!   allows scripts and styles from those pages only.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::indexing_slicing,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic
+    )
+)]
+
+mod commands;
+mod dto;
+
+use std::process::ExitCode;
+
+use tauri::{Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
+
+use commands::AppState;
+
+/// Label of the only window. The capability names it.
+const MAIN_WINDOW: &str = "main";
+
+fn main() -> ExitCode {
+    let app = tauri::Builder::default()
+        .manage(AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            commands::scan_devices,
+            commands::open_device,
+            commands::device_state,
+            commands::set_brightness,
+            commands::show_effect,
+            commands::hand_back,
+        ])
+        .setup(|app| {
+            WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
+                .title("Chrylux")
+                .inner_size(960.0, 680.0)
+                .min_inner_size(640.0, 480.0)
+                .on_navigation(is_app_url)
+                .build()?;
+            Ok(())
+        })
+        .build(tauri::generate_context!());
+
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            eprintln!("chrylux: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    app.run(|handle, event| {
+        if let RunEvent::Exit = event {
+            // The lighting goes back to the device before the process ends.
+            handle.state::<AppState>().close();
+        }
+    });
+    ExitCode::SUCCESS
+}
+
+/// Whether `url` is a page of the application itself.
+///
+/// The window is only allowed to load these. A link or a script that tries
+/// to send the window anywhere else is stopped, so the commands are never
+/// within reach of a page that was not compiled into the binary.
+fn is_app_url(url: &Url) -> bool {
+    let host = url.host_str();
+    let default_port = url.port().is_none();
+    let plain = url.username().is_empty() && url.password().is_none();
+    let known = match url.scheme() {
+        // Linux serves the application from its own scheme.
+        "tauri" => host == Some("localhost"),
+        // Windows serves it from a host name that the web view maps to the
+        // application and that is never looked up on the network.
+        "http" | "https" => host == Some("tauri.localhost"),
+        _ => false,
+    };
+    known && default_port && plain
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allowed(url: &str) -> bool {
+        is_app_url(&Url::parse(url).unwrap())
+    }
+
+    #[test]
+    fn pages_of_the_application_are_allowed() {
+        assert!(allowed("tauri://localhost"));
+        assert!(allowed("tauri://localhost/index.html"));
+        assert!(allowed("http://tauri.localhost/"));
+        assert!(allowed("https://tauri.localhost/index.html#top"));
+    }
+
+    #[test]
+    fn everything_else_is_stopped() {
+        for url in [
+            "https://example.com/",
+            "http://localhost/",
+            "http://localhost:4200/",
+            "http://127.0.0.1/",
+            "http://tauri.localhost:8080/",
+            "http://tauri.localhost.example.com/",
+            "http://user@tauri.localhost/",
+            "http://example.com/?tauri.localhost",
+            "tauri://example.com/",
+            "tauri://localhost:1/",
+            "file:///C:/Windows/win.ini",
+            "data:text/html,<p>x</p>",
+            "javascript:alert(1)",
+            "about:blank",
+            "ipc://localhost/",
+            "ms-settings:privacy",
+        ] {
+            assert!(!allowed(url), "{url}");
+        }
+    }
+}

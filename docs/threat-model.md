@@ -8,6 +8,7 @@ Status: draft, without independent review. Update it whenever a feature adds a n
 - 2026-12-24: update. Added the device layer, the transport backend and the probe to the enforced controls, and the shared device node limit on Linux.
 - 2026-12-26: update. Added the feature index check and the handling of unanswered requests to the enforced controls, and the order of replies on Windows to the known limits.
 - 2026-12-26: update. Added the function allowlist of the lighting features, the checks of the lighting layer and the handback of lighting control to the enforced controls. Added host control after an abrupt stop, the device's own dimming and a device change between requests to the known limits, and revised the limit on stored lighting.
+- 2026-12-26: update. Added the command layer for a user interface and the application shell with its permissions, content security policy and navigation rule to the enforced controls. Added the web view and its debugging interface to the known limits, and restated the dependency requirement.
 
 ## What Chrylux protects
 
@@ -55,7 +56,7 @@ HID++ is one protocol for everything a device can do. The same channel that sets
 
 ### The supply chain is compromised
 
-- Few dependencies, lockfiles committed, crates only from crates.io.
+- Few direct dependencies, each added for a stated purpose and without features that are not needed. Lockfiles committed, crates only from crates.io.
 - CI runs with read-only permissions and without secrets, and third-party actions are pinned to a commit.
 - `cargo-deny` checks advisories, licenses and sources on every change.
 - Release artifacts must be signed. Any update mechanism must verify signatures.
@@ -78,9 +79,18 @@ HID++ is one protocol for everything a device can do. The same channel that sets
 - `hidapi` is built with its pure Rust backends for Windows and Linux, so no C code is compiled or linked.
 - The CI and `cargo-deny` rules above are in `.github/workflows/ci.yml` and `deny.toml`.
 
+- `crates/control` is the only way from a user interface to a device. It offers a scan, a session with one device, effects, brightness and the handback of the lighting. A device is named by a number that the scan hands out and that carries no path or address. There is no parameter for a HID++ feature, a function or report bytes.
+- `crates/app` declares its six commands in `build.rs`, and its only capability allows these six for the main window. It grants no other permission: none of the framework's own commands for windows, events, paths or menus, and no plugin for the shell, the file system, HTTP, dialogs or updates is compiled in. The framework is built without its default features, so permissions cannot be changed while the application runs.
+- Values that come from the user interface are read into types that reject unknown fields and out-of-range numbers, and are turned into values of the lighting layer before use. A color is parsed from text, and a cluster is looked up in what the device reported.
+- The user interface is compiled into the binary in every build. No address of a development server is configured. The window may load the pages of the application only: a navigation to any other address is stopped, and the window cannot open further windows.
+- The content security policy allows scripts, styles, images and fonts from the application's own files only, and connections to the command interface only. Inline scripts, inline styles and `eval` are not allowed, and the default for everything else is to refuse. The framework's global script object is switched off and the prototype of `Object` is frozen.
+- These rules were checked on Windows in the running application, by calling commands and loading resources from inside its window: commands outside the six, an inline script, `eval`, an inline style, a request to another host and a navigation to another host were all refused.
+- When the application ends, the lighting is handed back to the device.
+
 ## Known limits
 
-- **Other local software.** Any program running as the same user can open the device and send HID++ itself. Chrylux can avoid adding attack surface. It cannot shield the device from other software on the computer.
+- **Other local software.** Any program running as the same user can open the device and send HID++ itself. Chrylux can avoid adding attack surface. It cannot shield the device from other software on the computer. The same holds for the web view: on Windows, a program that controls the environment Chrylux is started in can switch on the debugging interface of the web view and call the six commands through it.
+- **The web view.** The window is drawn by the web view of the operating system, WebView2 on Windows and WebKitGTK on Linux. Its flaws are fixed by updates of the operating system, not by Chrylux. The application framework and the libraries it needs make up most of the dependencies.
 - **Firmware.** Chrylux cannot fix flaws in the device or receiver firmware, or in the radio link.
 - **Undocumented protocol.** The lighting features are known from community reverse engineering, not from an official specification. A function assumed to be harmless could behave differently on some firmware. Each feature must be tested on real hardware before it is allowlisted.
 - **Order of replies on Windows.** After an unanswered request Chrylux waits for a ping echo, which relies on replies arriving in the order of the requests. Windows queues the short and the long reports of a device separately, so that order is not guaranteed between a short and a long reply.
