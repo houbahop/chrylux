@@ -374,16 +374,28 @@ impl<T: Transport> Device<T> {
     ///
     /// An event is a report a device sends without being asked, for example
     /// when it is in reach again. Nothing is written.
+    ///
+    /// No more reports are read in one call than a fixed number. If more
+    /// wait, that counts as one event, because an event can be among them.
     pub fn take_events(&mut self) -> Result<usize, DeviceError> {
+        self.skip_waiting()?;
+        Ok(std::mem::take(&mut self.events))
+    }
+
+    /// Reads the reports that wait in the transport, without waiting for
+    /// more, and counts the events among them.
+    fn skip_waiting(&mut self) -> Result<(), DeviceError> {
         for _ in 0..WAITING_REPORTS {
             let Some(bytes) = self.transport.read_report(Duration::ZERO)? else {
-                break;
+                return Ok(());
             };
             if let Ok(frame) = Frame::parse(&bytes) {
                 self.note_event(&frame);
             }
         }
-        Ok(std::mem::take(&mut self.events))
+        // What was not read can be an event.
+        self.events = self.events.saturating_add(1);
+        Ok(())
     }
 
     /// Forgets the feature indexes learned so far, so that they are looked
@@ -578,9 +590,10 @@ impl<T: Transport> Device<T> {
 
     /// Writes one request and waits for the reply that belongs to it.
     ///
-    /// Reports that do not parse, events, replies meant for other software on
-    /// the same device, and replies that `belongs` turns down are skipped
-    /// until the timeout runs out.
+    /// Reports that wait before the request is written are read and left
+    /// aside first. After that, reports that do not parse, events, replies
+    /// meant for other software on the same device, and replies that
+    /// `belongs` turns down are skipped until the timeout runs out.
     ///
     /// After a timeout, a failed read or a failed write the reply may still
     /// arrive: a write can go out although the transport reported a failure.
@@ -594,6 +607,13 @@ impl<T: Transport> Device<T> {
         params: &[u8],
         belongs: impl Fn(&Frame) -> bool,
     ) -> Result<Frame, DeviceError> {
+        // A reply that waits already was written before this request. It
+        // is the reply to another request, also if it looks like the one
+        // to this: another handle of the program can have asked the same
+        // with the same software ID. Nothing was sent so far, so a read
+        // that fails leaves no request without its reply.
+        self.skip_waiting()?;
+
         let software_id = self.software_ids.current();
         let request = Frame::request(
             self.kind,
@@ -1206,9 +1226,71 @@ mod tests {
             transport.queue_waiting_report(event(DEVICE_INDEX, 0x04));
         }
 
+        // More waited than were read, which counts as one event more.
         let mut device = device(&mut transport);
-        assert_eq!(device.take_events(), Ok(WAITING_REPORTS));
+        assert_eq!(device.take_events(), Ok(WAITING_REPORTS + 1));
         assert_eq!(device.take_events(), Ok(5));
+    }
+
+    #[test]
+    fn reports_that_wait_without_end_count_as_an_event() {
+        let mut transport = MockTransport::new();
+        // Replies to other software, and an event behind them.
+        for _ in 0..WAITING_REPORTS {
+            transport.queue_waiting_report(reply_to(0x03, 0x0A, 5, &[0, 3, 4]));
+        }
+        transport.queue_waiting_report(event(DEVICE_INDEX, 0x04));
+
+        let mut device = device(&mut transport);
+        assert_eq!(device.take_events(), Ok(1));
+        assert_eq!(device.take_events(), Ok(1));
+        assert_eq!(device.take_events(), Ok(0));
+    }
+
+    #[test]
+    fn reply_that_waits_before_a_request_is_not_its_answer() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x05, 0, 0]));
+        transport.queue_report(reply(0x05, 0, &[1]));
+        // Another handle asked the same with the same software ID, and
+        // its reply waits here as well. An event waits with it.
+        transport.queue_waiting_report(reply(0x05, 0, &[9]));
+        transport.queue_waiting_report(event(DEVICE_INDEX, 0x04));
+        transport.queue_report(reply(0x05, 0, &[2]));
+
+        let mut device = device(&mut transport);
+        let count = |device: &mut Device<&mut MockTransport>| {
+            device
+                .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+                .unwrap()
+                .params()[0]
+        };
+        assert_eq!(count(&mut device), 1);
+        assert_eq!(count(&mut device), 2);
+        assert_eq!(device.take_events(), Ok(1));
+    }
+
+    #[test]
+    fn read_that_fails_before_a_request_sends_nothing() {
+        let mut transport = MockTransport::new();
+        transport.queue_waiting_read_error(TransportError::Io("failed".to_owned()));
+        // The second ping carries the next byte.
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 2]));
+
+        let mut device = device(&mut transport);
+        assert_eq!(
+            device.protocol_version(),
+            Err(DeviceError::Transport(TransportError::Io(
+                "failed".to_owned()
+            )))
+        );
+        assert!(device.transport().written().is_empty());
+        // No request is out, so the next one goes on as if nothing was.
+        assert_eq!(
+            device.protocol_version(),
+            Ok(ProtocolVersion { major: 4, minor: 2 })
+        );
+        assert_eq!(device.transport().written().len(), 1);
     }
 
     #[test]

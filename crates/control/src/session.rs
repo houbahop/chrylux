@@ -149,6 +149,8 @@ pub struct Session<T: Transport> {
     /// Whether another device answered in place of the one the session
     /// was opened with. Nothing is sent from then on.
     gone: bool,
+    /// Whether the session was closed. Dropping it sends nothing then.
+    closed: bool,
 }
 
 impl<T: Transport> Session<T> {
@@ -193,6 +195,7 @@ impl<T: Transport> Session<T> {
             listen_from: None,
             in_doubt: false,
             gone: false,
+            closed: false,
         })
     }
 
@@ -572,6 +575,25 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
+    /// Hands the lighting back for the last time, and tries once more if
+    /// that fails. Returns the error of the first try if both fail.
+    ///
+    /// Nothing is sent after this, also not when the session is dropped,
+    /// so that [`Session::is_gone`] says afterwards all there is to learn
+    /// about the device.
+    pub fn close(&mut self) -> Result<(), ControlError> {
+        if self.closed {
+            return Ok(());
+        }
+        let handed_back = match self.hand_back() {
+            // Not if another device answers: there is nothing to try then.
+            Err(first) if !self.gone => self.hand_back().map_err(|_| first),
+            done => done,
+        };
+        self.closed = true;
+        handed_back
+    }
+
     /// Makes sure that the device shows what it is sent next: the host in
     /// control, and the lighting in its active power state. Returns whether
     /// that took a change.
@@ -658,9 +680,9 @@ impl<T: Transport> Session<T> {
 
 impl<T: Transport> Drop for Session<T> {
     fn drop(&mut self) {
-        // Nothing can be reported from here. `hand_back` is the way to
-        // learn whether the device took the lighting back.
-        let _ = self.hand_back();
+        // Nothing can be reported from here. `close` is the way to learn
+        // how handing back went.
+        let _ = self.close();
     }
 }
 
@@ -1950,6 +1972,85 @@ mod tests {
         assert_eq!(
             writes(&transport),
             vec![long(EFFECTS, CONTROL, &TAKEN), static_red()]
+        );
+    }
+
+    #[test]
+    fn close_tries_twice_and_leaves_nothing_for_the_drop() {
+        let failed = TransportError::Io("failed".to_owned());
+        // After a request without a reply, the next software ID is used.
+        let later = |feature_index: u8, function: u8, params: &[u8]| {
+            Frame::request(
+                ReportKind::Long,
+                DEVICE_INDEX,
+                feature_index,
+                function,
+                SOFTWARE_ID + 1,
+                params,
+            )
+            .unwrap()
+            .to_bytes()
+        };
+
+        let mut transport = MockTransport::new();
+        queue_open_with_power(&mut transport);
+        queue_first_effect(&mut transport);
+        // An event waits. The first try cannot read the name, and the
+        // second one finds another device.
+        transport.queue_waiting_report(event());
+        transport.queue_read_error(failed.clone());
+        transport.queue_report(later(0, 1, &[4, 2, 1]));
+        transport.queue_report(later(0, 0, &[NAME, 0, 0]));
+        transport.queue_report(later(NAME, 0, &[2]));
+        transport.queue_report(later(NAME, 1, b"Xy"));
+        // Replies that nobody asks for.
+        transport.queue_report(later(0, 0, &[NAME, 0, 0]));
+
+        let mut session = open(&mut transport);
+        session.show_effect(0, RED).unwrap();
+        assert_eq!(
+            session.close(),
+            Err(ControlError::Lighting(LightingError::Device(
+                DeviceError::Transport(failed)
+            )))
+        );
+        assert!(session.is_gone());
+        let count = asked(&session);
+        assert_eq!(session.close(), Ok(()));
+        drop(session);
+
+        assert_eq!(transport.written().len(), count);
+        assert_eq!(
+            writes(&transport),
+            vec![long(EFFECTS, CONTROL, &TAKEN), static_red()]
+        );
+    }
+
+    #[test]
+    fn close_that_could_not_hand_back_leaves_nothing_for_the_drop() {
+        let mut transport = MockTransport::new();
+        queue_open_with_power(&mut transport);
+        queue_first_effect(&mut transport);
+        transport.queue_report(busy(EFFECTS, CONTROL));
+        transport.queue_report(busy(EFFECTS, CONTROL));
+        // A reply that nobody asks for.
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]));
+
+        let mut session = open(&mut transport);
+        session.show_effect(0, RED).unwrap();
+        assert!(session.close().is_err());
+        assert!(!session.is_gone());
+        drop(session);
+
+        let handback = long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]);
+        assert_eq!(
+            writes(&transport),
+            vec![
+                long(EFFECTS, CONTROL, &TAKEN),
+                static_red(),
+                handback.clone(),
+                handback
+            ]
         );
     }
 

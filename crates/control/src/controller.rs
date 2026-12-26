@@ -163,8 +163,13 @@ impl Controller {
     /// it is closed, the ID of its device stops being valid, also for this
     /// call.
     pub fn open(&mut self, id: DeviceId) -> Result<&mut Session<HidTransport>, ControlError> {
-        // Before the ID is looked up: closing can end its validity. That
-        // handing back failed says nothing about the device to open.
+        // An ID that is not valid leaves the open session as it is.
+        if !self.found.iter().any(|found| found.id == id) {
+            return Err(ControlError::UnknownDevice);
+        }
+        // The ID is looked up again afterwards: closing can end its
+        // validity. That handing back failed says nothing about the device
+        // to open.
         let _ = self.close();
         let Some(found) = self.found.iter().find(|found| found.id == id) else {
             return Err(ControlError::UnknownDevice);
@@ -238,7 +243,9 @@ impl Controller {
         let Some((id, mut session)) = self.open.take() else {
             return Ok(());
         };
-        let handed_back = session.hand_back();
+        // The last time anything is sent, so that what the session knows
+        // about its device afterwards is final.
+        let handed_back = session.close();
         if session.is_gone() {
             self.found.retain(|found| found.id != id);
         }

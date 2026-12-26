@@ -5,8 +5,8 @@ import { ClusterCard, ClusterSettings, effectOf } from './cluster-card';
 import { KeyColors } from './key-colors';
 import { Cluster, Device, DeviceEntry, DeviceState, Lighting, toCommandError } from './lighting';
 
-/** The errors that say that no device is open any more. */
-const GONE: ReadonlySet<string> = new Set(['device_changed', 'no_device_open']);
+/** The errors that say that the device, or what the last scan found, is no longer there. */
+const GONE: ReadonlySet<string> = new Set(['device_changed', 'no_device_open', 'unknown_device']);
 
 /** Where the application is in finding a device. */
 type Phase = 'scanning' | 'opening' | 'empty' | 'ready';
@@ -421,13 +421,16 @@ export class App {
     if (show) {
       this.error.set(message);
     }
-    if (GONE.has(code) && this.phase() === 'ready') {
+    // Not if a scan or another device waits to be sent: that one decides.
+    if (GONE.has(code) && !this.wishes.has(DEVICE)) {
       this.device.set(null);
       this.state.set(null);
       this.devices.set([]);
       this.selectedId.set(null);
-      this.wishes.clear();
-      this.phase.set('empty');
+      if (this.phase() === 'ready') {
+        this.wishes.clear();
+        this.phase.set('empty');
+      }
     }
   }
 }
