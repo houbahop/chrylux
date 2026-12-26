@@ -65,6 +65,7 @@ export class App {
   private commands = 0;
 
   protected readonly hostInControl = computed(() => this.state()?.hostInControl ?? false);
+  protected readonly suspended = computed(() => this.state()?.suspended ?? false);
 
   /** The index of the cluster that holds the keys, if the device has one. */
   protected readonly keysCluster = computed(
@@ -264,7 +265,7 @@ export class App {
 
   private setState(state: DeviceState): void {
     this.state.set(state);
-    if (!state.hostInControl) {
+    if (!state.hostInControl || state.suspended) {
       // The device shows its own lighting, so nothing counts as chosen.
       this.clearEffects(null);
       this.keysActive.set(false);

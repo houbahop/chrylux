@@ -109,6 +109,9 @@ impl From<&Cluster> for ClusterView {
 pub struct StateView {
     /// Whether the application is in control of the lighting.
     pub host_in_control: bool,
+    /// Whether the device shows its own lighting all the same, as a
+    /// keyboard does when no key was pressed for some time.
+    pub suspended: bool,
     /// The brightness, if the device has one.
     pub brightness: Option<u16>,
 }
@@ -117,6 +120,7 @@ impl From<State> for StateView {
     fn from(state: State) -> Self {
         Self {
             host_in_control: state.host_in_control,
+            suspended: state.suspended,
             brightness: state.brightness,
         }
     }
@@ -429,11 +433,12 @@ mod tests {
     fn views_use_the_names_the_user_interface_expects() {
         let state = StateView {
             host_in_control: true,
+            suspended: false,
             brightness: Some(40),
         };
         assert_eq!(
             serde_json::to_string(&state).unwrap(),
-            r#"{"hostInControl":true,"brightness":40}"#
+            r#"{"hostInControl":true,"suspended":false,"brightness":40}"#
         );
         let shown = ShownView::from(Shown { took_control: true });
         assert_eq!(

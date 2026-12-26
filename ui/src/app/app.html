@@ -91,12 +91,15 @@
         >
           <span
             class="h-2.5 w-2.5 rounded-full"
-            [class.bg-sun-400]="hostInControl()"
-            [class.bg-ink-600]="!hostInControl()"
+            [class.bg-sun-400]="hostInControl() && !suspended()"
+            [class.bg-ink-600]="!hostInControl() || suspended()"
             aria-hidden="true"
           ></span>
           <p class="mr-auto text-sm" aria-live="polite">
-            @if (hostInControl()) {
+            @if (suspended()) {
+              The device took its lighting back while no key was pressed. The next choice here takes
+              it again.
+            } @else if (hostInControl()) {
               Chrylux controls the lighting.
             } @else {
               The device controls its own lighting.

@@ -31,6 +31,11 @@ export interface Cluster {
 /** What changes while a device is open. */
 export interface DeviceState {
   readonly hostInControl: boolean;
+  /**
+   * Whether the device shows its own lighting all the same, as a keyboard
+   * does when no key was pressed for some time.
+   */
+  readonly suspended: boolean;
   readonly brightness: number | null;
 }
 

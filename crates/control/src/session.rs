@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use chrylux_device::{Device, DeviceError};
 use chrylux_lighting::brightness::{self, BrightnessRange};
-use chrylux_lighting::effects::{self, Cluster, Control, Effect};
+use chrylux_lighting::effects::{self, Cluster, Control, Effect, Location, PowerState};
 use chrylux_lighting::per_key::{self, Zones};
 use chrylux_lighting::{LightingError, Rgb};
 use chrylux_transport::Transport;
@@ -23,6 +23,8 @@ pub struct Capabilities {
     brightness: Option<BrightnessRange>,
     clusters: Vec<Cluster>,
     key_zones: Option<Zones>,
+    /// Whether the device reports a power state of its lighting.
+    power: bool,
 }
 
 impl Capabilities {
@@ -56,8 +58,9 @@ pub struct Shown {
     /// Whether the host took control of the lighting for this effect.
     ///
     /// It does for the first effect, and again after the device took the
-    /// lighting back on its own. Effects shown before that are gone then,
-    /// on every cluster.
+    /// lighting back on its own, as it does when no key was pressed for
+    /// some time. Effects shown before that are gone then, on every
+    /// cluster.
     pub took_control: bool,
 }
 
@@ -66,6 +69,10 @@ pub struct Shown {
 pub struct State {
     /// Whether the host is in control of the lighting.
     pub host_in_control: bool,
+    /// Whether the device shows its own lighting although the host is in
+    /// control. A keyboard does that when no key was pressed for some time,
+    /// and it goes on with it until the next effect or key colors.
+    pub suspended: bool,
     /// The brightness, if the device has one.
     pub brightness: Option<u16>,
 }
@@ -81,6 +88,9 @@ pub struct Session<T: Transport> {
     /// The control state the device was in before the host took control.
     /// `Some` while the host is in control.
     before: Option<Control>,
+    /// Whether the keys show the colors they were given one by one, and
+    /// not an effect.
+    key_colors_shown: bool,
 }
 
 impl<T: Transport> Session<T> {
@@ -95,6 +105,10 @@ impl<T: Transport> Session<T> {
         };
         let brightness = if_supported(brightness::range(&mut device))?;
         let clusters = if_supported(effects::clusters(&mut device))?;
+        let power = match clusters {
+            Some(_) => effects::power_state(&mut device)?.is_some(),
+            None => false,
+        };
         // Key colors need the host in control, which is part of the effects.
         let key_zones = match clusters {
             Some(_) => if_supported(per_key::zones(&mut device))?.filter(|zones| !zones.is_empty()),
@@ -111,8 +125,10 @@ impl<T: Transport> Session<T> {
                 brightness,
                 clusters,
                 key_zones,
+                power,
             },
             before: None,
+            key_colors_shown: false,
         })
     }
 
@@ -128,12 +144,19 @@ impl<T: Transport> Session<T> {
     /// counts the host as in control.
     pub fn state(&mut self) -> Result<State, ControlError> {
         Self::notice_lost_control(&mut self.device, &mut self.before)?;
+        let suspended = self.before.is_some()
+            && self.capabilities.power
+            && effects::power_state(&mut self.device)? != Some(PowerState::ACTIVE);
+        if self.before.is_none() || suspended {
+            self.key_colors_shown = false;
+        }
         let brightness = match self.capabilities.brightness {
             Some(_) => Some(brightness::get(&mut self.device)?),
             None => None,
         };
         Ok(State {
             host_in_control: self.before.is_some(),
+            suspended,
             brightness,
         })
     }
@@ -151,8 +174,9 @@ impl<T: Transport> Session<T> {
     /// Shows `effect` on the cluster with the index `cluster`.
     ///
     /// The host takes control of the lighting first, unless it has it
-    /// already. Whether it still has it is asked from the device each time,
-    /// because a device can take the lighting back on its own. A cluster
+    /// already. Whether it still has it, and whether the device still shows
+    /// what it is sent, is asked from the device each time, because a
+    /// device can take the lighting back on its own. A cluster
     /// the device does not have, an effect the cluster does not list and a
     /// period outside the limits are refused before anything is sent,
     /// control included.
@@ -167,10 +191,10 @@ impl<T: Transport> Session<T> {
         };
         effects::check_effect(target, effect)?;
 
-        Self::notice_lost_control(&mut self.device, &mut self.before)?;
-        let took_control = self.before.is_none();
-        if took_control {
-            Self::take_control(&mut self.device, &mut self.before)?;
+        let took_control =
+            Self::claim(&mut self.device, &mut self.before, self.capabilities.power)?;
+        if took_control || target.location() == Location::Primary {
+            self.key_colors_shown = false;
         }
         effects::set_effect(&mut self.device, target, effect)?;
         Ok(Shown { took_control })
@@ -178,8 +202,11 @@ impl<T: Transport> Session<T> {
 
     /// Shows `colors`, pairs of a zone and its color, on single keys.
     ///
-    /// The host takes control of the lighting first, as for an effect.
-    /// Zones that are not named keep what they show. A zone the device does
+    /// The host takes control of the lighting first, as for an effect. A
+    /// keyboard shows key colors on top of a static effect and not on top
+    /// of a moving one, so the keys are made dark first unless they show
+    /// key colors already. From then on, zones that are not named keep
+    /// what they show. A zone the device does
     /// not have and a zone that is named twice are refused before anything
     /// is sent, control included.
     pub fn show_key_colors(&mut self, colors: &[(u8, Rgb)]) -> Result<Shown, ControlError> {
@@ -196,13 +223,24 @@ impl<T: Transport> Session<T> {
             }
         }
 
-        Self::notice_lost_control(&mut self.device, &mut self.before)?;
-        let took_control = self.before.is_none();
+        let took_control =
+            Self::claim(&mut self.device, &mut self.before, self.capabilities.power)?;
         if took_control {
-            Self::take_control(&mut self.device, &mut self.before)?;
+            self.key_colors_shown = false;
+        }
+        if !self.key_colors_shown {
+            let dark = Effect::Static { color: Rgb::BLACK };
+            let keys =
+                self.capabilities.clusters.iter().find(|cluster| {
+                    cluster.location() == Location::Primary && cluster.supports(dark)
+                });
+            if let Some(keys) = keys {
+                effects::set_effect(&mut self.device, keys, dark)?;
+            }
         }
         per_key::set_colors(&mut self.device, zones, colors)?;
         per_key::commit(&mut self.device)?;
+        self.key_colors_shown = true;
         Ok(Shown { took_control })
     }
 
@@ -218,6 +256,23 @@ impl<T: Transport> Session<T> {
     pub fn hand_back(&mut self) -> Result<(), ControlError> {
         Self::restore(&mut self.device, &mut self.before)?;
         Ok(())
+    }
+
+    /// Makes sure that the device shows what it is sent next: the host in
+    /// control, and the lighting in its active power state. Returns whether
+    /// that took a change, after which nothing shown before counts.
+    fn claim(
+        device: &mut Device<T>,
+        before: &mut Option<Control>,
+        power: bool,
+    ) -> Result<bool, ControlError> {
+        Self::notice_lost_control(device, before)?;
+        let took_control = before.is_none();
+        if took_control {
+            Self::take_control(device, before)?;
+        }
+        let woke = power && effects::ensure_active(device)?;
+        Ok(took_control || woke)
     }
 
     /// Stops counting the host as in control if the device says otherwise.
@@ -307,6 +362,7 @@ mod tests {
 
     const SET_EFFECT: u8 = 1;
     const CONTROL: u8 = 5;
+    const POWER: u8 = 8;
 
     const RED: Effect = Effect::Static {
         color: Rgb::new(0xFF, 0, 0),
@@ -351,8 +407,38 @@ mod tests {
         }
     }
 
-    /// The replies up to the question for key colors.
+    /// The replies up to the question for key colors. The device has no
+    /// power state of its lighting.
     fn queue_open_without_keys(transport: &mut MockTransport) {
+        queue_open_without_power(transport);
+        transport.queue_report(no_power());
+    }
+
+    /// The reply of a device that does not know the function for the power
+    /// state: error 7.
+    fn no_power() -> Vec<u8> {
+        let mut refused = vec![
+            0x11,
+            DEVICE_INDEX,
+            0xFF,
+            EFFECTS,
+            (POWER << 4) | SOFTWARE_ID,
+            7,
+        ];
+        refused.resize(20, 0);
+        refused
+    }
+
+    /// The same device with a power state of its lighting, which is active,
+    /// and without key colors.
+    fn queue_open_with_power(transport: &mut MockTransport) {
+        queue_open_without_power(transport);
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(lookup(0)); // no key colors
+    }
+
+    /// The replies up to the question for the power state.
+    fn queue_open_without_power(transport: &mut MockTransport) {
         transport.queue_report(lookup(NAME));
         transport.queue_report(long(NAME, 0, &[2]));
         transport.queue_report(long(NAME, 1, b"Kb"));
@@ -384,7 +470,10 @@ mod tests {
             .filter(|request| {
                 let function = request[3] >> 4;
                 match request[2] {
-                    EFFECTS => function == SET_EFFECT || (function == CONTROL && request[4] == 1),
+                    EFFECTS => {
+                        function == SET_EFFECT
+                            || (matches!(function, CONTROL | POWER) && request[4] == 1)
+                    }
                     BRIGHTNESS => function == 2,
                     KEYS => function != 0,
                     _ => false,
@@ -417,7 +506,7 @@ mod tests {
         drop(session);
 
         assert!(writes(&transport).is_empty());
-        assert_eq!(transport.written().len(), 12);
+        assert_eq!(transport.written().len(), 13);
     }
 
     #[test]
@@ -440,6 +529,7 @@ mod tests {
         transport.queue_report(long(EFFECTS, 0, &[0xFF, 0x00, 0x01]));
         transport.queue_report(long(EFFECTS, 0, &[0x00, 0x00, 0x00, 0x01, 0x01]));
         transport.queue_report(long(EFFECTS, 0, &[0x00, 0x00, 0x00, 0x01]));
+        transport.queue_report(no_power());
         transport.queue_report(lookup(0)); // no key colors
 
         let mut session = open(&mut transport);
@@ -451,6 +541,7 @@ mod tests {
             session.state(),
             Ok(State {
                 host_in_control: false,
+                suspended: false,
                 brightness: None
             })
         );
@@ -545,6 +636,7 @@ mod tests {
             session.state(),
             Ok(State {
                 host_in_control: false,
+                suspended: false,
                 brightness: Some(50)
             })
         );
@@ -666,6 +758,7 @@ mod tests {
             session.state(),
             Ok(State {
                 host_in_control: true,
+                suspended: false,
                 brightness: Some(50)
             })
         );
@@ -715,6 +808,7 @@ mod tests {
         let mut transport = MockTransport::new();
         queue_open_with_keys(&mut transport);
         queue_take(&mut transport);
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
         transport.queue_report(long(KEYS, 6, &[]));
         transport.queue_report(long(KEYS, 1, &[]));
         transport.queue_report(long(KEYS, 7, &[]));
@@ -735,6 +829,12 @@ mod tests {
             writes(&transport),
             vec![
                 long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]),
+                // The keys are made dark, for the colors to show on top.
+                long(
+                    EFFECTS,
+                    SET_EFFECT,
+                    &[0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01]
+                ),
                 long(
                     KEYS,
                     6,
@@ -746,6 +846,115 @@ mod tests {
                     &[7, 0, 0, 0xFF, 7, 0, 0, 0xFF, 7, 0, 0, 0xFF, 7, 0, 0, 0xFF]
                 ),
                 long(KEYS, 7, &[0; 5]),
+                long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]),
+            ]
+        );
+    }
+
+    #[test]
+    fn key_colors_go_on_top_of_a_dark_effect_once() {
+        let red = Rgb::new(0xFF, 0, 0);
+        let dark = long(
+            EFFECTS,
+            SET_EFFECT,
+            &[0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01],
+        );
+        let one = [1, 0xFF, 0, 0];
+        let frame = [long(KEYS, 1, &one.repeat(4)), long(KEYS, 7, &[0; 5])];
+        let still_host = long(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]);
+
+        let mut transport = MockTransport::new();
+        queue_open_with_keys(&mut transport);
+        // First colors: control, dark keys, frame.
+        queue_take(&mut transport);
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(long(KEYS, 1, &[]));
+        transport.queue_report(long(KEYS, 7, &[]));
+        // Second colors: the frame alone.
+        transport.queue_report(still_host.clone());
+        transport.queue_report(long(KEYS, 1, &[]));
+        transport.queue_report(long(KEYS, 7, &[]));
+        // An effect on the keys, then colors again: dark keys once more.
+        transport.queue_report(still_host.clone());
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(still_host);
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(long(KEYS, 1, &[]));
+        transport.queue_report(long(KEYS, 7, &[]));
+
+        let mut session = open(&mut transport);
+        session.show_key_colors(&[(1, red)]).unwrap();
+        session.show_key_colors(&[(1, red)]).unwrap();
+        session.show_effect(0, RED).unwrap();
+        session.show_key_colors(&[(1, red)]).unwrap();
+        std::mem::forget(session);
+
+        let mut expected = vec![long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]), dark.clone()];
+        expected.extend(frame.clone());
+        expected.extend(frame.clone());
+        expected.extend([static_red(), dark]);
+        expected.extend(frame);
+        assert_eq!(writes(&transport), expected);
+    }
+
+    #[test]
+    fn lighting_the_device_took_back_is_woken_for_the_next_effect() {
+        let mut transport = MockTransport::new();
+        queue_open_with_power(&mut transport);
+        // First effect: control is taken, the lighting is active.
+        queue_take(&mut transport);
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        // The state after the device was left alone: host control, but the
+        // lighting is no longer active.
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x02]));
+        transport.queue_report(long(BRIGHTNESS, 1, &[0x00, 0x32]));
+        // Second effect: the lighting is made active first.
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x02]));
+        transport.queue_report(long(EFFECTS, POWER, &[0x01, 0x00]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        // Third effect: nothing but the effect.
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]));
+
+        let mut session = open(&mut transport);
+        assert_eq!(
+            session.show_effect(0, RED),
+            Ok(Shown { took_control: true })
+        );
+        assert_eq!(
+            session.state(),
+            Ok(State {
+                host_in_control: true,
+                suspended: true,
+                brightness: Some(50)
+            })
+        );
+        // What was shown before is gone, as after taking control.
+        assert_eq!(
+            session.show_effect(0, RED),
+            Ok(Shown { took_control: true })
+        );
+        assert_eq!(
+            session.show_effect(0, RED),
+            Ok(Shown {
+                took_control: false
+            })
+        );
+        drop(session);
+
+        assert_eq!(
+            writes(&transport),
+            vec![
+                long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]),
+                static_red(),
+                long(EFFECTS, POWER, &[0x01, 0x01]),
+                static_red(),
+                static_red(),
                 long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]),
             ]
         );
@@ -797,6 +1006,7 @@ mod tests {
             session.state(),
             Ok(State {
                 host_in_control: true,
+                suspended: false,
                 brightness: Some(50)
             })
         );
@@ -804,6 +1014,7 @@ mod tests {
             session.state(),
             Ok(State {
                 host_in_control: false,
+                suspended: false,
                 brightness: Some(25)
             })
         );
