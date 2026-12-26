@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The data that crosses the boundary to the user interface.
+//!
+//! Input from the user interface is not trusted. Every type that comes in
+//! rejects unknown fields, and is turned into a typed value of the lighting
+//! layer before it is used. Nothing here carries bytes for a device.
+
+use chrylux_control::{Capabilities, ControlError, DeviceSummary, Shown, State};
+use chrylux_lighting::Rgb;
+use chrylux_lighting::effects::{Cluster, Effect, Location, MAX_PERIOD_MS, MIN_PERIOD_MS};
+use serde::{Deserialize, Serialize};
+
+/// One device with lighting that a scan found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeviceEntry {
+    /// The ID to open the device with. It names a device of the last scan
+    /// and nothing outside the application.
+    pub id: u32,
+    /// Name of the device.
+    pub name: String,
+}
+
+impl From<DeviceSummary> for DeviceEntry {
+    fn from(summary: DeviceSummary) -> Self {
+        Self {
+            id: summary.id.0,
+            name: summary.name,
+        }
+    }
+}
+
+/// The brightness values a device accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BrightnessView {
+    /// Lowest brightness.
+    pub min: u16,
+    /// Highest brightness.
+    pub max: u16,
+    /// Number of steps the device divides the range into, or 0.
+    pub steps: u8,
+}
+
+/// The effects the user interface can ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectKind {
+    /// Lights off.
+    Off,
+    /// One fixed color.
+    Static,
+    /// One color fading in and out.
+    Breathe,
+    /// All colors in turn.
+    Cycle,
+}
+
+impl EffectKind {
+    const ALL: [Self; 4] = [Self::Off, Self::Static, Self::Breathe, Self::Cycle];
+
+    /// An effect of this kind, for asking a cluster whether it has it.
+    const fn sample(self) -> Effect {
+        match self {
+            Self::Off => Effect::Off,
+            Self::Static => Effect::Static { color: Rgb::BLACK },
+            Self::Breathe => Effect::Breathe {
+                color: Rgb::BLACK,
+                period_ms: MIN_PERIOD_MS,
+            },
+            Self::Cycle => Effect::Cycle {
+                period_ms: MIN_PERIOD_MS,
+            },
+        }
+    }
+}
+
+/// One group of lights of a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClusterView {
+    /// The index to name the cluster with.
+    pub index: u8,
+    /// Where the cluster sits: `primary`, `logo` or `other`.
+    pub location: &'static str,
+    /// The effects the cluster can show.
+    pub effects: Vec<EffectKind>,
+}
+
+impl From<&Cluster> for ClusterView {
+    fn from(cluster: &Cluster) -> Self {
+        Self {
+            index: cluster.index(),
+            location: match cluster.location() {
+                Location::Primary => "primary",
+                Location::Logo => "logo",
+                Location::Other(_) => "other",
+            },
+            effects: EffectKind::ALL
+                .into_iter()
+                .filter(|kind| cluster.supports(kind.sample()))
+                .collect(),
+        }
+    }
+}
+
+/// What changes while a device is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateView {
+    /// Whether the application is in control of the lighting.
+    pub host_in_control: bool,
+    /// The brightness, if the device has one.
+    pub brightness: Option<u16>,
+}
+
+impl From<State> for StateView {
+    fn from(state: State) -> Self {
+        Self {
+            host_in_control: state.host_in_control,
+            brightness: state.brightness,
+        }
+    }
+}
+
+/// What showing an effect did besides the effect itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShownView {
+    /// Whether the application took control of the lighting for this
+    /// effect. Effects shown before are gone then, on every cluster.
+    pub took_control: bool,
+}
+
+impl From<Shown> for ShownView {
+    fn from(shown: Shown) -> Self {
+        Self {
+            took_control: shown.took_control,
+        }
+    }
+}
+
+/// An open device: what it can do and the state it is in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceView {
+    /// Name of the device.
+    pub name: String,
+    /// The brightness values the device accepts, if it has a brightness.
+    pub brightness: Option<BrightnessView>,
+    /// The clusters of the device.
+    pub clusters: Vec<ClusterView>,
+    /// Shortest period of an animated effect, in milliseconds.
+    pub min_period_ms: u16,
+    /// Longest period of an animated effect, in milliseconds.
+    pub max_period_ms: u16,
+    /// The state of the device.
+    pub state: StateView,
+}
+
+impl DeviceView {
+    /// The view of a device from what it reported and the state it is in.
+    pub fn new(capabilities: &Capabilities, state: State) -> Self {
+        Self {
+            name: capabilities.name().to_owned(),
+            brightness: capabilities.brightness().map(|range| BrightnessView {
+                min: range.min,
+                max: range.max,
+                steps: range.steps,
+            }),
+            clusters: capabilities
+                .clusters()
+                .iter()
+                .map(ClusterView::from)
+                .collect(),
+            min_period_ms: MIN_PERIOD_MS,
+            max_period_ms: MAX_PERIOD_MS,
+            state: state.into(),
+        }
+    }
+}
+
+/// An effect as the user interface asks for it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EffectInput {
+    /// Lights off. A variant with braces, so that unknown fields are
+    /// rejected here as well.
+    Off {},
+    /// One fixed color.
+    Static {
+        /// The color as `#rrggbb`.
+        color: String,
+    },
+    /// One color fading in and out.
+    Breathe {
+        /// The color as `#rrggbb`.
+        color: String,
+        /// Length of one cycle in milliseconds.
+        #[serde(rename = "periodMs")]
+        period_ms: u16,
+    },
+    /// All colors in turn.
+    Cycle {
+        /// Length of one cycle in milliseconds.
+        #[serde(rename = "periodMs")]
+        period_ms: u16,
+    },
+}
+
+impl EffectInput {
+    /// The effect of the lighting layer, or an error for a color that is
+    /// not six hexadecimal digits.
+    ///
+    /// Periods are not checked here. The lighting layer refuses a period
+    /// outside its limits before anything is sent.
+    pub fn into_effect(self) -> Result<Effect, CommandError> {
+        Ok(match self {
+            Self::Off {} => Effect::Off,
+            Self::Static { color } => Effect::Static {
+                color: parse_color(&color)?,
+            },
+            Self::Breathe { color, period_ms } => Effect::Breathe {
+                color: parse_color(&color)?,
+                period_ms,
+            },
+            Self::Cycle { period_ms } => Effect::Cycle { period_ms },
+        })
+    }
+}
+
+fn parse_color(text: &str) -> Result<Rgb, CommandError> {
+    text.parse().map_err(|_| CommandError {
+        code: "invalid_color",
+        message: "a color is six hexadecimal digits, such as #ff8800".to_owned(),
+    })
+}
+
+/// Why a command failed, for the user interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CommandError {
+    /// A fixed word for the kind of failure.
+    pub code: &'static str,
+    /// A sentence for the user.
+    pub message: String,
+}
+
+impl From<ControlError> for CommandError {
+    fn from(error: ControlError) -> Self {
+        let code = match &error {
+            ControlError::UnknownDevice => "unknown_device",
+            ControlError::DeviceGone => "device_gone",
+            ControlError::NoDeviceOpen => "no_device_open",
+            ControlError::NoLighting => "no_lighting",
+            ControlError::NoBrightness => "no_brightness",
+            ControlError::UnknownCluster(_) => "unknown_cluster",
+            ControlError::Transport(_) => "transport",
+            _ => "lighting",
+        };
+        Self {
+            code,
+            message: error.to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn effect(json: &str) -> Result<EffectInput, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    #[test]
+    fn effects_are_read_from_their_tagged_form() {
+        assert_eq!(effect(r#"{"kind":"off"}"#).unwrap(), EffectInput::Off {});
+        assert_eq!(
+            effect(r##"{"kind":"static","color":"#ff8800"}"##)
+                .unwrap()
+                .into_effect(),
+            Ok(Effect::Static {
+                color: Rgb::new(0xFF, 0x88, 0x00)
+            })
+        );
+        assert_eq!(
+            effect(r#"{"kind":"breathe","color":"00a0ff","periodMs":3000}"#)
+                .unwrap()
+                .into_effect(),
+            Ok(Effect::Breathe {
+                color: Rgb::new(0x00, 0xA0, 0xFF),
+                period_ms: 3_000
+            })
+        );
+        assert_eq!(
+            effect(r#"{"kind":"cycle","periodMs":20000}"#)
+                .unwrap()
+                .into_effect(),
+            Ok(Effect::Cycle { period_ms: 20_000 })
+        );
+    }
+
+    #[test]
+    fn malformed_effects_are_rejected() {
+        for json in [
+            r#"{}"#,
+            r#"{"kind":"wave"}"#,
+            r#"{"kind":"static"}"#,
+            r#"{"kind":"static","color":255}"#,
+            r##"{"kind":"static","color":"#ff8800","extra":1}"##,
+            r##"{"kind":"static","color":"#ff8800","periodMs":3000}"##,
+            r#"{"kind":"off","color":"000000"}"#,
+            r#"{"kind":"cycle"}"#,
+            r#"{"kind":"cycle","periodMs":-1}"#,
+            r#"{"kind":"cycle","periodMs":65536}"#,
+            r#"{"kind":"cycle","periodMs":"3000"}"#,
+            r#"{"kind":"cycle","period_ms":3000}"#,
+            r#"{"kind":"cycle","periodMs":3000,"bytes":[16,1,2]}"#,
+            r#"["cycle"]"#,
+            r#""off""#,
+        ] {
+            assert!(effect(json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
+    fn colors_that_are_not_six_hex_digits_are_rejected() {
+        for color in ["", "#fff", "red", "#ff88001", "#gg0000", "ff8800 "] {
+            let input = EffectInput::Static {
+                color: color.to_owned(),
+            };
+            let error = input.into_effect().unwrap_err();
+            assert_eq!(error.code, "invalid_color", "{color:?}");
+        }
+    }
+
+    #[test]
+    fn errors_carry_a_code_and_a_sentence() {
+        let error = CommandError::from(ControlError::UnknownCluster(4));
+        assert_eq!(error.code, "unknown_cluster");
+        assert_eq!(error.message, "the device has no cluster 4");
+        assert_eq!(
+            serde_json::to_string(&error).unwrap(),
+            r#"{"code":"unknown_cluster","message":"the device has no cluster 4"}"#
+        );
+
+        assert_eq!(
+            CommandError::from(ControlError::NoDeviceOpen).code,
+            "no_device_open"
+        );
+    }
+
+    #[test]
+    fn views_use_the_names_the_user_interface_expects() {
+        let state = StateView {
+            host_in_control: true,
+            brightness: Some(40),
+        };
+        assert_eq!(
+            serde_json::to_string(&state).unwrap(),
+            r#"{"hostInControl":true,"brightness":40}"#
+        );
+        let shown = ShownView::from(Shown { took_control: true });
+        assert_eq!(
+            serde_json::to_string(&shown).unwrap(),
+            r#"{"tookControl":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&EffectKind::ALL).unwrap(),
+            r#"["off","static","breathe","cycle"]"#
+        );
+        let entry = DeviceEntry::from(DeviceSummary {
+            id: chrylux_control::DeviceId(7),
+            name: "Kb".to_owned(),
+        });
+        assert_eq!(
+            serde_json::to_string(&entry).unwrap(),
+            r#"{"id":7,"name":"Kb"}"#
+        );
+    }
+}

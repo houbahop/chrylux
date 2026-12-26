@@ -12,6 +12,7 @@ repository = "https://github.com/houbahop/chrylux"
 publish = false
 
 [workspace.dependencies]
+chrylux-control = { path = "crates/control" }
 chrylux-device = { path = "crates/device" }
 chrylux-hidpp = { path = "crates/hidpp" }
 chrylux-lighting = { path = "crates/lighting" }
@@ -22,6 +23,10 @@ hidapi = { version = "2.6.7", default-features = false, features = [
     "linux-native-basic-udev",
     "windows-native",
 ] }
+serde = "1.0.230"
+serde_json = "1.0.157"
+tauri = { version = "2.13.1", default-features = false }
+tauri-build = { version = "2.8.1", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

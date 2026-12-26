@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "chrylux-app"
+description = "Desktop application that sets the lighting of Logitech devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "chrylux"
+path = "src/main.rs"
+
+[dependencies]
+chrylux-control.workspace = true
+chrylux-lighting.workspace = true
+serde = { workspace = true, features = ["derive"] }
+# Without the default features: no asset compression, no changes to the
+# permissions at run time and no D-Bus. "custom-protocol" makes every build
+# serve the user interface from the files compiled into the binary, and
+# "tray-icon" adds the icon in the system tray.
+tauri = { workspace = true, features = [
+    "wry",
+    "x11",
+    "common-controls-v6",
+    "custom-protocol",
+    "tray-icon",
+] }
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

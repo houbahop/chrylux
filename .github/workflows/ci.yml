@@ -32,6 +32,27 @@ jobs:
           persist-credentials: false
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install
+      - name: Install the libraries of the web view
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ui/.nvmrc
+      # The registry and "no install scripts" come from ui/.npmrc, the
+      # versions from the lockfile.
+      - name: Install the packages of the user interface
+        working-directory: ui
+        run: npm ci
+      - name: Format of the user interface
+        working-directory: ui
+        run: npm run format:check
+      # The application compiles the built user interface into its binary,
+      # so this comes before every cargo step that builds the workspace.
+      - name: Build the user interface
+        working-directory: ui
+        run: npm run build
       - name: Format
         run: cargo fmt --all --check
       - name: Lint
@@ -47,3 +68,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ui/.nvmrc
+      - name: Install the packages of the user interface
+        working-directory: ui
+        run: npm ci
+      - name: Check the signatures of the npm packages
+        working-directory: ui
+        run: npm audit signatures
+      - name: Check the npm packages for known vulnerabilities
+        working-directory: ui
+        run: npm audit --audit-level=high

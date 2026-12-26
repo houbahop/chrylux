@@ -240,15 +240,8 @@ pub fn clusters<T: Transport>(device: &mut Device<T>) -> Result<Vec<Cluster>, Li
     Ok(clusters)
 }
 
-/// Shows `effect` on `cluster`. The request asks the device not to store it.
-///
-/// An effect the cluster does not list, or a period outside
-/// [`MIN_PERIOD_MS`] to [`MAX_PERIOD_MS`], is refused without being sent.
-pub fn set_effect<T: Transport>(
-    device: &mut Device<T>,
-    cluster: &Cluster,
-    effect: Effect,
-) -> Result<(), LightingError> {
+/// The parameters of the request that shows `effect` on `cluster`.
+fn effect_request(cluster: &Cluster, effect: Effect) -> Result<[u8; 13], LightingError> {
     let slot = cluster
         .effects
         .iter()
@@ -258,7 +251,7 @@ pub fn set_effect<T: Transport>(
             effect: effect.id(),
         })?;
     let [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9] = effect.params()?;
-    let request = [
+    Ok([
         cluster.index,
         slot.index,
         p0,
@@ -272,7 +265,27 @@ pub fn set_effect<T: Transport>(
         p8,
         p9,
         DO_NOT_STORE,
-    ];
+    ])
+}
+
+/// Checks that `cluster` can show `effect`, without sending anything.
+///
+/// Fails exactly where [`set_effect`] refuses to send: for an effect the
+/// cluster does not list and for a period outside the limits.
+pub fn check_effect(cluster: &Cluster, effect: Effect) -> Result<(), LightingError> {
+    effect_request(cluster, effect).map(|_| ())
+}
+
+/// Shows `effect` on `cluster`. The request asks the device not to store it.
+///
+/// An effect the cluster does not list, or a period outside
+/// [`MIN_PERIOD_MS`] to [`MAX_PERIOD_MS`], is refused without being sent.
+pub fn set_effect<T: Transport>(
+    device: &mut Device<T>,
+    cluster: &Cluster,
+    effect: Effect,
+) -> Result<(), LightingError> {
+    let request = effect_request(cluster, effect)?;
     device.call(FEATURE, SET_CLUSTER_EFFECT, &request)?;
     Ok(())
 }
@@ -338,6 +351,30 @@ pub fn set_control<T: Transport>(
     }
 }
 
+/// Reads the control state of the device, then puts the host in control.
+///
+/// Returns the state read before, for [`set_control`] to write back when
+/// the host is done. [`HostControl`] does that on its own and is the better
+/// choice wherever the device can stay borrowed for that time.
+///
+/// If the state cannot be read, control is not taken. If taking control
+/// fails, the state read before is written back, because the request may
+/// have reached the device without its reply coming back. If that fails
+/// as well, the error is [`LightingError::ControlNotRestored`].
+pub fn take_control<T: Transport>(device: &mut Device<T>) -> Result<Control, LightingError> {
+    let previous = control(device)?;
+    if let Err(taking) = set_control(device, Control::HOST) {
+        return Err(match set_control(device, previous) {
+            Ok(()) => taking,
+            Err(restoring) => LightingError::ControlNotRestored {
+                taking: Box::new(taking),
+                restoring: Box::new(restoring),
+            },
+        });
+    }
+    Ok(previous)
+}
+
 /// Host control of the lighting of one device.
 ///
 /// While this value lives, the host is in control. The device is put back
@@ -353,21 +390,9 @@ pub struct HostControl<'a, T: Transport> {
 impl<'a, T: Transport> HostControl<'a, T> {
     /// Reads the control state of the device, then puts the host in control.
     ///
-    /// If the state cannot be read, control is not taken. If taking control
-    /// fails, the state read before is written back, because the request may
-    /// have reached the device without its reply coming back. If that fails
-    /// as well, the error is [`LightingError::ControlNotRestored`].
+    /// Fails like [`take_control`], which does the work.
     pub fn take(device: &'a mut Device<T>) -> Result<Self, LightingError> {
-        let previous = control(device)?;
-        if let Err(taking) = set_control(device, Control::HOST) {
-            return Err(match set_control(device, previous) {
-                Ok(()) => taking,
-                Err(restoring) => LightingError::ControlNotRestored {
-                    taking: Box::new(taking),
-                    restoring: Box::new(restoring),
-                },
-            });
-        }
+        let previous = take_control(device)?;
         Ok(Self {
             device,
             previous,
@@ -564,6 +589,40 @@ mod tests {
         assert_eq!(
             requests(&transport),
             vec![long(INDEX, SOFTWARE_CONTROL, &[READ_CONTROL])]
+        );
+    }
+
+    #[test]
+    fn check_effect_refuses_what_set_effect_refuses() {
+        let keys = keys();
+        assert_eq!(check_effect(&keys, Effect::Off), Ok(()));
+        assert_eq!(
+            check_effect(&keys, Effect::Cycle { period_ms: 5_000 }),
+            Ok(())
+        );
+        assert_eq!(
+            check_effect(&keys, Effect::Cycle { period_ms: 999 }),
+            Err(LightingError::OutOfRange {
+                value: 999,
+                min: MIN_PERIOD_MS,
+                max: MAX_PERIOD_MS
+            })
+        );
+
+        let logo = Cluster {
+            index: 0,
+            location: Location::Logo,
+            effects: vec![EffectSlot {
+                index: 0,
+                id: 0x0001,
+            }],
+        };
+        assert_eq!(
+            check_effect(&logo, Effect::Off),
+            Err(LightingError::UnsupportedEffect {
+                cluster: 0,
+                effect: 0x0000
+            })
         );
     }
 

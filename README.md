@@ -10,16 +10,35 @@ Chrylux speaks HID++ 2.0 to the device directly. It does not need Logitech G HUB
 
 ## Status
 
-This repository contains the protocol foundation, the lighting functions and two command line tools. There is no graphical application.
+This repository contains the protocol foundation, the lighting functions, two command line tools and a desktop application that sets effects and brightness.
 
 - `crates/hidpp`: HID++ report framing and parsing, without any I/O
 - `crates/policy`: the default-deny allowlist of HID++ features
 - `crates/transport`: device I/O through `hidapi`, with a scripted mock for tests
 - `crates/device`: HID++ 2.0 requests to one device, each checked against the allowlist
 - `crates/lighting`: brightness, effects and per-key colors, with every value checked against what the device reports
+- `crates/control`: the commands a user interface may use: scan, open a device, effects, brightness, hand back
+- `crates/app`: the desktop application, a Tauri window around `crates/control`
+- `ui`: the user interface of the application, written with Angular and Tailwind CSS
 - `crates/probe`: a command line tool that lists the HID++ features of connected devices
 - `crates/light`: a command line tool that sets the lighting of a connected device
 - `assets/icon`: the Chrylux icon as SVG, PNG in the common sizes, Windows ICO and a freedesktop `hicolor` tree
+
+## Application
+
+```
+cd ui
+npm ci
+npm run build
+cd ..
+cargo run -p chrylux-app
+```
+
+The application finds the connected devices with lighting and opens the first one. For each cluster of the device, such as the keys and the logo, it offers the effects off, static, breathe and cycle with a color and a speed, and it sets the brightness. The first effect puts the application in control of the lighting. Effects are sent with the request not to store them in the device.
+
+Closing the window does not end the application. It keeps running behind its icon in the system tray, and the lighting stays as it was set. A click on the icon brings the window back, and so does starting Chrylux again: the application runs once per user. "Hand back to the device" in the window and "Quit Chrylux" in the menu of the icon put the device back in control.
+
+The user interface is built first, because the application compiles it into its binary and loads nothing else. Building needs Node.js 24. On Linux it also needs the development packages of WebKitGTK 4.1 and GTK 3, and running the application needs the library `libayatana-appindicator3` or `libappindicator3` for the tray icon. The application has been run on Windows only, with a G915 keyboard connected through its LIGHTSPEED receiver.
 
 ## Probe
 
@@ -63,6 +82,7 @@ Software that can write to a keyboard can also be abused to attack it, so Chrylu
 - Only typed, validated commands reach the device layer. There is no interface for raw HID data.
 - Requests are checked against a default-deny allowlist of features and functions. Firmware update, receiver pairing and host switching are refused in code, and so are the functions that change the lighting stored in the device.
 - No macros, key remapping or "run a program" actions.
+- The window of the application can call six lighting commands and nothing else. It has no access to files, other programs or the network, and it cannot load pages from outside the application.
 - No network access, no background service, no administrator rights.
 - Everything a device sends back is treated as untrusted input.
 
@@ -76,6 +96,8 @@ Requires the Rust toolchain pinned in `rust-toolchain.toml` (rustup installs it 
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+Both commands build the application as well, so the user interface has to be built before, as shown under "Application".
 
 ## License
 
