@@ -38,7 +38,7 @@ The application finds the connected devices with lighting and opens the first on
 
 A keyboard can take its lighting back when no key was pressed for some time. The window says so when it is looked at again, and the next effect or key color takes the lighting once more.
 
-For a keyboard with a color per key, the application shows a picture of the keyboard. A click gives a key the chosen color, and "Color all keys" gives it to every key. These colors take the place of the effect on the keys. The picture comes in the ANSI and the ISO shape and takes its labels from the layout the user types with, where the web view knows it. It shows a full-size keyboard with G keys, and a key whose light the device does not report cannot be chosen.
+For a keyboard with a color per key, the application shows a picture of the keyboard. A click gives a key the chosen color, and "Color all keys" gives it to every key. These colors take the place of the effect on the keys. The picture comes in the ANSI and the ISO shape and takes its labels from the layout the user types with, where the web view knows it. It shows a full-size keyboard with G keys, and a key whose light the device does not report cannot be chosen. On a G915 with the ISO shape, every key of the picture lit the key it shows.
 
 Closing the window does not end the application. It keeps running behind its icon in the system tray, and the lighting stays as it was set. A click on the icon brings the window back, and so does starting Chrylux again: the application runs once per user. "Hand back to the device" in the window and "Quit Chrylux" in the menu of the icon put the device back in control.
 

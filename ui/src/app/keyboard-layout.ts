@@ -185,7 +185,7 @@ const SHARED: readonly Key[] = [
     [106, null, 'Alt', 1.25],
     [41, null, 'Space', 6.25],
     [110, null, 'Alt', 1.25],
-    [111, null, 'Fn', 1.25],
+    [111, null, 'Win', 1.25],
     [98, null, 'Menu', 1.25],
     [108, null, 'Ctrl', 1.25],
   ]),
