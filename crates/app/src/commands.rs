@@ -77,8 +77,13 @@ impl AppState {
                     }
                     // Before a command, so that it meets the lighting the
                     // device was asked to show.
-                    if let Err(error) = controller.attend(Instant::now()) {
+                    if let Err(error) = controller.attend(Instant::now) {
                         eprintln!("chrylux: the lighting could not be shown again: {error}");
+                    }
+                    // That can have taken a while, and the application may
+                    // be ending by now.
+                    if stop.load(Ordering::Acquire) {
+                        break;
                     }
                     if let Some(job) = job {
                         job(&mut controller);

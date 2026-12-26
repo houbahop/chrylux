@@ -198,8 +198,8 @@ impl Controller {
 
     /// Shows the lighting of the open session again if its device took it
     /// back and said that something changed. Returns whether it was shown
-    /// again. See [`Session::attend`].
-    pub fn attend(&mut self, now: Instant) -> Result<bool, ControlError> {
+    /// again. `now` is the clock. See [`Session::attend`].
+    pub fn attend(&mut self, now: impl Fn() -> Instant) -> Result<bool, ControlError> {
         match self.open.as_mut() {
             Some((_, session)) => session.attend(now),
             None => Ok(false),
@@ -369,7 +369,7 @@ mod tests {
             Err(ControlError::NoDeviceOpen)
         );
         assert!(!controller.wants_attention());
-        assert_eq!(controller.attend(Instant::now()), Ok(false));
+        assert_eq!(controller.attend(Instant::now), Ok(false));
         assert_eq!(controller.close(), Ok(()));
     }
 }

@@ -58,13 +58,14 @@ const fn next_software_id(current: u8) -> u8 {
 /// picked by chance, so that two programs seldom use the same one, and all
 /// of its handles share the IDs: after a request stayed without a reply, no
 /// handle uses the ID of that request until the thirteen other IDs had
-/// their turn. A handle that is opened while a late reply to an earlier
-/// handle is still on its way does therefore not take it for its own.
+/// their turn. A handle picks the ID when it sends a request, so a late
+/// reply to another handle is not taken for its own, whichever of the two
+/// was made first.
 ///
 /// Clones share the same IDs.
 #[derive(Debug, Clone)]
 pub struct SoftwareIds {
-    /// The ID a new handle starts with.
+    /// The ID of the next request.
     current: Arc<AtomicU8>,
 }
 
@@ -91,17 +92,22 @@ impl SoftwareIds {
             .clone()
     }
 
-    /// The ID a new handle starts with.
+    /// The ID of the next request.
     fn current(&self) -> u8 {
         self.current.load(Ordering::Relaxed)
     }
 
-    /// Moves on to the next ID and returns it.
-    fn advance(&self) -> u8 {
-        let before = self
-            .current
-            .update(Ordering::Relaxed, Ordering::Relaxed, next_software_id);
-        next_software_id(before)
+    /// Moves on to the next ID, unless that was done since `used` was
+    /// picked: a request with `used` stayed without a reply.
+    fn retire(&self, used: u8) {
+        self.current
+            .update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                if current == used {
+                    next_software_id(current)
+                } else {
+                    current
+                }
+            });
     }
 }
 
@@ -267,9 +273,7 @@ pub struct Device<T> {
     device_index: u8,
     kind: ReportKind,
     timeout: Duration,
-    /// Software ID of the next request.
-    software_id: u8,
-    /// Where the next software ID comes from after an unanswered request.
+    /// Where the software ID of each request comes from.
     software_ids: SoftwareIds,
     ping_data: u8,
     /// A request went out and its reply was not seen. It may still arrive.
@@ -288,7 +292,6 @@ impl<T: Transport> Device<T> {
             device_index,
             kind,
             timeout: DEFAULT_TIMEOUT,
-            software_id: SOFTWARE_ID,
             software_ids: SoftwareIds::starting_at(SOFTWARE_ID),
             ping_data: 0,
             unanswered: false,
@@ -306,7 +309,6 @@ impl<T: Transport> Device<T> {
     /// Takes the software IDs of the requests from `ids`, which the handle
     /// shares with every other handle that was given the same ones.
     pub fn with_software_ids(mut self, ids: &SoftwareIds) -> Self {
-        self.software_id = ids.current();
         self.software_ids = ids.clone();
         self
     }
@@ -522,9 +524,9 @@ impl<T: Transport> Device<T> {
     /// device is out of reach, another device can take its place, for
     /// example by being paired to the same receiver slot, and that device
     /// assigns its own indexes.
-    fn mark_unanswered(&mut self) {
+    fn mark_unanswered(&mut self, software_id: u8) {
         self.unanswered = true;
-        self.software_id = self.software_ids.advance();
+        self.software_ids.retire(software_id);
         self.indexes.clear();
     }
 
@@ -546,16 +548,17 @@ impl<T: Transport> Device<T> {
         params: &[u8],
         belongs: impl Fn(&Frame) -> bool,
     ) -> Result<Frame, DeviceError> {
+        let software_id = self.software_ids.current();
         let request = Frame::request(
             self.kind,
             self.device_index,
             feature_index,
             function,
-            self.software_id,
+            software_id,
             params,
         )?;
         if let Err(error) = self.transport.write_report(&request.to_bytes()) {
-            self.mark_unanswered();
+            self.mark_unanswered(software_id);
             return Err(error.into());
         }
 
@@ -570,7 +573,7 @@ impl<T: Transport> Device<T> {
             let bytes = match report {
                 Ok(Some(bytes)) => bytes,
                 unanswered => {
-                    self.mark_unanswered();
+                    self.mark_unanswered(software_id);
                     return Err(unanswered
                         .err()
                         .map_or(DeviceError::Timeout, DeviceError::Transport));
@@ -746,7 +749,7 @@ mod tests {
                 Err(DeviceError::Timeout)
             );
         }
-        assert_eq!(device.software_id, SOFTWARE_ID);
+        assert_eq!(device.software_ids.current(), SOFTWARE_ID);
 
         // The reply to the lookup arrives now, with a software ID that is in use again.
         let transport = &mut *device.transport;
@@ -913,7 +916,7 @@ mod tests {
         let mut seen = Vec::new();
         for _ in 0..14 {
             assert_eq!(device.protocol_version(), Err(DeviceError::Timeout));
-            seen.push(device.software_id);
+            seen.push(device.software_ids.current());
         }
 
         let mut distinct = seen.clone();
@@ -961,6 +964,29 @@ mod tests {
     }
 
     #[test]
+    fn handle_made_before_another_one_timed_out_does_not_use_its_id() {
+        let ids = SoftwareIds::starting_at(SOFTWARE_ID);
+        let next_id = next_software_id(SOFTWARE_ID);
+        let mut one = MockTransport::new();
+        let mut other = MockTransport::new();
+        // The late reply to the first handle, then the reply to the second.
+        other.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+        other.queue_report(reply_to(next_id, 0, ROOT_PING, &[2, 0, 1]));
+
+        // Both handles are there before either sends a request.
+        let mut first = device(&mut one).with_software_ids(&ids);
+        let mut second = device(&mut other).with_software_ids(&ids);
+        assert_eq!(first.protocol_version(), Err(DeviceError::Timeout));
+        assert_eq!(
+            second.protocol_version(),
+            Ok(ProtocolVersion { major: 2, minor: 0 })
+        );
+
+        assert_eq!(one.written()[0][3] & 0x0F, SOFTWARE_ID);
+        assert_eq!(other.written()[0][3] & 0x0F, next_id);
+    }
+
+    #[test]
     fn handles_take_turns_with_the_ids_they_share() {
         let ids = SoftwareIds::starting_at(SOFTWARE_ID);
         let mut one = MockTransport::new();
@@ -968,28 +994,44 @@ mod tests {
         let mut first = device(&mut one).with_software_ids(&ids);
         let mut second = device(&mut other).with_software_ids(&ids);
 
-        let mut seen = Vec::new();
         for _ in 0..7 {
             assert_eq!(first.protocol_version(), Err(DeviceError::Timeout));
-            seen.push(first.software_id);
             assert_eq!(second.protocol_version(), Err(DeviceError::Timeout));
-            seen.push(second.software_id);
         }
 
-        let mut distinct = seen.clone();
-        distinct.sort_unstable();
-        distinct.dedup();
-        assert_eq!(distinct.len(), 14);
-        assert!(seen.iter().all(|id| (0x02..=0x0F).contains(id)));
+        // Every request carried the ID after the one of the request before
+        // it, whichever handle sent it.
+        let sent = |transport: &MockTransport| -> Vec<u8> {
+            transport
+                .written()
+                .iter()
+                .map(|request| request[3] & 0x0F)
+                .collect()
+        };
+        let mut expected = SOFTWARE_ID;
+        for (by_first, by_second) in sent(&one).into_iter().zip(sent(&other)) {
+            assert_eq!(by_first, expected);
+            expected = next_software_id(expected);
+            assert_eq!(by_second, expected);
+            expected = next_software_id(expected);
+        }
+        assert_eq!(sent(&one).len(), 7);
+        assert_eq!(expected, SOFTWARE_ID);
     }
 
     #[test]
     fn software_ids_of_the_process_are_usable_and_shared() {
         let ids = SoftwareIds::of_this_process();
-        assert!((0x02..=0x0F).contains(&ids.current()));
+        let first = ids.current();
+        assert!((0x02..=0x0F).contains(&first));
 
-        let advanced = ids.advance();
-        assert_eq!(SoftwareIds::of_this_process().current(), advanced);
+        ids.retire(first);
+        let second = SoftwareIds::of_this_process().current();
+        assert_eq!(second, next_software_id(first));
+        // An ID that is no longer in use is not retired once more.
+        ids.retire(first);
+        assert_eq!(ids.current(), second);
+
         for _ in 0..1000 {
             assert!((0x02..=0x0F).contains(&software_id_by_chance()));
         }
@@ -1000,7 +1042,9 @@ mod tests {
         for unusable in [0x00, 0x01, 0x10, 0xFF] {
             assert_eq!(SoftwareIds::starting_at(unusable).current(), 0x02);
         }
-        assert_eq!(SoftwareIds::starting_at(0x0F).advance(), 0x02);
+        let ids = SoftwareIds::starting_at(0x0F);
+        ids.retire(0x0F);
+        assert_eq!(ids.current(), 0x02);
     }
 
     /// A report the device sends without being asked.
@@ -1099,7 +1143,7 @@ mod tests {
         device.protocol_version().unwrap();
         device.protocol_version().unwrap();
 
-        assert_eq!(device.software_id, SOFTWARE_ID);
+        assert_eq!(device.software_ids.current(), SOFTWARE_ID);
     }
 
     #[test]
