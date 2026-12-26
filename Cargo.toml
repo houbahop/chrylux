@@ -12,6 +12,7 @@ repository = "https://github.com/houbahop/chrylux"
 publish = false
 
 [workspace.dependencies]
+chrylux-control = { path = "crates/control" }
 chrylux-device = { path = "crates/device" }
 chrylux-hidpp = { path = "crates/hidpp" }
 chrylux-lighting = { path = "crates/lighting" }

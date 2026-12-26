@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Lighting of one open device.
+
+use chrylux_device::{Device, DeviceError};
+use chrylux_lighting::LightingError;
+use chrylux_lighting::brightness::{self, BrightnessRange};
+use chrylux_lighting::effects::{self, Cluster, Control, Effect};
+use chrylux_transport::Transport;
+
+use crate::ControlError;
+
+/// Shown for a device that does not report a name.
+const UNNAMED: &str = "Logitech device";
+
+/// What a device reported about its lighting when the session was opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capabilities {
+    name: String,
+    brightness: Option<BrightnessRange>,
+    clusters: Vec<Cluster>,
+}
+
+impl Capabilities {
+    /// Name of the device, with control characters removed.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The brightness values the device accepts, if it has a brightness.
+    pub const fn brightness(&self) -> Option<BrightnessRange> {
+        self.brightness
+    }
+
+    /// The clusters of the device with their effects.
+    pub fn clusters(&self) -> &[Cluster] {
+        &self.clusters
+    }
+}
+
+/// What changes while a session is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct State {
+    /// Whether the host is in control of the lighting.
+    pub host_in_control: bool,
+    /// The brightness, if the device has one.
+    pub brightness: Option<u16>,
+}
+
+/// The lighting of one open device.
+///
+/// The session takes control of the lighting when the first effect is
+/// shown, and hands it back in [`Session::hand_back`] or when it is dropped.
+#[derive(Debug)]
+pub struct Session<T: Transport> {
+    device: Device<T>,
+    capabilities: Capabilities,
+    /// The control state the device was in before the host took control.
+    /// `Some` while the host is in control.
+    before: Option<Control>,
+}
+
+impl<T: Transport> Session<T> {
+    /// Reads what the device can do and starts a session with it.
+    ///
+    /// Nothing on the device is changed.
+    pub fn open(mut device: Device<T>) -> Result<Self, ControlError> {
+        let name = match device.name() {
+            Ok(name) if !name.trim().is_empty() => name,
+            Ok(_) | Err(DeviceError::FeatureNotSupported(_)) => UNNAMED.to_owned(),
+            Err(error) => return Err(error.into()),
+        };
+        let brightness = if_supported(brightness::range(&mut device))?;
+        let clusters = if_supported(effects::clusters(&mut device))?.unwrap_or_default();
+        if brightness.is_none() && clusters.is_empty() {
+            return Err(ControlError::NoLighting);
+        }
+        Ok(Self {
+            device,
+            capabilities: Capabilities {
+                name,
+                brightness,
+                clusters,
+            },
+            before: None,
+        })
+    }
+
+    /// What the device reported when the session was opened.
+    pub const fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
+
+    /// Reads the state of the device.
+    ///
+    /// A device can take the lighting back on its own, for example when it
+    /// is switched off and on. The session notices that here and no longer
+    /// counts the host as in control.
+    pub fn state(&mut self) -> Result<State, ControlError> {
+        if self.before.is_some() && effects::control(&mut self.device)? != Control::HOST {
+            self.before = None;
+        }
+        let brightness = match self.capabilities.brightness {
+            Some(_) => Some(brightness::get(&mut self.device)?),
+            None => None,
+        };
+        Ok(State {
+            host_in_control: self.before.is_some(),
+            brightness,
+        })
+    }
+
+    /// Sets the brightness. A value outside the range of the device is
+    /// refused without being sent.
+    pub fn set_brightness(&mut self, value: u16) -> Result<(), ControlError> {
+        if self.capabilities.brightness.is_none() {
+            return Err(ControlError::NoBrightness);
+        }
+        brightness::set(&mut self.device, value)?;
+        Ok(())
+    }
+
+    /// Shows `effect` on the cluster with the index `cluster`.
+    ///
+    /// The host takes control of the lighting first, unless it has it
+    /// already. A cluster the device does not have, an effect the cluster
+    /// does not list and a period outside the limits are refused before
+    /// anything is sent, control included.
+    pub fn show_effect(&mut self, cluster: u8, effect: Effect) -> Result<(), ControlError> {
+        let Some(target) = self
+            .capabilities
+            .clusters
+            .iter()
+            .find(|candidate| candidate.index() == cluster)
+        else {
+            return Err(ControlError::UnknownCluster(cluster));
+        };
+        effects::check_effect(target, effect)?;
+
+        if self.before.is_none() {
+            self.before = Some(effects::take_control(&mut self.device)?);
+        }
+        effects::set_effect(&mut self.device, target, effect)?;
+        Ok(())
+    }
+
+    /// Hands the lighting back to the device.
+    ///
+    /// The device is put into the control state it was in before the host
+    /// took control. If that state was host control, which a program leaves
+    /// behind when it ends without handing back, the device gets control
+    /// instead. Does nothing if the host is not in control.
+    ///
+    /// After an error the host still counts as in control, so that handing
+    /// back can be tried again.
+    pub fn hand_back(&mut self) -> Result<(), ControlError> {
+        let Some(before) = self.before else {
+            return Ok(());
+        };
+        let target = if before == Control::HOST {
+            Control::DEVICE
+        } else {
+            before
+        };
+        effects::set_control(&mut self.device, target)?;
+        self.before = None;
+        Ok(())
+    }
+}
+
+impl<T: Transport> Drop for Session<T> {
+    fn drop(&mut self) {
+        // Nothing can be reported from here. `hand_back` is the way to
+        // learn whether the device took the lighting back.
+        let _ = self.hand_back();
+    }
+}
+
+/// Turns "the device does not have this feature" into `None`.
+fn if_supported<V>(result: Result<V, LightingError>) -> Result<Option<V>, ControlError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(LightingError::Device(DeviceError::FeatureNotSupported(_))) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrylux_device::SOFTWARE_ID;
+    use chrylux_hidpp::{Frame, ReportKind};
+    use chrylux_lighting::Rgb;
+    use chrylux_transport::mock::MockTransport;
+
+    const DEVICE_INDEX: u8 = 0x01;
+    const NAME: u8 = 0x03;
+    const BRIGHTNESS: u8 = 0x14;
+    const EFFECTS: u8 = 0x0A;
+
+    const SET_EFFECT: u8 = 1;
+    const CONTROL: u8 = 5;
+
+    const RED: Effect = Effect::Static {
+        color: Rgb::new(0xFF, 0, 0),
+    };
+
+    fn long(feature_index: u8, function: u8, params: &[u8]) -> Vec<u8> {
+        Frame::request(
+            ReportKind::Long,
+            DEVICE_INDEX,
+            feature_index,
+            function,
+            SOFTWARE_ID,
+            params,
+        )
+        .unwrap()
+        .to_bytes()
+    }
+
+    /// The reply of the root feature that places a feature at `index`.
+    fn lookup(index: u8) -> Vec<u8> {
+        long(0, 0, &[index, 0, 0])
+    }
+
+    /// Replies for opening a device named "Kb" with a brightness from 0 to
+    /// 100 and one cluster with the effects off, static and cycle.
+    fn queue_open(transport: &mut MockTransport) {
+        transport.queue_report(lookup(NAME));
+        transport.queue_report(long(NAME, 0, &[2]));
+        transport.queue_report(long(NAME, 1, b"Kb"));
+        transport.queue_report(lookup(BRIGHTNESS));
+        transport.queue_report(long(BRIGHTNESS, 0, &[0x00, 0x64, 0x05, 0x03, 0x00, 0x00]));
+        transport.queue_report(lookup(EFFECTS));
+        transport.queue_report(long(EFFECTS, 0, &[0xFF, 0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, 0, &[0x00, 0x00, 0x00, 0x01, 0x03]));
+        transport.queue_report(long(EFFECTS, 0, &[0x00, 0x00, 0x00, 0x00]));
+        transport.queue_report(long(EFFECTS, 0, &[0x00, 0x01, 0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, 0, &[0x00, 0x02, 0x00, 0x03]));
+    }
+
+    /// Replies to: read control (the device has it), take control.
+    fn queue_take(transport: &mut MockTransport) {
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]));
+    }
+
+    fn open(transport: &mut MockTransport) -> Session<&mut MockTransport> {
+        Session::open(Device::new(transport, DEVICE_INDEX, ReportKind::Long)).unwrap()
+    }
+
+    /// The requests that set something: effects, control and brightness.
+    fn writes(transport: &MockTransport) -> Vec<Vec<u8>> {
+        transport
+            .written()
+            .iter()
+            .filter(|request| {
+                let function = request[3] >> 4;
+                match request[2] {
+                    EFFECTS => function == SET_EFFECT || (function == CONTROL && request[4] == 1),
+                    BRIGHTNESS => function == 2,
+                    _ => false,
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn static_red() -> Vec<u8> {
+        long(
+            EFFECTS,
+            SET_EFFECT,
+            &[0, 1, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01],
+        )
+    }
+
+    #[test]
+    fn open_reads_the_capabilities_and_changes_nothing() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        let session = open(&mut transport);
+
+        let capabilities = session.capabilities();
+        assert_eq!(capabilities.name(), "Kb");
+        let range = capabilities.brightness().unwrap();
+        assert_eq!((range.min, range.max, range.steps), (0, 100, 5));
+        assert_eq!(capabilities.clusters().len(), 1);
+        assert!(capabilities.clusters()[0].supports(RED));
+        drop(session);
+
+        assert!(writes(&transport).is_empty());
+        assert_eq!(transport.written().len(), 11);
+    }
+
+    #[test]
+    fn device_without_lighting_is_refused() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(lookup(0)); // no name
+        transport.queue_report(lookup(0)); // no brightness
+        transport.queue_report(lookup(0)); // no effects
+
+        let device = Device::new(&mut transport, DEVICE_INDEX, ReportKind::Long);
+        assert_eq!(Session::open(device).unwrap_err(), ControlError::NoLighting);
+    }
+
+    #[test]
+    fn device_without_name_and_brightness_can_be_opened() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(lookup(0)); // no name
+        transport.queue_report(lookup(0)); // no brightness
+        transport.queue_report(lookup(EFFECTS));
+        transport.queue_report(long(EFFECTS, 0, &[0xFF, 0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, 0, &[0x00, 0x00, 0x00, 0x01, 0x01]));
+        transport.queue_report(long(EFFECTS, 0, &[0x00, 0x00, 0x00, 0x01]));
+
+        let mut session = open(&mut transport);
+
+        assert_eq!(session.capabilities().name(), UNNAMED);
+        assert_eq!(session.capabilities().brightness(), None);
+        assert_eq!(session.set_brightness(10), Err(ControlError::NoBrightness));
+        assert_eq!(
+            session.state(),
+            Ok(State {
+                host_in_control: false,
+                brightness: None
+            })
+        );
+    }
+
+    #[test]
+    fn first_effect_takes_control_and_later_ones_do_not() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        queue_take(&mut transport);
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]));
+
+        let mut session = open(&mut transport);
+        session.show_effect(0, RED).unwrap();
+        session
+            .show_effect(0, Effect::Cycle { period_ms: 5_000 })
+            .unwrap();
+        session.hand_back().unwrap();
+        // Handing back again, and dropping the session, send nothing more.
+        session.hand_back().unwrap();
+        drop(session);
+
+        assert_eq!(
+            writes(&transport),
+            vec![
+                long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]),
+                static_red(),
+                long(
+                    EFFECTS,
+                    SET_EFFECT,
+                    &[0, 2, 0, 0, 0, 0, 0, 0x13, 0x88, 100, 0, 0, 0x01]
+                ),
+                long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]),
+            ]
+        );
+    }
+
+    #[test]
+    fn dropped_session_hands_the_lighting_back() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        queue_take(&mut transport);
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]));
+
+        let mut session = open(&mut transport);
+        session.show_effect(0, RED).unwrap();
+        drop(session);
+
+        assert_eq!(
+            writes(&transport).last(),
+            Some(&long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]))
+        );
+    }
+
+    #[test]
+    fn refused_effects_do_not_take_control() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(long(BRIGHTNESS, 1, &[0x00, 0x32]));
+        let mut session = open(&mut transport);
+
+        assert_eq!(
+            session.show_effect(3, RED),
+            Err(ControlError::UnknownCluster(3))
+        );
+        let breathe = Effect::Breathe {
+            color: Rgb::BLACK,
+            period_ms: 5_000,
+        };
+        assert!(matches!(
+            session.show_effect(0, breathe),
+            Err(ControlError::Lighting(
+                LightingError::UnsupportedEffect { .. }
+            ))
+        ));
+        assert!(matches!(
+            session.show_effect(0, Effect::Cycle { period_ms: 10 }),
+            Err(ControlError::Lighting(LightingError::OutOfRange { .. }))
+        ));
+        assert_eq!(
+            session.state(),
+            Ok(State {
+                host_in_control: false,
+                brightness: Some(50)
+            })
+        );
+        drop(session);
+
+        assert!(writes(&transport).is_empty());
+    }
+
+    #[test]
+    fn leftover_host_control_is_handed_to_the_device() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        // The device is under host control before the session takes it.
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x00, 0x00]));
+
+        let mut session = open(&mut transport);
+        session.show_effect(0, RED).unwrap();
+        session.hand_back().unwrap();
+        drop(session);
+
+        assert_eq!(
+            writes(&transport).last(),
+            Some(&long(EFFECTS, CONTROL, &[0x01, 0x00, 0x00]))
+        );
+    }
+
+    #[test]
+    fn failed_hand_back_can_be_tried_again() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        queue_take(&mut transport);
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        // The device answers the first handback with the host state.
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]));
+
+        let mut session = open(&mut transport);
+        session.show_effect(0, RED).unwrap();
+        assert_eq!(
+            session.hand_back(),
+            Err(ControlError::Lighting(LightingError::MalformedReply))
+        );
+        assert_eq!(session.hand_back(), Ok(()));
+        drop(session);
+
+        let handbacks = long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]);
+        assert_eq!(
+            writes(&transport)
+                .iter()
+                .filter(|request| **request == handbacks)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn state_notices_that_the_device_took_the_lighting_back() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        queue_take(&mut transport);
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        // First state: still host. Second state: the device has control.
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
+        transport.queue_report(long(BRIGHTNESS, 1, &[0x00, 0x32]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x00, 0x06]));
+        transport.queue_report(long(BRIGHTNESS, 1, &[0x00, 0x19]));
+
+        let mut session = open(&mut transport);
+        session.show_effect(0, RED).unwrap();
+        assert_eq!(
+            session.state(),
+            Ok(State {
+                host_in_control: true,
+                brightness: Some(50)
+            })
+        );
+        assert_eq!(
+            session.state(),
+            Ok(State {
+                host_in_control: false,
+                brightness: Some(25)
+            })
+        );
+        drop(session);
+
+        // Nothing is handed back, because the host no longer has control.
+        assert_eq!(
+            writes(&transport),
+            vec![long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]), static_red()]
+        );
+    }
+
+    #[test]
+    fn brightness_is_checked_against_the_range() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(long(BRIGHTNESS, 0, &[0x00, 0x64, 0x05, 0x03, 0x00, 0x00]));
+        transport.queue_report(long(BRIGHTNESS, 2, &[]));
+        transport.queue_report(long(BRIGHTNESS, 0, &[0x00, 0x64, 0x05, 0x03, 0x00, 0x00]));
+
+        let mut session = open(&mut transport);
+        assert_eq!(session.set_brightness(40), Ok(()));
+        assert!(matches!(
+            session.set_brightness(101),
+            Err(ControlError::Lighting(LightingError::OutOfRange { .. }))
+        ));
+        drop(session);
+
+        assert_eq!(writes(&transport), vec![long(BRIGHTNESS, 2, &[0x00, 0x28])]);
+    }
+}
