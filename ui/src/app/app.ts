@@ -6,7 +6,7 @@ import { KeyColors } from './key-colors';
 import { Cluster, Device, DeviceEntry, DeviceState, Lighting, toCommandError } from './lighting';
 
 /** Where the application is in finding a device. */
-type Phase = 'scanning' | 'empty' | 'ready';
+type Phase = 'scanning' | 'opening' | 'empty' | 'ready';
 
 /**
  * What the user asked of one control. The device takes one command at a
@@ -55,6 +55,12 @@ export class App {
   protected readonly keysActive = signal(false);
   protected readonly error = signal<string | null>(null);
 
+  /**
+   * The effect each cluster shows, as far as the device confirmed one. The
+   * settings above run ahead of it while a choice waits to be sent.
+   */
+  private readonly confirmed = new Map<number, ClusterSettings>();
+
   /** What waits to be sent, by control, in the order it was asked for. */
   private readonly wishes = new Map<string, Wish>();
   /** Whether wishes are being sent at the moment. */
@@ -63,6 +69,12 @@ export class App {
   private sending: Promise<void> = Promise.resolve();
   /** Counts the commands that were started, to tell an old state from a new one. */
   private commands = 0;
+
+  /** Whether no device is open because one is looked for or being opened. */
+  protected readonly searching = computed(() => {
+    const phase = this.phase();
+    return phase === 'scanning' || phase === 'opening';
+  });
 
   protected readonly hostInControl = computed(() => this.state()?.hostInControl ?? false);
   protected readonly suspended = computed(() => this.state()?.suspended ?? false);
@@ -141,6 +153,12 @@ export class App {
     if (!Number.isFinite(id) || id === this.selectedId()) {
       return;
     }
+    // The controls of the device that was open go away at once, so that
+    // nothing chosen on them can reach the other device.
+    this.phase.set('opening');
+    this.device.set(null);
+    this.state.set(null);
+    this.selectedId.set(id);
     this.wishes.clear();
     await this.ask(DEVICE, { send: () => this.openDevice(id) });
     this.phase.set(this.device() === null ? 'empty' : 'ready');
@@ -179,11 +197,11 @@ export class App {
     if (effect === null) {
       return;
     }
-    const before = this.settingsFor(cluster);
     this.keep(cluster, chosen);
     void this.ask(effectOn(cluster), {
       send: async () => {
         const { tookControl } = await this.lighting.showEffect(cluster, effect);
+        this.confirmed.set(cluster, chosen);
         if (tookControl) {
           // The device had the lighting, also if this window did not know:
           // what was chosen for the other clusters is no longer shown there.
@@ -194,7 +212,9 @@ export class App {
           this.keysActive.set(false);
         }
       },
-      undo: () => this.keep(cluster, before),
+      // Back to what the cluster shows by now. That can be less than when
+      // this was chosen: key colors or a new start may have come between.
+      undo: () => this.keep(cluster, this.confirmed.get(cluster) ?? { ...chosen, kind: null }),
     });
   }
 
@@ -255,6 +275,7 @@ export class App {
     this.device.set(null);
     this.state.set(null);
     this.settings.set(new Map());
+    this.confirmed.clear();
     this.keyColors.set(new Map());
     this.keysActive.set(false);
     this.selectedId.set(id);
@@ -281,6 +302,11 @@ export class App {
    * those whose effect still waits to be sent.
    */
   private clearEffects(except: number | null): void {
+    for (const cluster of [...this.confirmed.keys()]) {
+      if (cluster !== except) {
+        this.confirmed.delete(cluster);
+      }
+    }
     const cleared = new Map<number, ClusterSettings>();
     for (const [cluster, chosen] of this.settings()) {
       const stays = cluster === except || this.wishes.has(effectOn(cluster));
@@ -291,8 +317,12 @@ export class App {
 
   /** Forgets the chosen effect of one cluster. */
   private forgetEffect(cluster: number | null): void {
-    const chosen = cluster === null ? undefined : this.settings().get(cluster);
-    if (cluster !== null && chosen !== undefined && !this.wishes.has(effectOn(cluster))) {
+    if (cluster === null) {
+      return;
+    }
+    this.confirmed.delete(cluster);
+    const chosen = this.settings().get(cluster);
+    if (chosen !== undefined && !this.wishes.has(effectOn(cluster))) {
       this.keep(cluster, { ...chosen, kind: null });
     }
   }

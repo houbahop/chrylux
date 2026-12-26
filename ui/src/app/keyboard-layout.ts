@@ -228,6 +228,67 @@ const ISO: readonly Key[] = [
   ...row(LOWER, MAIN, [[105, null, 'Shift', 1.25], [97, 'IntlBackslash', '\\'], ...LOWER_LETTERS]),
 ];
 
+/** The zones of the picture, in either shape. */
+export const ZONES: ReadonlySet<number> = new Set(
+  [...SHARED, ...ANSI, ...ISO].map((key) => key.zone),
+);
+
+/** Names for the keys whose label does not say which key they are. */
+const NAMES: ReadonlyMap<number, string> = new Map([
+  [38, 'Escape'],
+  [39, 'Backspace'],
+  [41, 'Space'],
+  [54, 'Caps Lock'],
+  [67, 'Print Screen'],
+  [68, 'Scroll Lock'],
+  [70, 'Insert'],
+  [72, 'Page Up'],
+  [73, 'Delete'],
+  [75, 'Page Down'],
+  [76, 'Right arrow'],
+  [77, 'Left arrow'],
+  [78, 'Down arrow'],
+  [79, 'Up arrow'],
+  [80, 'Num Lock'],
+  [81, 'Number pad /'],
+  [82, 'Number pad *'],
+  [83, 'Number pad -'],
+  [84, 'Number pad +'],
+  [85, 'Number pad Enter'],
+  [86, 'Number pad 1'],
+  [87, 'Number pad 2'],
+  [88, 'Number pad 3'],
+  [89, 'Number pad 4'],
+  [90, 'Number pad 5'],
+  [91, 'Number pad 6'],
+  [92, 'Number pad 7'],
+  [93, 'Number pad 8'],
+  [94, 'Number pad 9'],
+  [95, 'Number pad 0'],
+  [96, 'Number pad .'],
+  [104, 'Left Ctrl'],
+  [105, 'Left Shift'],
+  [106, 'Left Alt'],
+  [107, 'Left Windows'],
+  [108, 'Right Ctrl'],
+  [109, 'Right Shift'],
+  [110, 'Right Alt'],
+  [111, 'Right Windows'],
+  [153, 'Brightness'],
+  [155, 'Play or pause'],
+  [156, 'Mute'],
+  [157, 'Next track'],
+  [158, 'Previous track'],
+]);
+
+/**
+ * What a key is called where its label is short or shared with another
+ * key, as with the two Shift keys or the digits of the number pad.
+ */
+export function nameOf(zone: number): string | undefined {
+  return NAMES.get(zone);
+}
+
 /** The keys of a keyboard of the given shape. */
 export function keysOf(shape: Shape): readonly Key[] {
   return [...SHARED, ...(shape === 'iso' ? ISO : ANSI)];

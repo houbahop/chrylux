@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { ChangeDetectionStrategy, Component, computed, input, output, signal } from '@angular/core';
-import { OFF, PRESETS, Preset, isLight } from './colors';
-import { HEIGHT, Shape, WIDTH, keysOf } from './keyboard-layout';
+import { OFF, PRESETS, Preset, colorName, isLight } from './colors';
+import { HEIGHT, Shape, WIDTH, ZONES, keysOf, nameOf } from './keyboard-layout';
 
 /** Where the chosen shape of the keyboard is kept between starts. */
 const SHAPE_KEY = 'chrylux.keyboard-shape';
@@ -70,9 +70,13 @@ export class KeyColors {
     return keysOf(this.shape()).map((key) => {
       const color = colors.get(key.zone) ?? OFF;
       const typed = key.code === null ? undefined : labels.get(key.code);
+      const label =
+        typed === undefined ? key.label : typed.length === 1 ? typed.toUpperCase() : typed;
       return {
         zone: key.zone,
-        label: typed === undefined ? key.label : typed.length === 1 ? typed.toUpperCase() : typed,
+        label,
+        /** For those who do not see where the key is. */
+        name: `${nameOf(key.zone) ?? label}, ${colorName(color)}`,
         left: (key.x / WIDTH) * 100,
         top: (key.y / HEIGHT) * 100,
         width: (key.w / WIDTH) * 100,
@@ -83,6 +87,12 @@ export class KeyColors {
       };
     });
   });
+
+  /**
+   * The zones that get a color: those of the picture, in either shape, that
+   * the device has. A key that only the other shape shows keeps its color.
+   */
+  private readonly paintable = computed(() => this.zones().filter((zone) => ZONES.has(zone)));
 
   constructor() {
     void this.readLayout();
@@ -118,10 +128,8 @@ export class KeyColors {
   private emit(change: (zone: number) => string | null): void {
     const before = this.colors();
     const after = new Map<number, string>();
-    for (const key of this.keys()) {
-      if (key.present) {
-        after.set(key.zone, change(key.zone) ?? before.get(key.zone) ?? OFF);
-      }
+    for (const zone of this.paintable()) {
+      after.set(zone, change(zone) ?? before.get(zone) ?? OFF);
     }
     this.colorsChange.emit(after);
   }

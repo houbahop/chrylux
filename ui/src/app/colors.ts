@@ -21,15 +21,34 @@ export const PRESETS: readonly Preset[] = [
 /** The color of a light that is switched off. */
 export const OFF = '#000000';
 
-/** Whether dark text reads better than light text on `color`, given as `#rrggbb`. */
+/** What a color is called: the name of its preset, or the color itself. */
+export function colorName(color: string): string {
+  if (color === OFF) {
+    return 'off';
+  }
+  return PRESETS.find((preset) => preset.color === color)?.name.toLowerCase() ?? color;
+}
+
+/**
+ * Whether black text reads better than white text on `color`, given as
+ * `#rrggbb`.
+ *
+ * The measure is the contrast ratio of WCAG 2. With the better of the two,
+ * the ratio is at least 4.5 on every color.
+ */
 export function isLight(color: string): boolean {
   const value = Number.parseInt(color.slice(1), 16);
   if (!Number.isFinite(value)) {
     return false;
   }
-  const red = (value >> 16) & 0xff;
-  const green = (value >> 8) & 0xff;
-  const blue = value & 0xff;
-  // Perceived brightness, from 0 to 255.
-  return 0.299 * red + 0.587 * green + 0.114 * blue > 140;
+  const linear = (channel: number) => {
+    const share = channel / 255;
+    return share <= 0.04045 ? share / 12.92 : ((share + 0.055) / 1.055) ** 2.4;
+  };
+  const luminance =
+    0.2126 * linear((value >> 16) & 0xff) +
+    0.7152 * linear((value >> 8) & 0xff) +
+    0.0722 * linear(value & 0xff);
+  // Above this, the contrast to black is higher than the contrast to white.
+  return luminance > 0.179;
 }

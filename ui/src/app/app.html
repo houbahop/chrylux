@@ -1,7 +1,4 @@
-<div
-  class="mx-auto flex min-h-full max-w-3xl flex-col gap-5 p-6"
-  [attr.aria-busy]="phase() === 'scanning'"
->
+<div class="mx-auto flex min-h-full max-w-3xl flex-col gap-5 p-6" [attr.aria-busy]="searching()">
   <header class="flex flex-wrap items-center gap-4">
     <img src="chrylux.svg" alt="" class="h-11 w-11 rounded-xl" />
     <div class="mr-auto">
@@ -10,6 +7,9 @@
         @switch (phase()) {
           @case ('scanning') {
             Looking for devices
+          }
+          @case ('opening') {
+            Opening the device
           }
           @case ('empty') {
             No device
@@ -26,7 +26,7 @@
         #chooser
         class="rounded-lg border border-ink-700 bg-ink-900 px-3 py-2 text-sm disabled:opacity-50"
         aria-label="Device"
-        [disabled]="phase() === 'scanning'"
+        [disabled]="searching()"
         (change)="select(chooser.value)"
       >
         @for (entry of devices(); track entry.id) {
@@ -39,7 +39,7 @@
     <button
       type="button"
       class="rounded-lg border border-ink-700 bg-ink-900 px-4 py-2 text-sm font-medium hover:bg-ink-700 disabled:opacity-50"
-      [disabled]="phase() === 'scanning'"
+      [disabled]="searching()"
       (click)="scan()"
     >
       Scan again
@@ -74,6 +74,18 @@
           class="h-5 w-5 shrink-0 animate-spin rounded-full border-2 border-ink-700 border-t-sun-400 motion-reduce:animate-none"
         ></span>
         <p>Looking for Logitech devices with lighting.</p>
+      </div>
+    }
+    @case ('opening') {
+      <div
+        role="status"
+        class="flex items-center justify-center gap-3 rounded-2xl border border-ink-700 bg-ink-900 p-8 text-ink-400"
+      >
+        <span
+          aria-hidden="true"
+          class="h-5 w-5 shrink-0 animate-spin rounded-full border-2 border-ink-700 border-t-sun-400 motion-reduce:animate-none"
+        ></span>
+        <p>Opening the device.</p>
       </div>
     }
     @case ('empty') {
