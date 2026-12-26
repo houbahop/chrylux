@@ -13,7 +13,7 @@ use std::fmt;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use chrylux_device::{Device, DeviceError};
+use chrylux_device::{DEFAULT_TIMEOUT, Device, DeviceError};
 #[cfg(test)]
 use chrylux_hidpp::Frame;
 use chrylux_hidpp::{DEVICE_INDEX_DIRECT, ReportKind};
@@ -38,7 +38,8 @@ Commands:
   cycle                  Run through all colors
   off                    Switch the lights off
   keys COLOR ZONE...     Light the given zones and leave the others dark
-  release                Hand the lighting back to the device
+  release                Hand the lighting back to every connected device
+                         with lighting effects
 
 Options:
   --seconds N            How long the lighting stays, 1 to 3600 (default 10)
@@ -54,7 +55,8 @@ The commands from static to keys put the host in control of the lighting,
 wait for the given time and then put the device back into the control state
 it was in before. Effects are sent with the request not to store them in the
 device. If the tool is stopped while it waits, the device stays under host
-control. The release command hands the lighting back to the device then.
+control. The release command hands the lighting back then. It does so on
+every connected device with lighting effects.
 ";
 
 /// How long each device index gets to answer while looking for a device.
@@ -79,6 +81,9 @@ enum Failure {
     Lighting(LightingError),
     NoDevice,
     NoClusterWithEffect,
+    /// A command for every device failed on at least one. The single
+    /// failures are printed as they happen.
+    NotEveryDevice,
     /// Lighting control could not be handed back.
     NotHandedBack {
         /// What went wrong before that, if anything.
@@ -98,6 +103,7 @@ impl fmt::Display for Failure {
                  Check that it is switched on and that this user may open its HID device.",
             ),
             Self::NoClusterWithEffect => f.write_str("the device does not have this effect"),
+            Self::NotEveryDevice => f.write_str("the command did not succeed on every device"),
             Self::NotHandedBack { applying, handback } => {
                 if let Some(applying) = applying {
                     write!(f, "{applying}. In addition, ")?;
@@ -152,18 +158,23 @@ fn main() -> ExitCode {
             println!("chrylux-light {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        Command::Info => with_device(Needs::Any(&LIGHTING_FEATURES), info),
-        Command::Brightness(value) => with_device(Needs::All(&[brightness::FEATURE]), |device| {
-            show_or_set_brightness(device, value)
-        }),
-        Command::Release => with_device(Needs::All(&[effects::FEATURE]), release),
+        Command::Info => on_devices(Needs::Any(&LIGHTING_FEATURES), Scope::First, info),
+        Command::Brightness(value) => {
+            on_devices(Needs::All(&[brightness::FEATURE]), Scope::First, |device| {
+                show_or_set_brightness(device, value)
+            })
+        }
+        // A lighting command may have been stopped on any device with
+        // effects, so the lighting is handed back on all of them.
+        Command::Release => on_devices(Needs::All(&[effects::FEATURE]), Scope::Every, release),
         Command::Effect { effect, hold } => {
-            with_device(Needs::All(&[effects::FEATURE]), |device| {
+            on_devices(Needs::All(&[effects::FEATURE]), Scope::First, |device| {
                 show_effect(device, effect, hold)
             })
         }
-        Command::Keys { color, zones, hold } => with_device(
+        Command::Keys { color, zones, hold } => on_devices(
             Needs::All(&[effects::FEATURE, per_key::FEATURE]),
+            Scope::First,
             |device| light_keys(device, color, &zones, hold),
         ),
     };
@@ -186,19 +197,31 @@ enum Needs {
     Any(&'static [FeatureId]),
 }
 
-/// Runs `action` on the first connected device that has the needed features.
+/// Which of the devices with the needed features a command works on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// The first one found.
+    First,
+    /// Every one. A failure on one device does not keep the others out.
+    Every,
+}
+
+/// Runs `action` on connected devices that have the needed features.
 ///
 /// A wireless device that is asleep can miss the first requests, so the
 /// devices are looked at again after a pause if none answered.
-fn with_device(
+fn on_devices(
     needs: Needs,
-    action: impl FnOnce(&mut Handle<'_>) -> Result<(), Failure>,
+    scope: Scope,
+    mut action: impl FnMut(&mut Handle<'_>) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let enumerator = HidEnumerator::new()?;
     for attempt in 0..SCAN_ATTEMPTS {
         if attempt > 0 {
             std::thread::sleep(SCAN_PAUSE);
         }
+        let mut found = false;
+        let mut failed = false;
         for interface in enumerator.interfaces() {
             let Ok(Some(mut transport)) = enumerator.open(&interface) else {
                 continue;
@@ -209,11 +232,31 @@ fn with_device(
             for index in DEVICE_INDEXES {
                 let mut scan =
                     Device::new(&mut transport, index, ReportKind::Long).with_timeout(SCAN_TIMEOUT);
-                if scan.protocol_version().is_ok() && has_features(&mut scan, needs) {
-                    let mut device = Device::new(&mut transport, index, ReportKind::Long);
-                    return action(&mut device);
+                if scan.protocol_version().is_err() || !has_features(&mut scan, needs) {
+                    continue;
+                }
+                // The handle of the scan goes on. It knows which requests of
+                // the scan were left unanswered, so a late reply to one of
+                // them is not taken for the reply to a later request.
+                let mut device = scan.with_timeout(DEFAULT_TIMEOUT);
+                found = true;
+                let result = action(&mut device);
+                match (scope, result) {
+                    (Scope::First, result) => return result,
+                    (Scope::Every, Ok(())) => {}
+                    (Scope::Every, Err(failure)) => {
+                        eprintln!("chrylux-light: {failure}");
+                        failed = true;
+                    }
                 }
             }
+        }
+        if found {
+            return if failed {
+                Err(Failure::NotEveryDevice)
+            } else {
+                Ok(())
+            };
         }
     }
     Err(Failure::NoDevice)
@@ -238,8 +281,17 @@ fn if_supported<T>(result: Result<T, LightingError>) -> Result<Option<T>, Failur
     }
 }
 
+/// The name of the device, or a stand-in if it does not report one.
+fn device_name<T: Transport>(device: &mut Device<T>) -> Result<String, DeviceError> {
+    match device.name() {
+        Ok(name) => Ok(name),
+        Err(DeviceError::FeatureNotSupported(_)) => Ok("(no name reported)".to_owned()),
+        Err(error) => Err(error),
+    }
+}
+
 fn info(device: &mut Handle<'_>) -> Result<(), Failure> {
-    println!("Device: {}", device.name()?);
+    println!("Device: {}", device_name(device)?);
 
     match if_supported(effects::control(device))? {
         Some(control) => println!(
@@ -352,8 +404,9 @@ fn show_or_set_brightness(device: &mut Handle<'_>, value: Option<u16>) -> Result
 }
 
 fn release(device: &mut Handle<'_>) -> Result<(), Failure> {
+    let name = device_name(device)?;
     effects::set_control(device, Control::DEVICE)?;
-    println!("The device is in control of its lighting.");
+    println!("{name}: the device is in control of its lighting.");
     Ok(())
 }
 
@@ -516,6 +569,35 @@ mod tests {
         let mut device =
             Device::new(&mut transport, 1, ReportKind::Long).with_timeout(Duration::from_millis(1));
         assert!(!has_features(&mut device, Needs::Any(&LIGHTING_FEATURES)));
+    }
+
+    #[test]
+    fn device_without_a_name_gets_a_stand_in() {
+        use chrylux_transport::mock::MockTransport;
+
+        // The root feature answers that the name feature does not exist.
+        let reply = Frame::request(
+            ReportKind::Long,
+            1,
+            0,
+            0,
+            chrylux_device::SOFTWARE_ID,
+            &[0x00, 0, 0],
+        )
+        .unwrap();
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply.to_bytes());
+        let mut device = Device::new(&mut transport, 1, ReportKind::Long);
+        assert_eq!(
+            device_name(&mut device),
+            Ok("(no name reported)".to_owned())
+        );
+
+        // Any other failure is passed on.
+        let mut transport = MockTransport::new();
+        let mut device =
+            Device::new(&mut transport, 1, ReportKind::Long).with_timeout(Duration::from_millis(1));
+        assert_eq!(device_name(&mut device), Err(DeviceError::Timeout));
     }
 
     #[test]

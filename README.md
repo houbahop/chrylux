@@ -44,9 +44,11 @@ cargo run -p chrylux-light -- keys ff0000 1 2 3 4
 cargo run -p chrylux-light -- brightness 50
 ```
 
+Apart from `release`, each command works on the first connected device that has the features it needs.
+
 `info` only reads. It prints the lighting control state, the brightness and its range, the clusters with their effects, and the zones that can have their own color.
 
-`static`, `breathe`, `cycle`, `off` and `keys` put the host in control of the lighting, show what was asked for, wait (10 seconds unless `--seconds` says otherwise) and then put the device back into the control state it was in before. Effects are sent with the request not to store them in the device. If the tool is stopped while it waits, the device stays under host control, and `release` hands the lighting back to the device.
+`static`, `breathe`, `cycle`, `off` and `keys` put the host in control of the lighting, show what was asked for, wait (10 seconds unless `--seconds` says otherwise) and then put the device back into the control state it was in before. Effects are sent with the request not to store them in the device. If the tool is stopped while it waits, the device stays under host control. `release` hands the lighting back then, on every connected device with lighting effects.
 
 `brightness` without a value prints the brightness. With a value it sets it, after checking the value against the range the device reports.
 
