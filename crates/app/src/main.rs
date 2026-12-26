@@ -20,6 +20,9 @@
 //! Closing the window hides it, and the application keeps running behind
 //! its icon in the system tray, see [`tray`]. The lighting goes back to the
 //! device when the application quits.
+//!
+//! The application runs once per user, see [`instance`]. Starting it again
+//! brings the window of the running application back and opens no device.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![cfg_attr(
@@ -34,6 +37,7 @@
 
 mod commands;
 mod dto;
+mod instance;
 mod tray;
 
 use std::process::ExitCode;
@@ -41,11 +45,32 @@ use std::process::ExitCode;
 use tauri::{Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
 
 use commands::AppState;
+use instance::Start;
 
 /// Label of the only window. The capability names it.
 const MAIN_WINDOW: &str = "main";
 
 fn main() -> ExitCode {
+    // Before anything else: a second start must not open a device.
+    let instance = match instance::start() {
+        Start::First(instance) => Some(instance),
+        Start::AlreadyRunning(asked) => {
+            return match asked {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!(
+                        "chrylux: already running, but its window could not be asked for: {error}"
+                    );
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Start::Unknown(reason) => {
+            eprintln!("chrylux: cannot tell whether Chrylux is already running: {reason}");
+            None
+        }
+    };
+
     let state = match AppState::start() {
         Ok(state) => state,
         Err(error) => {
@@ -74,6 +99,12 @@ fn main() -> ExitCode {
                 .on_navigation(is_app_url)
                 .build()?;
             tray::install(app);
+            if let Some(instance) = instance {
+                let handle = app.handle().clone();
+                if let Err(error) = instance.watch(move || tray::show_window(&handle)) {
+                    eprintln!("chrylux: a second start cannot bring the window back: {error}");
+                }
+            }
             Ok(())
         })
         .build(tauri::generate_context!());

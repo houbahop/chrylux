@@ -104,7 +104,7 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
 }
 
 /// Brings the window back to the front.
-fn show_window(app: &AppHandle) {
+pub fn show_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
         // Each step is tried on its own: a window that is not minimized
         // still has to be shown and focused.
