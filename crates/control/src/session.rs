@@ -193,10 +193,20 @@ impl<T: Transport> Session<T> {
 
         let took_control =
             Self::claim(&mut self.device, &mut self.before, self.capabilities.power)?;
-        if took_control || target.location() == Location::Primary {
+        let shown = effects::set_effect(&mut self.device, target, effect);
+        // An effect on the keys takes the place of their colors. Not so if
+        // the device answered with a refusal: then the keys are as before.
+        // After any other failure the effect may be shown all the same.
+        let refused = matches!(
+            shown,
+            Err(LightingError::Device(
+                DeviceError::Hidpp20(_) | DeviceError::Hidpp10(_)
+            ))
+        );
+        if took_control || (target.location() == Location::Primary && !refused) {
             self.key_colors_shown = false;
         }
-        effects::set_effect(&mut self.device, target, effect)?;
+        shown?;
         Ok(Shown { took_control })
     }
 
@@ -893,6 +903,60 @@ mod tests {
         expected.extend(frame.clone());
         expected.extend(frame.clone());
         expected.extend([static_red(), dark]);
+        expected.extend(frame);
+        assert_eq!(writes(&transport), expected);
+    }
+
+    #[test]
+    fn refused_effect_leaves_the_key_colors_in_place() {
+        let red = Rgb::new(0xFF, 0, 0);
+        let dark = long(
+            EFFECTS,
+            SET_EFFECT,
+            &[0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01],
+        );
+        let one = [1, 0xFF, 0, 0];
+        let frame = [long(KEYS, 1, &one.repeat(4)), long(KEYS, 7, &[0; 5])];
+        let still_host = long(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]);
+        // The device is busy: error 8.
+        let mut busy = vec![
+            0x11,
+            DEVICE_INDEX,
+            0xFF,
+            EFFECTS,
+            (SET_EFFECT << 4) | SOFTWARE_ID,
+            8,
+        ];
+        busy.resize(20, 0);
+
+        let mut transport = MockTransport::new();
+        queue_open_with_keys(&mut transport);
+        queue_take(&mut transport);
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(long(KEYS, 1, &[]));
+        transport.queue_report(long(KEYS, 7, &[]));
+        // The effect on the keys is refused.
+        transport.queue_report(still_host.clone());
+        transport.queue_report(busy);
+        // The next colors are a frame alone, on top of the ones before.
+        transport.queue_report(still_host);
+        transport.queue_report(long(KEYS, 1, &[]));
+        transport.queue_report(long(KEYS, 7, &[]));
+
+        let mut session = open(&mut transport);
+        session.show_key_colors(&[(1, red)]).unwrap();
+        assert!(matches!(
+            session.show_effect(0, RED),
+            Err(ControlError::Lighting(LightingError::Device(
+                DeviceError::Hidpp20(_)
+            )))
+        ));
+        session.show_key_colors(&[(1, red)]).unwrap();
+        std::mem::forget(session);
+
+        let mut expected = vec![long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]), dark];
+        expected.extend(frame.clone());
+        expected.push(static_red());
         expected.extend(frame);
         assert_eq!(writes(&transport), expected);
     }
