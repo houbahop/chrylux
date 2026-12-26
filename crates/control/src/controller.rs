@@ -99,9 +99,9 @@ impl Controller {
     /// meet a session that waits for replies of its own. The IDs of earlier
     /// scans stop being valid.
     pub fn scan(&mut self) -> Result<Vec<DeviceSummary>, ControlError> {
-        // Dropping the session hands the lighting back. A device that no
-        // longer answers must not keep the scan from running.
-        self.open = None;
+        // A device that no longer answers must not keep the scan from
+        // running.
+        let _ = self.close();
         self.found.clear();
 
         let enumerator = HidEnumerator::new()?;
@@ -158,11 +158,17 @@ impl Controller {
     ///
     /// An open session is closed first, which hands the lighting back to
     /// its device. Opening only reads from the new device.
+    ///
+    /// If the open session finds another device in place of its own while
+    /// it is closed, the ID of its device stops being valid, also for this
+    /// call.
     pub fn open(&mut self, id: DeviceId) -> Result<&mut Session<HidTransport>, ControlError> {
+        // Before the ID is looked up: closing can end its validity. That
+        // handing back failed says nothing about the device to open.
+        let _ = self.close();
         let Some(found) = self.found.iter().find(|found| found.id == id) else {
             return Err(ControlError::UnknownDevice);
         };
-        self.open = None;
 
         let enumerator = HidEnumerator::new()?;
         let Some(transport) = enumerator.open(&found.interface)? else {
@@ -226,12 +232,17 @@ impl Controller {
     /// the session.
     ///
     /// The session is closed also if handing back fails, and the error is
-    /// returned.
+    /// returned. If the session finds another device in place of its own,
+    /// the ID of its device stops being valid.
     pub fn close(&mut self) -> Result<(), ControlError> {
-        match self.open.take() {
-            Some((_, mut session)) => session.hand_back(),
-            None => Ok(()),
+        let Some((id, mut session)) = self.open.take() else {
+            return Ok(());
+        };
+        let handed_back = session.hand_back();
+        if session.is_gone() {
+            self.found.retain(|found| found.id != id);
         }
+        handed_back
     }
 }
 
