@@ -375,9 +375,15 @@ impl<T: Transport> Device<T> {
     }
 
     /// Notes that a request may be out without its reply having been seen.
+    ///
+    /// The feature indexes learned so far are forgotten as well. While a
+    /// device is out of reach, another device can take its place, for
+    /// example by being paired to the same receiver slot, and that device
+    /// assigns its own indexes.
     fn mark_unanswered(&mut self) {
         self.unanswered = true;
         self.software_id = next_software_id(self.software_id);
+        self.indexes.clear();
     }
 
     /// Writes one request and waits for the reply that belongs to it.
@@ -667,6 +673,42 @@ mod tests {
                 reply_to(next_id, 0, ROOT_PING, &[0, 0, 1]),
                 reply_to(next_id, 0, ROOT_GET_FEATURE, &[0x00, 0x01]),
                 reply_to(next_id, 0x01, FEATURE_SET_GET_COUNT, &[]),
+            ]
+        );
+    }
+
+    #[test]
+    fn feature_indexes_are_looked_up_again_after_an_unanswered_request() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x0C, 0, 2]));
+        transport.queue_report(reply(0x0C, 0, &[0xAA]));
+        let mut device = device(&mut transport);
+
+        device.call(FeatureId(0x8081), 0, &[]).unwrap();
+        assert_eq!(
+            device.call(FeatureId(0x8081), 1, &[]),
+            Err(DeviceError::Timeout)
+        );
+
+        // The device that answers now has the feature at another index.
+        let next_id = next_software_id(SOFTWARE_ID);
+        let transport = &mut *device.transport;
+        transport.queue_report(reply_to(next_id, 0, ROOT_PING, &[4, 2, 1]));
+        transport.queue_report(reply_to(next_id, 0, ROOT_GET_FEATURE, &[0x05, 0, 2]));
+        transport.queue_report(reply_to(next_id, 0x05, 0, &[0xBB]));
+
+        let reply = device.call(FeatureId(0x8081), 0, &[]).unwrap();
+
+        assert_eq!(reply.params().first(), Some(&0xBB));
+        assert_eq!(
+            device.transport().written(),
+            &[
+                request(0, ROOT_GET_FEATURE, &[0x80, 0x81]),
+                request(0x0C, 0, &[]),
+                request(0x0C, 1, &[]),
+                reply_to(next_id, 0, ROOT_PING, &[0, 0, 1]),
+                reply_to(next_id, 0, ROOT_GET_FEATURE, &[0x80, 0x81]),
+                reply_to(next_id, 0x05, 0, &[]),
             ]
         );
     }
