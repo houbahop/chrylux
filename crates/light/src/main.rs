@@ -58,7 +58,10 @@ control. The release command hands the lighting back to the device then.
 const SCAN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// How often the connected devices are looked at before giving up.
-const SCAN_ATTEMPTS: usize = 2;
+const SCAN_ATTEMPTS: usize = 3;
+
+/// Pause before the devices are looked at again.
+const SCAN_PAUSE: Duration = Duration::from_millis(500);
 
 /// Device indexes to look at: the device itself, then the slots of a receiver.
 const DEVICE_INDEXES: [u8; 7] = [DEVICE_INDEX_DIRECT, 1, 2, 3, 4, 5, 6];
@@ -70,6 +73,13 @@ enum Failure {
     Lighting(LightingError),
     NoDevice,
     NoClusterWithEffect,
+    /// Lighting control could not be handed back.
+    NotHandedBack {
+        /// What went wrong while applying the lighting, if anything.
+        applying: Option<LightingError>,
+        /// What went wrong while handing control back.
+        handback: LightingError,
+    },
 }
 
 impl fmt::Display for Failure {
@@ -82,6 +92,17 @@ impl fmt::Display for Failure {
                  Check that it is switched on and that this user may open its HID device.",
             ),
             Self::NoClusterWithEffect => f.write_str("the device does not have this effect"),
+            Self::NotHandedBack { applying, handback } => {
+                if let Some(applying) = applying {
+                    write!(f, "{applying}. In addition, ")?;
+                }
+                write!(
+                    f,
+                    "lighting control could not be handed back: {handback}. \
+                     The device may still be under host control. \
+                     Run `chrylux-light release` once it answers again."
+                )
+            }
         }
     }
 }
@@ -145,11 +166,14 @@ fn main() -> ExitCode {
 
 /// Runs `action` on the first connected device that has lighting effects.
 ///
-/// A wireless device that is asleep can miss the first request, so the
-/// devices are looked at a second time if none answered.
+/// A wireless device that is asleep can miss the first requests, so the
+/// devices are looked at again after a pause if none answered.
 fn with_device(action: impl FnOnce(&mut Handle<'_>) -> Result<(), Failure>) -> Result<(), Failure> {
     let enumerator = HidEnumerator::new()?;
-    for _attempt in 0..SCAN_ATTEMPTS {
+    for attempt in 0..SCAN_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(SCAN_PAUSE);
+        }
         for interface in enumerator.interfaces() {
             let Ok(Some(mut transport)) = enumerator.open(&interface) else {
                 continue;
@@ -210,14 +234,14 @@ fn info(device: &mut Handle<'_>) -> Result<(), Failure> {
 
     for cluster in effects::clusters(device)? {
         let names: Vec<String> = cluster
-            .effects
+            .effects()
             .iter()
-            .map(|slot| effect_name(slot.id))
+            .map(|slot| effect_name(slot.id()))
             .collect();
         println!(
             "Cluster {} ({}): {}",
-            cluster.index,
-            location_name(cluster.location),
+            cluster.index(),
+            location_name(cluster.location()),
             names.join(", ")
         );
     }
@@ -303,7 +327,7 @@ fn show_effect(device: &mut Handle<'_>, effect: Effect, hold: Duration) -> Resul
     let clusters = effects::clusters(device)?;
     let targets: Vec<&Cluster> = clusters
         .iter()
-        .filter(|cluster| cluster.effects.iter().any(|slot| slot.id == effect.id()))
+        .filter(|cluster| cluster.supports(effect))
         .collect();
     if targets.is_empty() {
         return Err(Failure::NoClusterWithEffect);
@@ -333,7 +357,7 @@ fn light_keys(
     under_host_control(device, hold, |device| {
         // Key colors are shown on top of a static effect.
         for cluster in &clusters {
-            if cluster.effects.iter().any(|slot| slot.id == dark.id()) {
+            if cluster.supports(dark) {
                 effects::set_effect(device, cluster, dark)?;
             }
         }
@@ -357,10 +381,26 @@ fn under_host_control(
         std::thread::sleep(hold);
     }
     let handed_back = host.release();
-    applied?;
-    handed_back?;
+    outcome(applied, handed_back)?;
     println!("Lighting control is back in the state it was in before.");
     Ok(())
+}
+
+/// The result of a lighting command from its two parts.
+///
+/// A failed handback is always reported, also when applying failed first.
+fn outcome(
+    applied: Result<(), LightingError>,
+    handed_back: Result<(), LightingError>,
+) -> Result<(), Failure> {
+    match (applied, handed_back) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(applying), Ok(())) => Err(applying.into()),
+        (applied, Err(handback)) => Err(Failure::NotHandedBack {
+            applying: applied.err(),
+            handback,
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -381,6 +421,34 @@ mod tests {
         assert_eq!(effect_name(0x000C), "effect 0x000c");
         assert_eq!(location_name(Location::Logo), "logo");
         assert_eq!(location_name(Location::Other(0x0007)), "location 0x0007");
+    }
+
+    #[test]
+    fn failed_handback_is_always_reported() {
+        let unknown_zone = LightingError::UnknownZone(7);
+        let malformed = LightingError::MalformedReply;
+
+        assert!(outcome(Ok(()), Ok(())).is_ok());
+        assert!(matches!(
+            outcome(Err(unknown_zone.clone()), Ok(())),
+            Err(Failure::Lighting(LightingError::UnknownZone(7)))
+        ));
+
+        let only_handback = outcome(Ok(()), Err(malformed.clone())).unwrap_err();
+        assert!(matches!(
+            only_handback,
+            Failure::NotHandedBack { applying: None, .. }
+        ));
+        let text = only_handback.to_string();
+        assert!(text.starts_with("lighting control could not be handed back"));
+        assert!(text.contains("chrylux-light release"));
+
+        let both = outcome(Err(unknown_zone), Err(malformed))
+            .unwrap_err()
+            .to_string();
+        assert!(both.starts_with("device does not have zone 7. In addition, lighting control"));
+        assert!(both.contains("device sent an unexpected reply"));
+        assert!(both.contains("chrylux-light release"));
     }
 
     #[test]

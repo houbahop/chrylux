@@ -69,24 +69,57 @@ impl From<u16> for Location {
     }
 }
 
-/// One entry of a cluster's effect list.
+/// One entry of a cluster's effect list, as the device reported it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffectSlot {
-    /// Position in the cluster's list.
-    pub index: u8,
-    /// Effect ID.
-    pub id: u16,
+    index: u8,
+    id: u16,
 }
 
-/// A group of lights that is set as one.
+impl EffectSlot {
+    /// Position in the cluster's list.
+    pub const fn index(&self) -> u8 {
+        self.index
+    }
+
+    /// Effect ID.
+    pub const fn id(&self) -> u16 {
+        self.id
+    }
+}
+
+/// A group of lights that is set as one, as the device reported it.
+///
+/// A value of this type comes from [`clusters`] only and cannot be changed
+/// afterwards, so the position an effect is sent to is always one the device
+/// reported for that effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cluster {
+    index: u8,
+    location: Location,
+    effects: Vec<EffectSlot>,
+}
+
+impl Cluster {
     /// Position among the device's clusters.
-    pub index: u8,
+    pub const fn index(&self) -> u8 {
+        self.index
+    }
+
     /// Where the cluster sits.
-    pub location: Location,
+    pub const fn location(&self) -> Location {
+        self.location
+    }
+
     /// Effects the cluster can show.
-    pub effects: Vec<EffectSlot>,
+    pub fn effects(&self) -> &[EffectSlot] {
+        &self.effects
+    }
+
+    /// Whether the cluster lists `effect`.
+    pub fn supports(&self, effect: Effect) -> bool {
+        self.effects.iter().any(|slot| slot.id == effect.id())
+    }
 }
 
 /// An effect and its settings.
@@ -162,10 +195,12 @@ fn period(period_ms: u16) -> Result<[u8; 2], LightingError> {
 /// Reads the clusters of the device and the effects of each.
 pub fn clusters<T: Transport>(device: &mut Device<T>) -> Result<Vec<Cluster>, LightingError> {
     let reply = device.call(FEATURE, GET_INFO, &[ALL, ALL, 0])?;
-    let Some(count) = reply.params().get(2).copied() else {
+    let [marker, _, count, ..] = reply.params() else {
         return Err(LightingError::MalformedReply);
     };
-    if count > MAX_CLUSTERS {
+    let count = *count;
+    // A reply that describes one cluster has that cluster's index here.
+    if *marker != ALL || count > MAX_CLUSTERS {
         return Err(LightingError::MalformedReply);
     }
 
@@ -270,9 +305,14 @@ impl Control {
 /// Reads who is in control of the lighting.
 pub fn control<T: Transport>(device: &mut Device<T>) -> Result<Control, LightingError> {
     let reply = device.call(FEATURE, SOFTWARE_CONTROL, &[READ_CONTROL])?;
-    let [_, mode, flags, ..] = reply.params() else {
+    let [operation, mode, flags, ..] = reply.params() else {
         return Err(LightingError::MalformedReply);
     };
+    // The reply to a write has the same layout and carries the state that
+    // was written, so it must not pass as the state the device is in.
+    if *operation != READ_CONTROL {
+        return Err(LightingError::MalformedReply);
+    }
     Ok(Control {
         mode: *mode,
         flags: *flags,
@@ -484,6 +524,59 @@ mod tests {
             clusters(&mut device(&mut transport)),
             Err(LightingError::MalformedReply)
         );
+    }
+
+    #[test]
+    fn cluster_list_with_a_wrong_marker_is_rejected() {
+        // The reply describes cluster 0 instead of the list of clusters.
+        let mut transport = ready();
+        transport.queue_report(long(INDEX, GET_INFO, &[0x00, 0x00, 0x00, 0x02, 0x01]));
+
+        assert_eq!(
+            clusters(&mut device(&mut transport)),
+            Err(LightingError::MalformedReply)
+        );
+        assert_eq!(requests(&transport).len(), 1);
+    }
+
+    #[test]
+    fn write_reply_is_not_taken_for_the_control_state() {
+        let mut transport = ready();
+        transport.queue_report(long(INDEX, SOFTWARE_CONTROL, &[WRITE_CONTROL, 0x03, 0x04]));
+
+        let mut device = device(&mut transport);
+        assert!(matches!(
+            HostControl::take(&mut device),
+            Err(LightingError::MalformedReply)
+        ));
+        // Control is not taken, so there is nothing to write back either.
+        assert_eq!(
+            requests(&transport),
+            vec![long(INDEX, SOFTWARE_CONTROL, &[READ_CONTROL])]
+        );
+    }
+
+    #[test]
+    fn cluster_reports_what_it_supports() {
+        let keys = keys();
+        assert_eq!(keys.index(), 1);
+        assert_eq!(keys.location(), Location::Primary);
+        assert_eq!(keys.effects().len(), 4);
+        assert_eq!(keys.effects()[2].index(), 2);
+        assert_eq!(keys.effects()[2].id(), 0x000A);
+        assert!(keys.supports(Effect::Off));
+        assert!(keys.supports(Effect::Cycle { period_ms: 0 }));
+
+        let logo = Cluster {
+            index: 0,
+            location: Location::Logo,
+            effects: vec![EffectSlot {
+                index: 0,
+                id: 0x0001,
+            }],
+        };
+        assert!(logo.supports(Effect::Static { color: Rgb::BLACK }));
+        assert!(!logo.supports(Effect::Off));
     }
 
     #[test]
