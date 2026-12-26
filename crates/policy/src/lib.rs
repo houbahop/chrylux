@@ -40,6 +40,19 @@ impl FunctionMask {
     /// Every function of the feature.
     pub const ALL: Self = Self(u16::MAX);
 
+    /// Only the listed functions. IDs above 15 are left out.
+    pub const fn of(functions: &[u8]) -> Self {
+        let mut mask = 0u16;
+        let mut rest = functions;
+        while let [function, tail @ ..] = rest {
+            if *function <= 0x0F {
+                mask |= 1 << *function;
+            }
+            rest = tail;
+        }
+        Self(mask)
+    }
+
     /// Whether `function` is in the set. IDs above 15 never are.
     pub const fn contains(self, function: u8) -> bool {
         function <= 0x0F && (self.0 >> function) & 1 == 1
@@ -60,8 +73,12 @@ pub struct AllowedFeature {
 /// The complete allowlist.
 ///
 /// Discovery and battery features only read. The lighting features change
-/// lighting and nothing else. Onboard profiles (`0x8100`) are deliberately
-/// absent: that feature can also write stored macros.
+/// lighting and nothing else, and only the functions Chrylux uses are open:
+/// the ones that read, set the brightness, set an effect, hand lighting
+/// control to the host and back, and set key colors. The remaining functions
+/// of these features, such as those that change the lighting stored in the
+/// device, stay refused. Onboard profiles (`0x8100`) are deliberately absent:
+/// that feature can also write stored macros.
 pub const ALLOWED_FEATURES: &[AllowedFeature] = &[
     allow(0x0000, "root"),
     allow(0x0001, "feature set"),
@@ -70,9 +87,9 @@ pub const ALLOWED_FEATURES: &[AllowedFeature] = &[
     allow(0x1000, "battery status"),
     allow(0x1001, "battery voltage"),
     allow(0x1004, "unified battery"),
-    allow(0x8040, "brightness control"),
-    allow(0x8071, "RGB effects"),
-    allow(0x8081, "per-key lighting"),
+    allow_functions(0x8040, "brightness control", &[0, 1, 2]),
+    allow_functions(0x8071, "RGB effects", &[0, 1, 5]),
+    allow_functions(0x8081, "per-key lighting", &[0, 1, 6, 7]),
 ];
 
 const fn allow(id: u16, name: &'static str) -> AllowedFeature {
@@ -80,6 +97,14 @@ const fn allow(id: u16, name: &'static str) -> AllowedFeature {
         id: FeatureId(id),
         name,
         functions: FunctionMask::ALL,
+    }
+}
+
+const fn allow_functions(id: u16, name: &'static str, functions: &[u8]) -> AllowedFeature {
+    AllowedFeature {
+        id: FeatureId(id),
+        name,
+        functions: FunctionMask::of(functions),
     }
 }
 
@@ -232,6 +257,42 @@ mod tests {
         );
         assert!(!FunctionMask::ALL.contains(0x10));
         assert!(FunctionMask::ALL.contains(0x0F));
+    }
+
+    #[test]
+    fn function_mask_holds_exactly_the_listed_functions() {
+        let mask = FunctionMask::of(&[0, 5, 15, 16, 200]);
+        for function in 0..=u8::MAX {
+            assert_eq!(
+                mask.contains(function),
+                matches!(function, 0 | 5 | 15),
+                "function {function}"
+            );
+        }
+        assert!(!FunctionMask::of(&[]).contains(0));
+    }
+
+    #[test]
+    fn lighting_features_allow_only_the_functions_in_use() {
+        let open: [(u16, &[u8]); 3] = [
+            (0x8040, &[0, 1, 2]),
+            (0x8071, &[0, 1, 5]),
+            (0x8081, &[0, 1, 6, 7]),
+        ];
+        for (feature, functions) in open {
+            for function in 0..=0x0Fu8 {
+                let expected = if functions.contains(&function) {
+                    Verdict::Allowed
+                } else {
+                    Verdict::Denied(DenyReason::FunctionNotAllowed)
+                };
+                assert_eq!(
+                    evaluate(FeatureId(feature), function),
+                    expected,
+                    "feature {feature:#06x} function {function}"
+                );
+            }
+        }
     }
 
     #[test]

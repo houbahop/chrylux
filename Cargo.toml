@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 chrylux-device = { path = "crates/device" }
 chrylux-hidpp = { path = "crates/hidpp" }
+chrylux-lighting = { path = "crates/lighting" }
 chrylux-policy = { path = "crates/policy" }
 chrylux-transport = { path = "crates/transport" }
 # Pure Rust backends on both platforms: no C code is compiled or linked.
