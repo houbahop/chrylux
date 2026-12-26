@@ -52,7 +52,11 @@ const fn next_software_id(current: u8) -> u8 {
 const FIRST_RESERVED_SUB_ID: u8 = 0x80;
 
 /// How long a device gets to answer one request.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1);
+///
+/// A wireless keyboard that was left alone for a minute was seen to take
+/// up to 1.9 seconds for its first reply. The replies after that came at
+/// once.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
 
 const ROOT: FeatureId = FeatureId(0x0000);
 const FEATURE_SET: FeatureId = FeatureId(0x0001);
