@@ -97,9 +97,7 @@ impl<T: Transport> Session<T> {
     /// is switched off and on. The session notices that here and no longer
     /// counts the host as in control.
     pub fn state(&mut self) -> Result<State, ControlError> {
-        if self.before.is_some() && effects::control(&mut self.device)? != Control::HOST {
-            self.before = None;
-        }
+        Self::notice_lost_control(&mut self.device, &mut self.before)?;
         let brightness = match self.capabilities.brightness {
             Some(_) => Some(brightness::get(&mut self.device)?),
             None => None,
@@ -123,9 +121,11 @@ impl<T: Transport> Session<T> {
     /// Shows `effect` on the cluster with the index `cluster`.
     ///
     /// The host takes control of the lighting first, unless it has it
-    /// already. A cluster the device does not have, an effect the cluster
-    /// does not list and a period outside the limits are refused before
-    /// anything is sent, control included.
+    /// already. Whether it still has it is asked from the device each time,
+    /// because a device can take the lighting back on its own. A cluster
+    /// the device does not have, an effect the cluster does not list and a
+    /// period outside the limits are refused before anything is sent,
+    /// control included.
     pub fn show_effect(&mut self, cluster: u8, effect: Effect) -> Result<(), ControlError> {
         let Some(target) = self
             .capabilities
@@ -137,6 +137,7 @@ impl<T: Transport> Session<T> {
         };
         effects::check_effect(target, effect)?;
 
+        Self::notice_lost_control(&mut self.device, &mut self.before)?;
         if self.before.is_none() {
             self.before = Some(effects::take_control(&mut self.device)?);
         }
@@ -164,6 +165,21 @@ impl<T: Transport> Session<T> {
         };
         effects::set_control(&mut self.device, target)?;
         self.before = None;
+        Ok(())
+    }
+
+    /// Stops counting the host as in control if the device says otherwise.
+    ///
+    /// What was saved when the host took control says nothing about now: a
+    /// device that was switched off and on has the lighting back. Nothing is
+    /// asked while the host does not count as in control anyway.
+    fn notice_lost_control(
+        device: &mut Device<T>,
+        before: &mut Option<Control>,
+    ) -> Result<(), ControlError> {
+        if before.is_some() && effects::control(device)? != Control::HOST {
+            *before = None;
+        }
         Ok(())
     }
 }
@@ -333,6 +349,8 @@ mod tests {
         queue_open(&mut transport);
         queue_take(&mut transport);
         transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        // Before the second effect the device says the host still has control.
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
         transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
         transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]));
 
@@ -463,6 +481,39 @@ mod tests {
                 .filter(|request| **request == handbacks)
                 .count(),
             2
+        );
+    }
+
+    #[test]
+    fn effect_takes_control_again_after_the_device_took_the_lighting_back() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        queue_take(&mut transport);
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        // The device was switched off and on: it has the lighting back.
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x00, 0x06]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x00, 0x06]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x00, 0x06]));
+
+        let mut session = open(&mut transport);
+        session.show_effect(0, RED).unwrap();
+        session.show_effect(0, RED).unwrap();
+        session.hand_back().unwrap();
+        drop(session);
+
+        assert_eq!(
+            writes(&transport),
+            vec![
+                long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]),
+                static_red(),
+                // Control is taken a second time, and what is handed back is
+                // the state the device was in then.
+                long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]),
+                static_red(),
+                long(EFFECTS, CONTROL, &[0x01, 0x00, 0x06]),
+            ]
         );
     }
 

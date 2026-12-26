@@ -29,6 +29,9 @@ export class App {
   protected readonly state = signal<DeviceState | null>(null);
   protected readonly settings = signal<ReadonlyMap<number, ClusterSettings>>(new Map());
   protected readonly busy = signal(false);
+
+  /** Counts the commands that were started, to tell an old state from a new one. */
+  private commands = 0;
   protected readonly error = signal<string | null>(null);
 
   protected readonly hostInControl = computed(() => this.state()?.hostInControl ?? false);
@@ -121,10 +124,19 @@ export class App {
     if (this.device() === null || this.busy()) {
       return;
     }
+    const asked = this.commands;
     try {
-      this.setState(await this.lighting.state());
+      const state = await this.lighting.state();
+      // A command that started in the meantime made this answer old: it
+      // says how the device was before the command. The command asks for
+      // the state again when it is done.
+      if (asked === this.commands) {
+        this.setState(state);
+      }
     } catch (reason) {
-      this.error.set(toCommandError(reason).message);
+      if (asked === this.commands) {
+        this.error.set(toCommandError(reason).message);
+      }
     }
   }
 
@@ -160,6 +172,7 @@ export class App {
       return false;
     }
     this.busy.set(true);
+    this.commands += 1;
     this.error.set(null);
     try {
       await command();

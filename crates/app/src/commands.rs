@@ -6,15 +6,26 @@
 //! controller for as long as the application runs. A command sends its work
 //! there and waits for the result without blocking the window. Commands are
 //! therefore handled one after the other, in the order they arrive.
+//!
+//! Only a few commands can wait for the worker. The user interface sends
+//! one at a time, so more than that is not its normal use, and a command
+//! that finds the queue full is refused at once. When the application ends,
+//! commands that have not started are dropped, so that nothing the user
+//! interface sent can keep the lighting from being handed back.
 
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use chrylux_control::{ControlError, Controller, DeviceId};
 use tauri::State;
+use tauri::async_runtime::Receiver;
 
 use crate::dto::{CommandError, DeviceEntry, DeviceView, EffectInput, StateView};
+
+/// How many commands can wait while the worker is busy with another one.
+const QUEUE: usize = 16;
 
 /// One piece of work for the worker.
 type Job = Box<dyn FnOnce(&mut Controller) + Send>;
@@ -22,7 +33,9 @@ type Job = Box<dyn FnOnce(&mut Controller) + Send>;
 /// The way to the worker, and the worker itself.
 #[derive(Debug)]
 struct Worker {
-    jobs: Sender<Job>,
+    jobs: SyncSender<Job>,
+    /// Set when the application ends: work that has not started is dropped.
+    stopping: Arc<AtomicBool>,
     thread: JoinHandle<()>,
 }
 
@@ -36,42 +49,61 @@ pub struct AppState {
 impl AppState {
     /// Starts the worker. Nothing is opened until the first command.
     pub fn start() -> std::io::Result<Self> {
-        let (jobs, inbox) = mpsc::channel::<Job>();
+        let (jobs, inbox) = mpsc::sync_channel::<Job>(QUEUE);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopping);
         let thread = thread::Builder::new()
             .name("chrylux-device".to_owned())
             .spawn(move || {
                 // The controller is created here and never leaves this thread.
                 let mut controller = Controller::new();
                 for job in inbox {
+                    if stop.load(Ordering::Acquire) {
+                        // Leaving the loop drops the work that still waits.
+                        break;
+                    }
                     job(&mut controller);
                 }
-                // Every sender is gone: the application is ending.
+                // The application is ending.
                 if let Err(error) = controller.close() {
                     eprintln!("chrylux: the lighting could not be handed back: {error}");
                 }
             })?;
         Ok(Self {
-            worker: Mutex::new(Some(Worker { jobs, thread })),
+            worker: Mutex::new(Some(Worker {
+                jobs,
+                stopping,
+                thread,
+            })),
         })
     }
 
     /// Ends the worker and waits for it.
     ///
-    /// The worker finishes the work it already has, hands the lighting of
-    /// the open device back and closes the device. Called when the
-    /// application ends, so that the process does not exit before that.
+    /// The worker finishes the command it is busy with, drops the ones that
+    /// wait, hands the lighting of the open device back and closes the
+    /// device. Called when the application ends, so that the process does
+    /// not exit before that.
     pub fn shut_down(&self) {
+        if let Some(thread) = self.begin_shut_down()
+            && thread.join().is_err()
+        {
+            eprintln!("chrylux: the device thread ended with an error");
+        }
+    }
+
+    /// Tells the worker to end. Returns its thread, unless that was done
+    /// before.
+    fn begin_shut_down(&self) -> Option<JoinHandle<()>> {
         let worker = self
             .worker
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(Worker { jobs, thread }) = worker {
-            drop(jobs);
-            if thread.join().is_err() {
-                eprintln!("chrylux: the device thread ended with an error");
-            }
-        }
+            .take()?;
+        worker.stopping.store(true, Ordering::Release);
+        // Without a sender the worker also wakes up from an empty queue.
+        drop(worker.jobs);
+        Some(worker.thread)
     }
 
     /// Runs `work` with the controller on the worker and returns its result.
@@ -80,21 +112,38 @@ impl AppState {
         R: Send + 'static,
         W: FnOnce(&mut Controller) -> Result<R, ControlError> + Send + 'static,
     {
-        let (reply, mut result) = tauri::async_runtime::channel(1);
+        let mut result = self.submit(work)?;
+        match result.recv().await {
+            Some(result) => result.map_err(CommandError::from),
+            // The work was dropped before it started.
+            None => Err(stopped()),
+        }
+    }
+
+    /// Puts `work` into the queue of the worker, without waiting.
+    ///
+    /// The result arrives through what is returned. Nothing arrives if the
+    /// work is dropped because the application ends.
+    fn submit<R, W>(&self, work: W) -> Result<Receiver<Result<R, ControlError>>, CommandError>
+    where
+        R: Send + 'static,
+        W: FnOnce(&mut Controller) -> Result<R, ControlError> + Send + 'static,
+    {
+        let (reply, result) = tauri::async_runtime::channel(1);
         let job: Job = Box::new(move |controller| {
             // The command may have given up waiting. Its result is dropped then.
             let _ = reply.blocking_send(work(controller));
         });
 
-        let sent = match &*self.worker.lock().unwrap_or_else(PoisonError::into_inner) {
-            Some(worker) => worker.jobs.send(job).is_ok(),
-            None => false,
-        };
-        if !sent {
-            return Err(stopped());
-        }
-        match result.recv().await {
-            Some(result) => result.map_err(CommandError::from),
+        match &*self.worker.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(worker) => match worker.jobs.try_send(job) {
+                Ok(()) => Ok(result),
+                Err(TrySendError::Full(_)) => Err(CommandError {
+                    code: "busy",
+                    message: "too many commands are waiting for the device".to_owned(),
+                }),
+                Err(TrySendError::Disconnected(_)) => Err(stopped()),
+            },
             None => Err(stopped()),
         }
     }
@@ -168,4 +217,43 @@ pub async fn hand_back(state: State<'_, AppState>) -> Result<(), CommandError> {
     state
         .run(|controller| controller.session()?.hand_back())
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_queue_refuses_work_and_ending_drops_what_has_not_started() {
+        let state = AppState::start().unwrap();
+
+        // The worker is kept busy with the first piece of work.
+        let (release, gate) = mpsc::channel::<()>();
+        let (started, running) = mpsc::channel::<()>();
+        let mut first = state
+            .submit(move |_| {
+                let _ = started.send(());
+                let _ = gate.recv();
+                Ok(1)
+            })
+            .unwrap();
+        running.recv().unwrap();
+
+        let mut waiting: Vec<_> = (0..QUEUE)
+            .map(|_| state.submit(|_| Ok(2)).unwrap())
+            .collect();
+        assert_eq!(state.submit(|_| Ok(3)).unwrap_err().code, "busy");
+
+        let thread = state.begin_shut_down().unwrap();
+        release.send(()).unwrap();
+        thread.join().unwrap();
+
+        // What had started was finished, and nothing else was run.
+        assert_eq!(first.blocking_recv(), Some(Ok(1)));
+        for reply in &mut waiting {
+            assert_eq!(reply.blocking_recv(), None);
+        }
+        assert_eq!(state.submit(|_| Ok(4)).unwrap_err().code, "stopped");
+        assert!(state.begin_shut_down().is_none());
+    }
 }

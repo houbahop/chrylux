@@ -13,6 +13,14 @@
 //! it ends. The second start creates another, empty file, which the running
 //! application looks for a few times a second and removes. The file carries
 //! no content, and all it can cause is that the window is shown.
+//!
+//! The directory has to belong to the user alone, because whoever can write
+//! to it can put links in the place of the two files. On Windows it is in
+//! the local application data of the user. On Linux it is in the run time
+//! directory of the user, it is created without access for others, and it
+//! is refused if others have access to it. Without such a directory the
+//! application starts all the same and says that it cannot tell whether it
+//! is already running.
 
 use std::env;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -64,14 +72,66 @@ fn directory_from(windows: bool, variable: impl Fn(&str) -> Option<PathBuf>) -> 
     let base = if windows {
         variable("LOCALAPPDATA")
     } else {
-        // The run time directory is gone after the user logs out, which
-        // suits a lock. The data directory is the place without one.
+        // Belongs to the user alone and is gone after the user logs out.
+        // There is no other place that is certain to be private.
         variable("XDG_RUNTIME_DIR")
-            .or_else(|| variable("HOME").map(|home| home.join(".local").join("share")))
     };
     // A relative path would depend on where the application was started.
     base.filter(|base| base.is_absolute())
         .map(|base| base.join(DIRECTORY))
+}
+
+/// Creates `directory`, if it is missing, without access for other users.
+fn create_private(directory: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(directory)
+}
+
+/// Refuses a directory that other users have access to, or that is a link.
+///
+/// A directory that passes and that this user can write to is the user's
+/// own: nobody else could have created it with these rights and left it
+/// usable. On Windows the rights come from the directory above, which is
+/// the user's.
+fn check_private(directory: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = fs::symlink_metadata(directory)?;
+        let private = metadata.file_type().is_dir() && metadata.permissions().mode() & 0o077 == 0;
+        if !private {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the directory is open to other users",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = directory;
+    Ok(())
+}
+
+/// Leaves the request for the running application.
+///
+/// The file is only ever created, never opened if it exists, so a link in
+/// its place is not followed.
+fn leave_request(request: &Path) -> io::Result<()> {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(request)
+    {
+        Ok(_) => Ok(()),
+        // A request is waiting already.
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(Debug)]
@@ -82,7 +142,8 @@ enum Claim {
 
 /// Takes the lock in `directory`, or leaves a request for its holder.
 fn claim(directory: &Path) -> io::Result<Claim> {
-    fs::create_dir_all(directory)?;
+    create_private(directory)?;
+    check_private(directory)?;
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -99,9 +160,7 @@ fn claim(directory: &Path) -> io::Result<Claim> {
                 request,
             }))
         }
-        Err(TryLockError::WouldBlock) => {
-            Ok(Claim::AlreadyRunning(File::create(&request).map(drop)))
-        }
+        Err(TryLockError::WouldBlock) => Ok(Claim::AlreadyRunning(leave_request(&request))),
         Err(TryLockError::Error(error)) => Err(error),
     }
 }
@@ -196,7 +255,7 @@ mod tests {
     #[test]
     fn request_for_an_ended_application_is_dropped() {
         let directory = TestDirectory::new("leftover");
-        fs::create_dir_all(&directory.0).unwrap();
+        create_private(&directory.0).unwrap();
         File::create(directory.0.join(REQUEST_FILE)).unwrap();
 
         let running = first(&directory);
@@ -220,12 +279,67 @@ mod tests {
         });
         assert_eq!(found, Some(absolute("run").join(DIRECTORY)));
 
+        // No other place is used on Linux, the home directory included.
         let found = directory_from(false, |name| (name == "HOME").then(|| absolute("home")));
-        let expected = absolute("home")
-            .join(".local")
-            .join("share")
-            .join(DIRECTORY);
-        assert_eq!(found, Some(expected));
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn second_request_does_not_touch_the_first() {
+        let directory = TestDirectory::new("twice");
+        let running = first(&directory);
+        for _ in 0..2 {
+            match claim(&directory.0).unwrap() {
+                Claim::AlreadyRunning(asked) => asked.unwrap(),
+                Claim::First(_) => panic!("two starts hold the lock"),
+            }
+        }
+        assert!(running.take_request());
+        assert!(!running.take_request());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_is_created_for_the_user_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = TestDirectory::new("private");
+        let _running = first(&directory);
+        let mode = fs::metadata(&directory.0).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_open_to_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = TestDirectory::new("open");
+        fs::create_dir_all(&directory.0).unwrap();
+        fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o750)).unwrap();
+
+        let error = claim(&directory.0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!directory.0.join(LOCK_FILE).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_in_the_place_of_the_request_is_not_followed() {
+        let directory = TestDirectory::new("link");
+        let running = first(&directory);
+        let target = directory.0.join("target");
+        fs::write(&target, "kept").unwrap();
+        std::os::unix::fs::symlink(&target, directory.0.join(REQUEST_FILE)).unwrap();
+
+        match claim(&directory.0).unwrap() {
+            Claim::AlreadyRunning(asked) => asked.unwrap(),
+            Claim::First(_) => panic!("two starts hold the lock"),
+        }
+        assert_eq!(fs::read_to_string(&target).unwrap(), "kept");
+        // The running application removes the link, not what it points to.
+        assert!(running.take_request());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "kept");
     }
 
     #[test]
