@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon/chrylux.svg" width="128" height="128" alt="Chrylux logo">
+</p>
+
 # Chrylux
 
 Open-source lighting control for Logitech RGB devices on Windows and Linux, written in Rust.
@@ -13,6 +17,7 @@ This repository contains the protocol foundation and a read-only probe. It does 
 - `crates/transport`: device I/O through `hidapi`, with a scripted mock for tests
 - `crates/device`: HID++ 2.0 requests to one device, each checked against the allowlist
 - `crates/probe`: a command line tool that lists the HID++ features of connected devices
+- `assets/icon`: the Chrylux icon as SVG, PNG in the common sizes, Windows ICO and a freedesktop `hicolor` tree
 
 ## Probe
 
