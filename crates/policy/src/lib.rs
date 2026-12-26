@@ -75,7 +75,8 @@ pub struct AllowedFeature {
 /// Discovery and battery features only read. The lighting features change
 /// lighting and nothing else, and only the functions Chrylux uses are open:
 /// the ones that read, set the brightness, set an effect, hand lighting
-/// control to the host and back, and set key colors. The remaining functions
+/// control to the host and back, make the device show the lighting again
+/// after it stopped on its own, and set key colors. The remaining functions
 /// of these features, such as those that change the lighting stored in the
 /// device, stay refused. Onboard profiles (`0x8100`) are deliberately absent:
 /// that feature can also write stored macros.
@@ -88,7 +89,7 @@ pub const ALLOWED_FEATURES: &[AllowedFeature] = &[
     allow(0x1001, "battery voltage"),
     allow(0x1004, "unified battery"),
     allow_functions(0x8040, "brightness control", &[0, 1, 2]),
-    allow_functions(0x8071, "RGB effects", &[0, 1, 5]),
+    allow_functions(0x8071, "RGB effects", &[0, 1, 5, 8]),
     allow_functions(0x8081, "per-key lighting", &[0, 1, 6, 7]),
 ];
 
@@ -276,7 +277,7 @@ mod tests {
     fn lighting_features_allow_only_the_functions_in_use() {
         let open: [(u16, &[u8]); 3] = [
             (0x8040, &[0, 1, 2]),
-            (0x8071, &[0, 1, 5]),
+            (0x8071, &[0, 1, 5, 8]),
             (0x8081, &[0, 1, 6, 7]),
         ];
         for (feature, functions) in open {

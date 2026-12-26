@@ -1,7 +1,4 @@
-<div
-  class="mx-auto flex min-h-full max-w-3xl flex-col gap-5 p-6"
-  [attr.aria-busy]="phase() === 'scanning'"
->
+<div class="mx-auto flex min-h-full max-w-3xl flex-col gap-5 p-6" [attr.aria-busy]="searching()">
   <header class="flex flex-wrap items-center gap-4">
     <img src="chrylux.svg" alt="" class="h-11 w-11 rounded-xl" />
     <div class="mr-auto">
@@ -10,6 +7,9 @@
         @switch (phase()) {
           @case ('scanning') {
             Looking for devices
+          }
+          @case ('opening') {
+            Opening the device
           }
           @case ('empty') {
             No device
@@ -26,7 +26,7 @@
         #chooser
         class="rounded-lg border border-ink-700 bg-ink-900 px-3 py-2 text-sm disabled:opacity-50"
         aria-label="Device"
-        [disabled]="busy()"
+        [disabled]="searching()"
         (change)="select(chooser.value)"
       >
         @for (entry of devices(); track entry.id) {
@@ -39,7 +39,7 @@
     <button
       type="button"
       class="rounded-lg border border-ink-700 bg-ink-900 px-4 py-2 text-sm font-medium hover:bg-ink-700 disabled:opacity-50"
-      [disabled]="busy()"
+      [disabled]="searching()"
       (click)="scan()"
     >
       Scan again
@@ -76,6 +76,18 @@
         <p>Looking for Logitech devices with lighting.</p>
       </div>
     }
+    @case ('opening') {
+      <div
+        role="status"
+        class="flex items-center justify-center gap-3 rounded-2xl border border-ink-700 bg-ink-900 p-8 text-ink-400"
+      >
+        <span
+          aria-hidden="true"
+          class="h-5 w-5 shrink-0 animate-spin rounded-full border-2 border-ink-700 border-t-sun-400 motion-reduce:animate-none"
+        ></span>
+        <p>Opening the device.</p>
+      </div>
+    }
     @case ('empty') {
       <div class="rounded-2xl border border-ink-700 bg-ink-900 p-8 text-center">
         <p class="font-medium">No device with lighting answered.</p>
@@ -91,12 +103,15 @@
         >
           <span
             class="h-2.5 w-2.5 rounded-full"
-            [class.bg-sun-400]="hostInControl()"
-            [class.bg-ink-600]="!hostInControl()"
+            [class.bg-sun-400]="hostInControl() && !suspended()"
+            [class.bg-ink-600]="!hostInControl() || suspended()"
             aria-hidden="true"
           ></span>
           <p class="mr-auto text-sm" aria-live="polite">
-            @if (hostInControl()) {
+            @if (suspended()) {
+              The device took its lighting back while no key was pressed. The next choice here takes
+              it again.
+            } @else if (hostInControl()) {
               Chrylux controls the lighting.
             } @else {
               The device controls its own lighting.
@@ -105,14 +120,14 @@
           <button
             type="button"
             class="rounded-lg border border-ink-700 px-4 py-2 text-sm font-medium hover:bg-ink-700 disabled:opacity-40"
-            [disabled]="busy() || !hostInControl()"
+            [disabled]="!hostInControl()"
             (click)="handBack()"
           >
             Hand back to the device
           </button>
         </section>
 
-        @if (open.brightness; as range) {
+        @if (open.brightness) {
           <section class="rounded-2xl border border-ink-700 bg-ink-900 p-5">
             <h2 class="text-sm font-semibold tracking-wide text-ink-200 uppercase">Brightness</h2>
             <div class="mt-4 flex items-center gap-3">
@@ -121,10 +136,9 @@
                 type="range"
                 class="w-full disabled:opacity-50"
                 aria-label="Brightness"
-                [min]="range.min"
-                [max]="range.max"
-                [value]="state()?.brightness ?? range.min"
-                [disabled]="busy()"
+                [min]="sliderEnds().min"
+                [max]="sliderEnds().max"
+                [value]="sliderPlace()"
                 (change)="setBrightness(brightness)"
               />
               <span class="w-12 text-right text-sm text-ink-200 tabular-nums">
@@ -140,8 +154,16 @@
             [settings]="settingsFor(cluster.index)"
             [minPeriodMs]="open.minPeriodMs"
             [maxPeriodMs]="open.maxPeriodMs"
-            [disabled]="busy()"
             (settingsChange)="apply(cluster.index, $event)"
+          />
+        }
+
+        @if (open.keyZones.length > 0) {
+          <app-key-colors
+            [zones]="open.keyZones"
+            [colors]="keyColors()"
+            [active]="keysActive()"
+            (colorsChange)="applyKeyColors($event)"
           />
         }
       }

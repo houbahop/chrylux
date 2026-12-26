@@ -2,17 +2,38 @@
 
 import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
 import { ClusterCard, ClusterSettings, effectOf } from './cluster-card';
+import { KeyColors } from './key-colors';
 import { Cluster, Device, DeviceEntry, DeviceState, Lighting, toCommandError } from './lighting';
 
 /** Where the application is in finding a device. */
-type Phase = 'scanning' | 'empty' | 'ready';
+type Phase = 'scanning' | 'opening' | 'empty' | 'ready';
+
+/**
+ * What the user asked of one control. The device takes one command at a
+ * time, so a wish waits while another is sent. A newer wish for the same
+ * control takes its place until then.
+ */
+interface Wish {
+  readonly send: () => Promise<void>;
+  /** Puts the window back to how it was, for when the device refuses. */
+  readonly undo?: () => void;
+  /** Runs when the state of the device has been read again after sending. */
+  readonly settled?: () => void;
+}
+
+/** The controls a wish can be for, besides the effect of each cluster. */
+const DEVICE = 'device';
+const CONTROL = 'control';
+const BRIGHTNESS = 'brightness';
+const KEYS = 'keys';
+const effectOn = (cluster: number) => `effect ${cluster}`;
 
 const DEFAULT_COLOR = '#ffd23f';
 const DEFAULT_PERIOD_MS = 5000;
 
 @Component({
   selector: 'app-root',
-  imports: [ClusterCard],
+  imports: [ClusterCard, KeyColors],
   templateUrl: './app.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: {
@@ -28,19 +49,76 @@ export class App {
   protected readonly device = signal<Device | null>(null);
   protected readonly state = signal<DeviceState | null>(null);
   protected readonly settings = signal<ReadonlyMap<number, ClusterSettings>>(new Map());
-  protected readonly busy = signal(false);
-
-  /** Counts the commands that were started, to tell an old state from a new one. */
-  private commands = 0;
+  /** The color the user gave each key, by zone. */
+  protected readonly keyColors = signal<ReadonlyMap<number, string>>(new Map());
+  /** Whether the device shows the key colors at the moment. */
+  protected readonly keysActive = signal(false);
   protected readonly error = signal<string | null>(null);
 
+  /**
+   * The effect each cluster shows, as far as the device confirmed one. The
+   * settings above run ahead of it while a choice waits to be sent.
+   */
+  private readonly confirmed = new Map<number, ClusterSettings>();
+
+  /** What waits to be sent, by control, in the order it was asked for. */
+  private readonly wishes = new Map<string, Wish>();
+  /** Whether wishes are being sent at the moment. */
+  private busy = false;
+  /** Ends when everything that was asked for is sent and the state is read. */
+  private sending: Promise<void> = Promise.resolve();
+  /** Counts the commands that were started, to tell an old state from a new one. */
+  private commands = 0;
+
+  /** Whether no device is open because one is looked for or being opened. */
+  protected readonly searching = computed(() => {
+    const phase = this.phase();
+    return phase === 'scanning' || phase === 'opening';
+  });
+
   protected readonly hostInControl = computed(() => this.state()?.hostInControl ?? false);
+  protected readonly suspended = computed(() => this.state()?.suspended ?? false);
+
+  /** The index of the cluster that holds the keys, if the device has one. */
+  protected readonly keysCluster = computed(
+    () => this.device()?.clusters.find((cluster) => cluster.location === 'primary')?.index ?? null,
+  );
 
   /** The clusters of the open device, the keys first. */
   protected readonly clusters = computed(() => {
     const clusters = [...(this.device()?.clusters ?? [])];
     const rank = (location: Cluster['location']) => (location === 'primary' ? 0 : 1);
     return clusters.sort((a, b) => rank(a.location) - rank(b.location) || a.index - b.index);
+  });
+
+  /**
+   * The brightness values the slider stops at. Empty if the device reports
+   * no levels: then the slider takes every value of the range.
+   */
+  protected readonly levels = computed(() => {
+    const levels = this.device()?.brightness?.levels ?? [];
+    return levels.length > 1 ? levels : [];
+  });
+
+  /** The ends of the slider: places in the levels, or the range itself. */
+  protected readonly sliderEnds = computed(() => {
+    const range = this.device()?.brightness;
+    const levels = this.levels();
+    return levels.length > 0
+      ? { min: 0, max: levels.length - 1 }
+      : { min: range?.min ?? 0, max: range?.max ?? 0 };
+  });
+
+  /** Where the slider stands for the brightness the device has. */
+  protected readonly sliderPlace = computed(() => {
+    const brightness = this.state()?.brightness ?? this.sliderEnds().min;
+    const levels = this.levels();
+    if (levels.length === 0) {
+      return brightness;
+    }
+    // The nearest level: a device can keep a little less than it was sent.
+    const distances = levels.map((level) => Math.abs(level - brightness));
+    return distances.indexOf(Math.min(...distances));
   });
 
   constructor() {
@@ -52,15 +130,19 @@ export class App {
     this.phase.set('scanning');
     this.device.set(null);
     this.state.set(null);
-    await this.run(async () => {
-      const devices = await this.lighting.scan();
-      this.devices.set(devices);
-      const first = devices[0];
-      if (first === undefined) {
-        this.selectedId.set(null);
-        return;
-      }
-      await this.openDevice(first.id);
+    // What still waits was meant for the device that was open until now.
+    this.wishes.clear();
+    await this.ask(DEVICE, {
+      send: async () => {
+        const devices = await this.lighting.scan();
+        this.devices.set(devices);
+        const first = devices[0];
+        if (first === undefined) {
+          this.selectedId.set(null);
+          return;
+        }
+        await this.openDevice(first.id);
+      },
     });
     this.phase.set(this.device() === null ? 'empty' : 'ready');
   }
@@ -71,25 +153,32 @@ export class App {
     if (!Number.isFinite(id) || id === this.selectedId()) {
       return;
     }
-    await this.run(() => this.openDevice(id));
+    // The controls of the device that was open go away at once, so that
+    // nothing chosen on them can reach the other device.
+    this.phase.set('opening');
+    this.device.set(null);
+    this.state.set(null);
+    this.selectedId.set(id);
+    this.wishes.clear();
+    await this.ask(DEVICE, { send: () => this.openDevice(id) });
     this.phase.set(this.device() === null ? 'empty' : 'ready');
   }
 
-  protected async setBrightness(slider: HTMLInputElement): Promise<void> {
-    const value = Number.parseInt(slider.value, 10);
-    if (!Number.isFinite(value)) {
+  protected setBrightness(slider: HTMLInputElement): void {
+    const place = Number.parseInt(slider.value, 10);
+    const levels = this.levels();
+    const value = levels.length > 0 ? levels[place] : place;
+    if (value === undefined || !Number.isFinite(value)) {
       return;
     }
-    await this.run(async () => {
-      await this.lighting.setBrightness(value);
+    void this.ask(BRIGHTNESS, {
+      send: () => this.lighting.setBrightness(value),
+      // The slider is where the user left it. If the device kept its old
+      // value, the state is the same as before and would not move it back.
+      settled: () => {
+        slider.value = String(this.sliderPlace());
+      },
     });
-    await this.refresh();
-    // The slider is where the user left it. If the device did not take the
-    // value, the state is the same as before and would not move it back.
-    const confirmed = this.state()?.brightness;
-    if (confirmed !== null && confirmed !== undefined) {
-      slider.value = String(confirmed);
-    }
   }
 
   protected settingsFor(cluster: number): ClusterSettings {
@@ -103,30 +192,55 @@ export class App {
   }
 
   /** Keeps what the user chose for a cluster and shows it on the device. */
-  protected async apply(cluster: number, chosen: ClusterSettings): Promise<void> {
+  protected apply(cluster: number, chosen: ClusterSettings): void {
     const effect = effectOf(chosen);
     if (effect === null) {
       return;
     }
-    const before = this.settings();
-    this.settings.set(new Map(before).set(cluster, chosen));
-    const shown = await this.run(async () => {
-      const { tookControl } = await this.lighting.showEffect(cluster, effect);
-      if (tookControl) {
-        // The device had the lighting, also if this window did not know:
-        // what was chosen for the other clusters is no longer shown there.
-        this.clearEffects(cluster);
-      }
+    this.keep(cluster, chosen);
+    void this.ask(effectOn(cluster), {
+      send: async () => {
+        const { tookControl } = await this.lighting.showEffect(cluster, effect);
+        this.confirmed.set(cluster, chosen);
+        if (tookControl) {
+          // The device had the lighting, also if this window did not know:
+          // what was chosen for the other clusters is no longer shown there.
+          this.clearEffects(cluster);
+        }
+        if (tookControl || cluster === this.keysCluster()) {
+          // An effect on the keys takes the place of their single colors.
+          this.keysActive.set(false);
+        }
+      },
+      // Back to what the cluster shows by now. That can be less than when
+      // this was chosen: key colors or a new start may have come between.
+      undo: () => this.keep(cluster, this.confirmed.get(cluster) ?? { ...chosen, kind: null }),
     });
-    if (!shown) {
-      this.settings.set(before);
-    }
-    await this.refresh();
   }
 
-  protected async handBack(): Promise<void> {
-    await this.run(() => this.lighting.handBack());
-    await this.refresh();
+  /** Keeps the colors the user gave the keys and shows them on the device. */
+  protected applyKeyColors(colors: ReadonlyMap<number, string>): void {
+    const before = this.keyColors();
+    this.keyColors.set(colors);
+    void this.ask(KEYS, {
+      send: async () => {
+        const keys = [...colors].map(([zone, color]) => ({ zone, color }));
+        const { tookControl } = await this.lighting.showKeyColors(keys);
+        this.keysActive.set(true);
+        if (tookControl) {
+          // The device had the lighting: every effect chosen before is gone.
+          this.clearEffects(null);
+        } else {
+          // The single colors take the place of the effect on the keys.
+          this.forgetEffect(this.keysCluster());
+        }
+      },
+      undo: () => this.keyColors.set(before),
+    });
+  }
+
+  protected handBack(): void {
+    void this.ask(CONTROL, { send: () => this.lighting.handBack() });
   }
 
   /**
@@ -134,15 +248,15 @@ export class App {
    * own, for example when it was switched off and on.
    */
   protected async refresh(): Promise<void> {
-    if (this.device() === null || this.busy()) {
+    if (this.device() === null || this.busy) {
       return;
     }
     const asked = this.commands;
     try {
       const state = await this.lighting.state();
       // A command that started in the meantime made this answer old: it
-      // says how the device was before the command. The command asks for
-      // the state again when it is done.
+      // says how the device was before the command. The state is read
+      // again when the command is done.
       if (asked === this.commands) {
         this.setState(state);
       }
@@ -161,6 +275,9 @@ export class App {
     this.device.set(null);
     this.state.set(null);
     this.settings.set(new Map());
+    this.confirmed.clear();
+    this.keyColors.set(new Map());
+    this.keysActive.set(false);
     this.selectedId.set(id);
     const device = await this.lighting.open(id);
     this.device.set(device);
@@ -169,37 +286,127 @@ export class App {
 
   private setState(state: DeviceState): void {
     this.state.set(state);
-    if (!state.hostInControl) {
-      // The device shows its own lighting, so no effect counts as chosen.
+    if (!state.hostInControl || state.suspended) {
+      // The device shows its own lighting, so nothing counts as chosen.
       this.clearEffects(null);
+      this.keysActive.set(false);
     }
   }
 
-  /** Forgets the chosen effect of every cluster, except the one given. */
+  private keep(cluster: number, chosen: ClusterSettings): void {
+    this.settings.set(new Map(this.settings()).set(cluster, chosen));
+  }
+
+  /**
+   * Forgets the chosen effect of every cluster, except the one given and
+   * those whose effect still waits to be sent.
+   */
   private clearEffects(except: number | null): void {
+    for (const cluster of [...this.confirmed.keys()]) {
+      if (cluster !== except) {
+        this.confirmed.delete(cluster);
+      }
+    }
     const cleared = new Map<number, ClusterSettings>();
     for (const [cluster, chosen] of this.settings()) {
-      cleared.set(cluster, cluster === except ? chosen : { ...chosen, kind: null });
+      const stays = cluster === except || this.wishes.has(effectOn(cluster));
+      cleared.set(cluster, stays ? chosen : { ...chosen, kind: null });
     }
     this.settings.set(cleared);
   }
 
-  /** Runs one command at a time and shows its error. Returns whether it succeeded. */
-  private async run(command: () => Promise<void>): Promise<boolean> {
-    if (this.busy()) {
-      return false;
+  /** Forgets the chosen effect of one cluster. */
+  private forgetEffect(cluster: number | null): void {
+    if (cluster === null) {
+      return;
     }
-    this.busy.set(true);
-    this.commands += 1;
+    this.confirmed.delete(cluster);
+    const chosen = this.settings().get(cluster);
+    if (chosen !== undefined && !this.wishes.has(effectOn(cluster))) {
+      this.keep(cluster, { ...chosen, kind: null });
+    }
+  }
+
+  /**
+   * Takes a wish of the user for one control. It is sent at once if the
+   * device is free, and after what is being sent if not. The result ends
+   * when the wish is sent and the state of the device is read again.
+   */
+  private ask(control: string, wish: Wish): Promise<void> {
+    const waiting = this.wishes.get(control);
+    // Asked last, sent last. The wish it replaces was never sent, so the
+    // way back is the one from before that wish.
+    this.wishes.delete(control);
+    this.wishes.set(control, waiting === undefined ? wish : { ...wish, undo: waiting.undo });
+    if (!this.busy) {
+      this.sending = this.sendAll();
+    }
+    return this.sending;
+  }
+
+  /** Sends the wishes one by one until none is left, and shows their errors. */
+  private async sendAll(): Promise<void> {
+    this.busy = true;
     this.error.set(null);
     try {
-      await command();
-      return true;
+      while (this.wishes.size > 0) {
+        const sent: [string, Wish][] = [];
+        for (const next of this.nextWish()) {
+          sent.push(next);
+          await this.sendOne(...next);
+        }
+        await this.readState();
+        for (const [control, wish] of sent) {
+          if (!this.wishes.has(control)) {
+            wish.settled?.();
+          }
+        }
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  /** Takes the wishes out of the waiting ones, oldest first, as long as there are any. */
+  private *nextWish(): Generator<[string, Wish]> {
+    for (;;) {
+      const next = this.wishes.entries().next();
+      if (next.done === true) {
+        return;
+      }
+      this.wishes.delete(next.value[0]);
+      yield next.value;
+    }
+  }
+
+  private async sendOne(control: string, wish: Wish): Promise<void> {
+    this.commands += 1;
+    try {
+      await wish.send();
     } catch (reason) {
       this.error.set(toCommandError(reason).message);
-      return false;
-    } finally {
-      this.busy.set(false);
+      const newer = this.wishes.get(control);
+      if (newer === undefined) {
+        wish.undo?.();
+      } else {
+        // The newer wish is what the window shows. If it is refused as
+        // well, the window goes back to before this one.
+        this.wishes.set(control, { ...newer, undo: wish.undo });
+      }
+    }
+  }
+
+  /** Reads the state after sending. Its error does not hide one of a wish. */
+  private async readState(): Promise<void> {
+    if (this.device() === null) {
+      return;
+    }
+    try {
+      this.setState(await this.lighting.state());
+    } catch (reason) {
+      if (this.error() === null) {
+        this.error.set(toCommandError(reason).message);
+      }
     }
   }
 }

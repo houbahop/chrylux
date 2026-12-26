@@ -15,6 +15,7 @@ const COMMANDS: &[&str] = &[
     "device_state",
     "set_brightness",
     "show_effect",
+    "show_key_colors",
     "hand_back",
 ];
 

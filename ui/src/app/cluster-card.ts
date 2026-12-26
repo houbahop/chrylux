@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { ChangeDetectionStrategy, Component, computed, input, output } from '@angular/core';
+import { PRESETS } from './colors';
 import { Cluster, Effect, EffectKind } from './lighting';
 
 /** What the user chose for one cluster. */
@@ -35,17 +36,6 @@ const LABELS: Record<EffectKind, string> = {
   breathe: 'Breathe',
   cycle: 'Cycle',
 };
-
-const PRESETS: readonly { readonly name: string; readonly color: string }[] = [
-  { name: 'Red', color: '#ff3b30' },
-  { name: 'Orange', color: '#ff9500' },
-  { name: 'Yellow', color: '#ffd23f' },
-  { name: 'Green', color: '#34c759' },
-  { name: 'Teal', color: '#00c7be' },
-  { name: 'Blue', color: '#0a84ff' },
-  { name: 'Purple', color: '#bf5af2' },
-  { name: 'White', color: '#ffffff' },
-];
 
 /** The effect, color and speed of one cluster. */
 @Component({

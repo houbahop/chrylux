@@ -31,14 +31,15 @@ impl From<DeviceSummary> for DeviceEntry {
 }
 
 /// The brightness values a device accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrightnessView {
     /// Lowest brightness.
     pub min: u16,
     /// Highest brightness.
     pub max: u16,
-    /// Number of steps the device divides the range into, or 0.
-    pub steps: u8,
+    /// The values the device tells apart, lowest first. Empty if it does
+    /// not report any: then every value of the range can be asked for.
+    pub levels: Vec<u16>,
 }
 
 /// The effects the user interface can ask for.
@@ -108,6 +109,9 @@ impl From<&Cluster> for ClusterView {
 pub struct StateView {
     /// Whether the application is in control of the lighting.
     pub host_in_control: bool,
+    /// Whether the device shows its own lighting all the same, as a
+    /// keyboard does when no key was pressed for some time.
+    pub suspended: bool,
     /// The brightness, if the device has one.
     pub brightness: Option<u16>,
 }
@@ -116,6 +120,7 @@ impl From<State> for StateView {
     fn from(state: State) -> Self {
         Self {
             host_in_control: state.host_in_control,
+            suspended: state.suspended,
             brightness: state.brightness,
         }
     }
@@ -148,6 +153,9 @@ pub struct DeviceView {
     pub brightness: Option<BrightnessView>,
     /// The clusters of the device.
     pub clusters: Vec<ClusterView>,
+    /// The zones whose color can be set one by one: keys and other single
+    /// lights. Empty if the device has none.
+    pub key_zones: Vec<u8>,
     /// Shortest period of an animated effect, in milliseconds.
     pub min_period_ms: u16,
     /// Longest period of an animated effect, in milliseconds.
@@ -164,13 +172,17 @@ impl DeviceView {
             brightness: capabilities.brightness().map(|range| BrightnessView {
                 min: range.min,
                 max: range.max,
-                steps: range.steps,
+                levels: range.levels(),
             }),
             clusters: capabilities
                 .clusters()
                 .iter()
                 .map(ClusterView::from)
                 .collect(),
+            key_zones: capabilities
+                .key_zones()
+                .map(|zones| zones.iter().collect())
+                .unwrap_or_default(),
             min_period_ms: MIN_PERIOD_MS,
             max_period_ms: MAX_PERIOD_MS,
             state: state.into(),
@@ -227,6 +239,34 @@ impl EffectInput {
     }
 }
 
+/// The color of one zone as the user interface sends it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyColorInput {
+    /// The zone, as the device reported it.
+    pub zone: u8,
+    /// The color as `rrggbb` or `#rrggbb`.
+    pub color: String,
+}
+
+/// More entries than there are zone numbers cannot all be different zones.
+const MAX_KEY_COLORS: usize = 255;
+
+/// Turns what the user interface sent into zones and colors.
+///
+/// Whether the device has the zones is checked where they are shown.
+pub fn key_colors(keys: Vec<KeyColorInput>) -> Result<Vec<(u8, Rgb)>, CommandError> {
+    if keys.len() > MAX_KEY_COLORS {
+        return Err(CommandError {
+            code: "too_many_keys",
+            message: format!("at most {MAX_KEY_COLORS} keys can get a color at once"),
+        });
+    }
+    keys.into_iter()
+        .map(|key| Ok((key.zone, parse_color(&key.color)?)))
+        .collect()
+}
+
 fn parse_color(text: &str) -> Result<Rgb, CommandError> {
     text.parse().map_err(|_| CommandError {
         code: "invalid_color",
@@ -252,6 +292,8 @@ impl From<ControlError> for CommandError {
             ControlError::NoLighting => "no_lighting",
             ControlError::NoBrightness => "no_brightness",
             ControlError::UnknownCluster(_) => "unknown_cluster",
+            ControlError::NoKeyColors => "no_key_colors",
+            ControlError::ZoneNamedTwice(_) => "zone_named_twice",
             ControlError::Transport(_) => "transport",
             _ => "lighting",
         };
@@ -349,14 +391,54 @@ mod tests {
     }
 
     #[test]
+    fn key_colors_are_read_and_bounded() {
+        let keys: Vec<KeyColorInput> = serde_json::from_str(
+            r##"[{"zone":1,"color":"#ff0000"},{"zone":210,"color":"0000ff"}]"##,
+        )
+        .unwrap();
+        assert_eq!(
+            key_colors(keys),
+            Ok(vec![(1, Rgb::new(0xFF, 0, 0)), (210, Rgb::new(0, 0, 0xFF))])
+        );
+
+        let key = |zone: u8| KeyColorInput {
+            zone,
+            color: "000000".to_owned(),
+        };
+        assert!(key_colors(vec![key(1); MAX_KEY_COLORS]).is_ok());
+        assert_eq!(
+            key_colors(vec![key(1); MAX_KEY_COLORS + 1])
+                .unwrap_err()
+                .code,
+            "too_many_keys"
+        );
+        let bad = KeyColorInput {
+            zone: 1,
+            color: "red".to_owned(),
+        };
+        assert_eq!(key_colors(vec![bad]).unwrap_err().code, "invalid_color");
+
+        // A zone outside one byte, a missing color and an unknown field.
+        for json in [
+            r#"[{"zone":256,"color":"000000"}]"#,
+            r#"[{"zone":-1,"color":"000000"}]"#,
+            r#"[{"zone":1}]"#,
+            r#"[{"zone":1,"color":"000000","raw":"11ff"}]"#,
+        ] {
+            assert!(serde_json::from_str::<Vec<KeyColorInput>>(json).is_err());
+        }
+    }
+
+    #[test]
     fn views_use_the_names_the_user_interface_expects() {
         let state = StateView {
             host_in_control: true,
+            suspended: false,
             brightness: Some(40),
         };
         assert_eq!(
             serde_json::to_string(&state).unwrap(),
-            r#"{"hostInControl":true,"brightness":40}"#
+            r#"{"hostInControl":true,"suspended":false,"brightness":40}"#
         );
         let shown = ShownView::from(Shown { took_control: true });
         assert_eq!(

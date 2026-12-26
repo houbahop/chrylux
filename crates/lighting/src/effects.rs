@@ -11,7 +11,8 @@
 //! switches to host control. The returned guard puts the device back into
 //! that state when it is released or dropped.
 
-use chrylux_device::Device;
+use chrylux_device::{Device, DeviceError};
+use chrylux_hidpp::Hidpp20Error;
 use chrylux_policy::FeatureId;
 use chrylux_transport::Transport;
 
@@ -23,6 +24,7 @@ pub const FEATURE: FeatureId = FeatureId(0x8071);
 const GET_INFO: u8 = 0;
 const SET_CLUSTER_EFFECT: u8 = 1;
 const SOFTWARE_CONTROL: u8 = 5;
+const POWER_STATE: u8 = 8;
 
 /// Stands for "all" in the cluster and effect position of an info request.
 const ALL: u8 = 0xFF;
@@ -39,6 +41,9 @@ const DO_NOT_STORE: u8 = 0x01;
 
 const READ_CONTROL: u8 = 0x00;
 const WRITE_CONTROL: u8 = 0x01;
+
+const READ_POWER: u8 = 0x00;
+const WRITE_POWER: u8 = 0x01;
 
 /// Shortest period of an animated effect, in milliseconds.
 pub const MIN_PERIOD_MS: u16 = 1_000;
@@ -351,6 +356,62 @@ pub fn set_control<T: Transport>(
     }
 }
 
+/// The power state of the lighting, as the device reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PowerState(pub u8);
+
+impl PowerState {
+    /// The lights show what the device is sent.
+    pub const ACTIVE: Self = Self(0x01);
+}
+
+/// Reads the power state of the lighting, or `None` if the device has no
+/// such state.
+///
+/// A keyboard leaves [`PowerState::ACTIVE`] on its own when no key was
+/// pressed for some time. Under host control it does not come back on its
+/// own: it shows its own lighting, and it takes effects and key colors
+/// without showing them, until [`activate`] is called.
+pub fn power_state<T: Transport>(
+    device: &mut Device<T>,
+) -> Result<Option<PowerState>, LightingError> {
+    let reply = match device.call(FEATURE, POWER_STATE, &[READ_POWER]) {
+        Ok(reply) => reply,
+        Err(DeviceError::Hidpp20(Hidpp20Error::InvalidFunctionId | Hidpp20Error::Unsupported)) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let [operation, state, ..] = reply.params() else {
+        return Err(LightingError::MalformedReply);
+    };
+    if *operation != READ_POWER {
+        return Err(LightingError::MalformedReply);
+    }
+    Ok(Some(PowerState(*state)))
+}
+
+/// Puts the lighting into the power state [`PowerState::ACTIVE`].
+pub fn activate<T: Transport>(device: &mut Device<T>) -> Result<(), LightingError> {
+    let request = [WRITE_POWER, PowerState::ACTIVE.0];
+    let reply = device.call(FEATURE, POWER_STATE, &request)?;
+    // The reply names the operation, but not the state that was written.
+    if reply.params().first() == Some(&WRITE_POWER) {
+        Ok(())
+    } else {
+        Err(LightingError::MalformedReply)
+    }
+}
+
+/// Makes the device show what it is sent, if it stopped doing so. Returns
+/// whether it had stopped.
+pub fn ensure_active<T: Transport>(device: &mut Device<T>) -> Result<bool, LightingError> {
+    match power_state(device)? {
+        None | Some(PowerState::ACTIVE) => Ok(false),
+        Some(_) => activate(device).map(|()| true),
+    }
+}
+
 /// Reads the control state of the device, then puts the host in control.
 ///
 /// Returns the state read before, for [`set_control`] to write back when
@@ -430,7 +491,7 @@ impl<T: Transport> Drop for HostControl<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{device, long, lookup_reply, requests};
+    use crate::testing::{device, error_reply, long, lookup_reply, requests};
     use chrylux_transport::mock::MockTransport;
 
     const INDEX: u8 = 0x0A;
@@ -573,6 +634,55 @@ mod tests {
             Err(LightingError::MalformedReply)
         );
         assert_eq!(requests(&transport).len(), 1);
+    }
+
+    #[test]
+    fn lighting_that_is_not_active_is_made_active() {
+        let mut transport = ready();
+        transport.queue_report(long(INDEX, POWER_STATE, &[READ_POWER, 0x02]));
+        transport.queue_report(long(INDEX, POWER_STATE, &[WRITE_POWER, 0x00]));
+        transport.queue_report(long(INDEX, POWER_STATE, &[READ_POWER, 0x01]));
+
+        let mut device = device(&mut transport);
+        assert_eq!(ensure_active(&mut device), Ok(true));
+        assert_eq!(ensure_active(&mut device), Ok(false));
+
+        assert_eq!(
+            requests(&transport),
+            vec![
+                long(INDEX, POWER_STATE, &[READ_POWER]),
+                long(INDEX, POWER_STATE, &[WRITE_POWER, 0x01]),
+                long(INDEX, POWER_STATE, &[READ_POWER]),
+            ]
+        );
+    }
+
+    #[test]
+    fn device_without_power_state_is_left_alone() {
+        // The device does not know the function: error 7.
+        let mut transport = ready();
+        transport.queue_report(error_reply(INDEX, POWER_STATE, 7));
+        transport.queue_report(error_reply(INDEX, POWER_STATE, 7));
+
+        let mut device = device(&mut transport);
+        assert_eq!(power_state(&mut device), Ok(None));
+        assert_eq!(ensure_active(&mut device), Ok(false));
+
+        assert_eq!(
+            requests(&transport),
+            vec![long(INDEX, POWER_STATE, &[READ_POWER]); 2]
+        );
+    }
+
+    #[test]
+    fn write_reply_is_not_taken_for_the_power_state() {
+        let mut transport = ready();
+        transport.queue_report(long(INDEX, POWER_STATE, &[WRITE_POWER, 0x01]));
+        transport.queue_report(long(INDEX, POWER_STATE, &[READ_POWER, 0x01]));
+
+        let mut device = device(&mut transport);
+        assert_eq!(power_state(&mut device), Err(LightingError::MalformedReply));
+        assert_eq!(activate(&mut device), Err(LightingError::MalformedReply));
     }
 
     #[test]

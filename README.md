@@ -34,7 +34,11 @@ cd ..
 cargo run -p chrylux-app
 ```
 
-The application finds the connected devices with lighting and opens the first one. For each cluster of the device, such as the keys and the logo, it offers the effects off, static, breathe and cycle with a color and a speed, and it sets the brightness. The first effect puts the application in control of the lighting. Effects are sent with the request not to store them in the device.
+The application finds the connected devices with lighting and opens the first one. For each cluster of the device, such as the keys and the logo, it offers the effects off, static, breathe and cycle with a color and a speed, and it sets the brightness. Where the device reports how many levels of brightness it has, the slider stops at these levels. The first effect puts the application in control of the lighting. Effects are sent with the request not to store them in the device.
+
+A keyboard can take its lighting back when no key was pressed for some time. The window says so when it is looked at again, and the next effect or key color takes the lighting once more.
+
+For a keyboard with a color per key, the application shows a picture of the keyboard. A click gives a key the chosen color, and "Color all keys" gives it to every key. These colors take the place of the effect on the keys. The picture comes in the ANSI and the ISO shape and takes its labels from the layout the user types with, where the web view knows it. It shows a full-size keyboard with G keys, and a key whose light the device does not report cannot be chosen. On a G915 with the ISO shape, every key of the picture lit the key it shows.
 
 Closing the window does not end the application. It keeps running behind its icon in the system tray, and the lighting stays as it was set. A click on the icon brings the window back, and so does starting Chrylux again: the application runs once per user. "Hand back to the device" in the window and "Quit Chrylux" in the menu of the icon put the device back in control.
 
@@ -82,7 +86,7 @@ Software that can write to a keyboard can also be abused to attack it, so Chrylu
 - Only typed, validated commands reach the device layer. There is no interface for raw HID data.
 - Requests are checked against a default-deny allowlist of features and functions. Firmware update, receiver pairing and host switching are refused in code, and so are the functions that change the lighting stored in the device.
 - No macros, key remapping or "run a program" actions.
-- The window of the application can call six lighting commands and nothing else. It has no access to files, other programs or the network, and it cannot load pages from outside the application.
+- The window of the application can call seven lighting commands and nothing else. It has no access to files, other programs or the network, and it cannot load pages from outside the application.
 - No network access, no background service, no administrator rights.
 - Everything a device sends back is treated as untrusted input.
 

@@ -37,6 +37,10 @@ const ZONES_PER_REQUEST: usize = 4;
 /// Zones that share a color in one request.
 const ZONES_PER_COLOR_REQUEST: usize = 13;
 
+/// From this many zones on, a color is sent with requests of its own:
+/// below that, sending the zones one by one takes no more requests.
+const SHARED_COLOR_MIN: usize = ZONES_PER_REQUEST;
+
 /// The zones a device reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Zones {
@@ -165,6 +169,57 @@ pub fn set_zones_to_one_color<T: Transport>(
     Ok(())
 }
 
+/// Sets the colors of many zones in the frame that is being built, with
+/// as few requests as the colors allow.
+///
+/// Zones that share a color with at least three others are sent together,
+/// the rest one by one. A zone the device does not have is refused before
+/// anything is sent. Each zone is meant to be named once: if it is named
+/// with two colors, which of them is shown is not defined.
+pub fn set_colors<T: Transport>(
+    device: &mut Device<T>,
+    zones: &Zones,
+    colors: &[(u8, Rgb)],
+) -> Result<(), LightingError> {
+    if let Some((zone, _)) = colors.iter().find(|(zone, _)| !zones.contains(*zone)) {
+        return Err(LightingError::UnknownZone(*zone));
+    }
+
+    let split = split_by_color(colors);
+    for (color, targets) in &split.shared {
+        set_zones_to_one_color(device, zones, *color, targets)?;
+    }
+    set_zones(device, zones, &split.single)
+}
+
+/// Colors and zones, sorted by how they are sent.
+struct Split {
+    /// The colors that are worth requests of their own, each with its zones.
+    shared: Vec<(Rgb, Vec<u8>)>,
+    /// The zones that are sent one by one.
+    single: Vec<(u8, Rgb)>,
+}
+
+fn split_by_color(colors: &[(u8, Rgb)]) -> Split {
+    let mut shared: Vec<(Rgb, Vec<u8>)> = Vec::new();
+    for (zone, color) in colors {
+        match shared.iter_mut().find(|(known, _)| known == color) {
+            Some((_, targets)) => targets.push(*zone),
+            None => shared.push((*color, vec![*zone])),
+        }
+    }
+
+    let mut single = Vec::new();
+    shared.retain(|(color, targets)| {
+        let enough = targets.len() >= SHARED_COLOR_MIN;
+        if !enough {
+            single.extend(targets.iter().map(|zone| (*zone, *color)));
+        }
+        enough
+    });
+    Split { shared, single }
+}
+
 /// Ends the frame: the device shows the colors set since the last frame.
 pub fn commit<T: Transport>(device: &mut Device<T>) -> Result<(), LightingError> {
     device.call(FEATURE, FRAME_END, &[0; 5])?;
@@ -197,6 +252,58 @@ mod tests {
             bits[usize::from(id / 8)] |= 1 << (id % 8);
         }
         Zones { bits }
+    }
+
+    #[test]
+    fn many_colors_are_sent_with_few_requests() {
+        const RED: Rgb = Rgb::new(0xFF, 0, 0);
+        const BLUE: Rgb = Rgb::new(0, 0, 0xFF);
+        const GREEN: Rgb = Rgb::new(0, 0xFF, 0);
+        let known = zones_of(&[1, 2, 3, 4, 5, 6, 7]);
+        let mut transport = ready();
+        transport.queue_report(long(INDEX, SET_ZONES_ONE_COLOR, &[]));
+        transport.queue_report(long(INDEX, SET_ZONES, &[]));
+
+        // Red is on five zones, blue and green on one each.
+        let colors = [
+            (1, RED),
+            (6, BLUE),
+            (2, RED),
+            (3, RED),
+            (7, GREEN),
+            (4, RED),
+            (5, RED),
+        ];
+        set_colors(&mut device(&mut transport), &known, &colors).unwrap();
+
+        assert_eq!(
+            requests(&transport),
+            vec![
+                long(
+                    INDEX,
+                    SET_ZONES_ONE_COLOR,
+                    &[0xFF, 0, 0, 1, 2, 3, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5]
+                ),
+                long(
+                    INDEX,
+                    SET_ZONES,
+                    &[6, 0, 0, 0xFF, 7, 0, 0xFF, 0, 7, 0, 0xFF, 0, 7, 0, 0xFF, 0]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_zone_among_many_colors_sends_nothing() {
+        let known = zones_of(&[1, 2]);
+        let mut transport = ready();
+
+        let colors = [(1, Rgb::BLACK), (9, Rgb::BLACK)];
+        assert_eq!(
+            set_colors(&mut device(&mut transport), &known, &colors),
+            Err(LightingError::UnknownZone(9))
+        );
+        assert!(transport.written().is_empty());
     }
 
     #[test]

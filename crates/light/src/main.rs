@@ -470,7 +470,8 @@ fn under_host_control(
         },
         other => other.into(),
     })?;
-    let applied = apply(host.device());
+    // A keyboard that was left alone shows its own lighting until then.
+    let applied = effects::ensure_active(host.device()).and_then(|_| apply(host.device()));
     if applied.is_ok() {
         println!("Holding the lighting for {} s.", hold.as_secs());
         std::thread::sleep(hold);
