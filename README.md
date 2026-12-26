@@ -34,9 +34,11 @@ cd ..
 cargo run -p chrylux-app
 ```
 
-The application finds the connected devices with lighting and opens the first one. For each cluster of the device, such as the keys and the logo, it offers the effects off, static, breathe and cycle with a color and a speed, and it sets the brightness. The first effect puts the application in control of the lighting. "Hand back to the device" and closing the application put the device back in control. Effects are sent with the request not to store them in the device.
+The application finds the connected devices with lighting and opens the first one. For each cluster of the device, such as the keys and the logo, it offers the effects off, static, breathe and cycle with a color and a speed, and it sets the brightness. The first effect puts the application in control of the lighting. Effects are sent with the request not to store them in the device.
 
-The user interface is built first, because the application compiles it into its binary and loads nothing else. Building needs Node.js 24. On Linux it also needs the development packages of WebKitGTK 4.1 and GTK 3. The application has been run on Windows only, with a G915 keyboard connected through its LIGHTSPEED receiver.
+Closing the window does not end the application. It keeps running behind its icon in the system tray, and the lighting stays as it was set. A click on the icon brings the window back. "Hand back to the device" in the window and "Quit Chrylux" in the menu of the icon put the device back in control.
+
+The user interface is built first, because the application compiles it into its binary and loads nothing else. Building needs Node.js 24. On Linux it also needs the development packages of WebKitGTK 4.1 and GTK 3, and running the application needs the library `libayatana-appindicator3` or `libappindicator3` for the tray icon. The application has been run on Windows only, with a G915 keyboard connected through its LIGHTSPEED receiver.
 
 ## Probe
 

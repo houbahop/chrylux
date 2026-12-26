@@ -9,6 +9,7 @@ Status: draft, without independent review. Update it whenever a feature adds a n
 - 2026-12-26: update. Added the feature index check and the handling of unanswered requests to the enforced controls, and the order of replies on Windows to the known limits.
 - 2026-12-26: update. Added the function allowlist of the lighting features, the checks of the lighting layer and the handback of lighting control to the enforced controls. Added host control after an abrupt stop, the device's own dimming and a device change between requests to the known limits, and revised the limit on stored lighting.
 - 2026-12-26: update. Added the command layer for a user interface and the application shell with its permissions, content security policy and navigation rule to the enforced controls. Added the web view and its debugging interface to the known limits, and restated the dependency requirement. Added the rules for the npm packages of the user interface.
+- 2026-12-26: update. Added the icon in the system tray, that the application keeps running when its window is closed, and the limit of more than one running instance.
 
 ## What Chrylux protects
 
@@ -86,7 +87,7 @@ HID++ is one protocol for everything a device can do. The same channel that sets
 - The user interface is compiled into the binary in every build. No address of a development server is configured. The window may load the pages of the application only: a navigation to any other address is stopped, and the window cannot open further windows.
 - The content security policy allows scripts, styles, images and fonts from the application's own files only, and connections to the command interface only. Inline scripts, inline styles and `eval` are not allowed, and the default for everything else is to refuse. The framework's global script object is switched off and the prototype of `Object` is frozen.
 - These rules were checked on Windows in the running application, by calling commands and loading resources from inside its window: commands outside the six, an inline script, `eval`, an inline style, a request to another host and a navigation to another host were all refused.
-- When the application ends, the lighting is handed back to the device.
+- Closing the window hides it. The application keeps running behind its icon in the system tray, so that the lighting stays as it was set. The icon and its menu belong to the application core, and the user interface in the window has no command for them. When the application quits, the lighting is handed back to the device.
 
 ## Known limits
 
@@ -98,7 +99,8 @@ HID++ is one protocol for everything a device can do. The same channel that sets
 - **Shared device nodes on Linux.** A device that puts its HID++ collection on the same USB interface as a keyboard, mouse or other input collection cannot be used on Linux, because Chrylux does not open such a node.
 - **Stored lighting.** Chrylux asks the device not to store effects, and does not use the functions that write stored lighting. Whether a device keeps a brightness value or a control state after it is switched off is up to its firmware. That is accepted, because it affects appearance only.
 - **Host control after an abrupt stop.** If Chrylux is ended without the chance to clean up, for example by ending its process, the device stays under host control. `chrylux-light release` hands the lighting back on every connected device with lighting effects.
-- **The device's own dimming.** Whether a device still dims or switches off its lights on its own while the host is in control has not been tested. On a battery powered device this can affect battery life.
+- **The device's own dimming.** Whether a device still dims or switches off its lights on its own while the host is in control has not been tested. On a battery powered device this can affect battery life. The application stays in control for as long as it runs, also while its window is hidden.
+- **More than one running instance.** Nothing stops Chrylux from being started a second time while it runs in the system tray. Two instances talk to the same device without knowing of each other, and one can take a reply that was meant for the other.
 - **Device change between requests.** Chrylux learns that another device answers at the same address only from a failed request. Notifications of a receiver about connecting devices are not evaluated. If a receiver slot is paired to another device between two requests that both succeed, the second request goes to the feature index of the first device.
 
 ## Not provided

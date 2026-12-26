@@ -16,6 +16,10 @@
 //! - The window cannot leave the pages of the application, see
 //!   [`is_app_url`], and the content security policy in `tauri.conf.json`
 //!   allows scripts and styles from those pages only.
+//!
+//! Closing the window hides it, and the application keeps running behind
+//! its icon in the system tray, see [`tray`]. The lighting goes back to the
+//! device when the application quits.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![cfg_attr(
@@ -30,6 +34,7 @@
 
 mod commands;
 mod dto;
+mod tray;
 
 use std::process::ExitCode;
 
@@ -51,6 +56,8 @@ fn main() -> ExitCode {
 
     let app = tauri::Builder::default()
         .manage(state)
+        .manage(tray::Tray::default())
+        .on_window_event(tray::on_window_event)
         .invoke_handler(tauri::generate_handler![
             commands::scan_devices,
             commands::open_device,
@@ -66,6 +73,7 @@ fn main() -> ExitCode {
                 .min_inner_size(640.0, 480.0)
                 .on_navigation(is_app_url)
                 .build()?;
+            tray::install(app);
             Ok(())
         })
         .build(tauri::generate_context!());

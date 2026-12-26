@@ -20,8 +20,15 @@ chrylux-lighting.workspace = true
 serde = { workspace = true, features = ["derive"] }
 # Without the default features: no asset compression, no changes to the
 # permissions at run time and no D-Bus. "custom-protocol" makes every build
-# serve the user interface from the files compiled into the binary.
-tauri = { workspace = true, features = ["wry", "x11", "common-controls-v6", "custom-protocol"] }
+# serve the user interface from the files compiled into the binary, and
+# "tray-icon" adds the icon in the system tray.
+tauri = { workspace = true, features = [
+    "wry",
+    "x11",
+    "common-controls-v6",
+    "custom-protocol",
+    "tray-icon",
+] }
 
 [build-dependencies]
 tauri-build.workspace = true
