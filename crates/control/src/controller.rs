@@ -181,7 +181,11 @@ impl Controller {
     }
 
     /// The open session.
+    ///
+    /// A session that found another device in place of its own is closed,
+    /// and its device is taken off the list of the last scan.
     pub fn session(&mut self) -> Result<&mut Session<HidTransport>, ControlError> {
+        self.close_if_gone();
         match self.open.as_mut() {
             Some((_, session)) => Ok(session),
             None => Err(ControlError::NoDeviceOpen),
@@ -200,9 +204,21 @@ impl Controller {
     /// back and said that something changed. Returns whether it was shown
     /// again. `now` is the clock. See [`Session::attend`].
     pub fn attend(&mut self, now: impl Fn() -> Instant) -> Result<bool, ControlError> {
-        match self.open.as_mut() {
+        let shown = match self.open.as_mut() {
             Some((_, session)) => session.attend(now),
             None => Ok(false),
+        };
+        self.close_if_gone();
+        shown
+    }
+
+    /// Closes a session that found another device in place of its own.
+    ///
+    /// The ID of the device stops being valid, so that nothing reaches
+    /// what answers there now until a scan has looked at it.
+    fn close_if_gone(&mut self) {
+        if let Some((id, _)) = self.open.take_if(|(_, session)| session.is_gone()) {
+            self.found.retain(|found| found.id != id);
         }
     }
 
@@ -284,8 +300,9 @@ mod tests {
     const NAME: u8 = 0x03;
 
     /// What a keyboard with effects and the name "Kb" answers to a probe
-    /// whose requests carry `software_id`.
-    fn queue_keyboard(transport: &mut MockTransport, device_index: u8, software_id: u8) {
+    /// that comes after `unanswered` requests without a reply.
+    fn queue_keyboard(transport: &mut MockTransport, device_index: u8, unanswered: u8) {
+        let software_id = SOFTWARE_ID + unanswered;
         let mut queue = |feature_index: u8, function: u8, params: &[u8]| {
             let reply = Frame::request(
                 ReportKind::Long,
@@ -297,7 +314,7 @@ mod tests {
             );
             transport.queue_report(reply.unwrap().to_bytes());
         };
-        queue(0, 1, &[4, 2, 1]);
+        queue(0, 1, &[4, 2, unanswered + 1]);
         queue(0, 0, &[EFFECTS]);
         queue(0, 0, &[NAME]);
         queue(NAME, 0, &[2]);
@@ -315,7 +332,7 @@ mod tests {
     #[test]
     fn device_at_the_direct_index_ends_the_search() {
         let mut transport = MockTransport::new();
-        queue_keyboard(&mut transport, DEVICE_INDEX_DIRECT, SOFTWARE_ID);
+        queue_keyboard(&mut transport, DEVICE_INDEX_DIRECT, 0);
 
         assert_eq!(
             lighting_devices(&mut transport, &software_ids()),
@@ -329,8 +346,9 @@ mod tests {
         let mut transport = MockTransport::new();
         queue_no_answer(&mut transport);
         queue_no_answer(&mut transport); // slot 1
-        // Each request without an answer moved the software ID on by one.
-        queue_keyboard(&mut transport, 2, SOFTWARE_ID + 2);
+        // Each request without an answer moved the software ID on by one,
+        // and so did the byte the next ping carries.
+        queue_keyboard(&mut transport, 2, 2);
         for _ in 3..=6 {
             queue_no_answer(&mut transport);
         }

@@ -5,6 +5,9 @@ import { ClusterCard, ClusterSettings, effectOf } from './cluster-card';
 import { KeyColors } from './key-colors';
 import { Cluster, Device, DeviceEntry, DeviceState, Lighting, toCommandError } from './lighting';
 
+/** The errors that say that no device is open any more. */
+const GONE: ReadonlySet<string> = new Set(['device_changed', 'no_device_open']);
+
 /** Where the application is in finding a device. */
 type Phase = 'scanning' | 'opening' | 'empty' | 'ready';
 
@@ -262,7 +265,7 @@ export class App {
       }
     } catch (reason) {
       if (asked === this.commands) {
-        this.error.set(toCommandError(reason).message);
+        this.fail(reason);
       }
     }
   }
@@ -384,7 +387,7 @@ export class App {
     try {
       await wish.send();
     } catch (reason) {
-      this.error.set(toCommandError(reason).message);
+      this.fail(reason);
       const newer = this.wishes.get(control);
       if (newer === undefined) {
         wish.undo?.();
@@ -404,9 +407,27 @@ export class App {
     try {
       this.setState(await this.lighting.state());
     } catch (reason) {
-      if (this.error() === null) {
-        this.error.set(toCommandError(reason).message);
-      }
+      this.fail(reason, this.error() === null);
+    }
+  }
+
+  /**
+   * Shows why a command failed. If the device is no longer open, because
+   * another one answers in its place, its controls go away with it: a
+   * scan is the way to a device then.
+   */
+  private fail(reason: unknown, show = true): void {
+    const { code, message } = toCommandError(reason);
+    if (show) {
+      this.error.set(message);
+    }
+    if (GONE.has(code) && this.phase() === 'ready') {
+      this.device.set(null);
+      this.state.set(null);
+      this.devices.set([]);
+      this.selectedId.set(null);
+      this.wishes.clear();
+      this.phase.set('empty');
     }
   }
 }

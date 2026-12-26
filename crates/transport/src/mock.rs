@@ -8,12 +8,24 @@ use std::time::Duration;
 use crate::{Transport, TransportError};
 
 /// A transport that records what is written and replays queued reports.
+///
+/// A queued report stands for one that arrives while a read waits for it,
+/// as the reply to a request does. A read that does not wait, with a
+/// timeout of zero, gets only what was queued as waiting already.
 #[derive(Debug, Default)]
 pub struct MockTransport {
     written: Vec<Vec<u8>>,
-    incoming: VecDeque<Result<Option<Vec<u8>>, TransportError>>,
+    incoming: VecDeque<Incoming>,
     write_errors: VecDeque<TransportError>,
     disconnected: bool,
+}
+
+/// One queued result of a read.
+#[derive(Debug)]
+struct Incoming {
+    /// Whether it is there before a read asks for it.
+    waiting: bool,
+    result: Result<Vec<u8>, TransportError>,
 }
 
 impl MockTransport {
@@ -24,20 +36,36 @@ impl MockTransport {
 
     /// Queues a report that a later [`Transport::read_report`] returns.
     pub fn queue_report(&mut self, report: impl Into<Vec<u8>>) {
-        self.incoming.push_back(Ok(Some(report.into())));
+        self.incoming.push_back(Incoming {
+            waiting: false,
+            result: Ok(report.into()),
+        });
     }
 
-    /// Queues a wait in which no report arrives: one later
-    /// [`Transport::read_report`] returns nothing, although more is queued
-    /// behind it.
-    pub fn queue_nothing(&mut self) {
-        self.incoming.push_back(Ok(None));
+    /// Queues a report that is there before a read asks for it, as an
+    /// event of a device is. A read that does not wait returns it too.
+    pub fn queue_waiting_report(&mut self, report: impl Into<Vec<u8>>) {
+        self.incoming.push_back(Incoming {
+            waiting: true,
+            result: Ok(report.into()),
+        });
     }
 
     /// Queues a failure that a later [`Transport::read_report`] returns
     /// instead of a report.
     pub fn queue_read_error(&mut self, error: TransportError) {
-        self.incoming.push_back(Err(error));
+        self.incoming.push_back(Incoming {
+            waiting: false,
+            result: Err(error),
+        });
+    }
+
+    /// Queues a failure that also a read that does not wait returns.
+    pub fn queue_waiting_read_error(&mut self, error: TransportError) {
+        self.incoming.push_back(Incoming {
+            waiting: true,
+            result: Err(error),
+        });
     }
 
     /// Makes one later [`Transport::write_report`] fail with `error`. The
@@ -69,11 +97,17 @@ impl Transport for MockTransport {
         Ok(())
     }
 
-    fn read_report(&mut self, _timeout: Duration) -> Result<Option<Vec<u8>>, TransportError> {
+    fn read_report(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, TransportError> {
         if self.disconnected {
             return Err(TransportError::Disconnected);
         }
-        self.incoming.pop_front().unwrap_or(Ok(None))
+        if timeout.is_zero() && self.incoming.front().is_some_and(|next| !next.waiting) {
+            return Ok(None);
+        }
+        match self.incoming.pop_front() {
+            Some(next) => next.result.map(Some),
+            None => Ok(None),
+        }
     }
 }
 
@@ -109,6 +143,38 @@ mod tests {
             Err(TransportError::Io("failed".to_owned()))
         );
         assert_eq!(transport.read_report(TIMEOUT).unwrap(), Some(vec![1]));
+    }
+
+    #[test]
+    fn read_that_does_not_wait_gets_only_what_waits() {
+        let mut transport = MockTransport::new();
+        transport.queue_waiting_report([1u8]);
+        transport.queue_report([2u8]);
+        transport.queue_waiting_report([3u8]);
+        transport.queue_waiting_read_error(TransportError::Io("failed".to_owned()));
+        transport.queue_read_error(TransportError::Io("later".to_owned()));
+
+        assert_eq!(
+            transport.read_report(Duration::ZERO).unwrap(),
+            Some(vec![1])
+        );
+        assert_eq!(transport.read_report(Duration::ZERO).unwrap(), None);
+        // A read that waits gets all of it, in order.
+        assert_eq!(transport.read_report(TIMEOUT).unwrap(), Some(vec![2]));
+        assert_eq!(
+            transport.read_report(Duration::ZERO).unwrap(),
+            Some(vec![3])
+        );
+        assert_eq!(
+            transport.read_report(Duration::ZERO),
+            Err(TransportError::Io("failed".to_owned()))
+        );
+        assert_eq!(transport.read_report(Duration::ZERO).unwrap(), None);
+        assert_eq!(
+            transport.read_report(TIMEOUT),
+            Err(TransportError::Io("later".to_owned()))
+        );
+        assert_eq!(transport.read_report(Duration::ZERO).unwrap(), None);
     }
 
     #[test]
