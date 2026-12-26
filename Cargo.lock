@@ -50,6 +50,27 @@ name = "chrylux-hidpp"
 version = "0.1.0"
 
 [[package]]
+name = "chrylux-light"
+version = "0.1.0"
+dependencies = [
+ "chrylux-device",
+ "chrylux-hidpp",
+ "chrylux-lighting",
+ "chrylux-policy",
+ "chrylux-transport",
+]
+
+[[package]]
+name = "chrylux-lighting"
+version = "0.1.0"
+dependencies = [
+ "chrylux-device",
+ "chrylux-hidpp",
+ "chrylux-policy",
+ "chrylux-transport",
+]
+
+[[package]]
 name = "chrylux-policy"
 version = "0.1.0"
 

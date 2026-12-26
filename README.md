@@ -10,13 +10,15 @@ Chrylux speaks HID++ 2.0 to the device directly. It does not need Logitech G HUB
 
 ## Status
 
-This repository contains the protocol foundation and a read-only probe. It does not control lighting.
+This repository contains the protocol foundation, the lighting functions and two command line tools. There is no graphical application.
 
 - `crates/hidpp`: HID++ report framing and parsing, without any I/O
 - `crates/policy`: the default-deny allowlist of HID++ features
 - `crates/transport`: device I/O through `hidapi`, with a scripted mock for tests
 - `crates/device`: HID++ 2.0 requests to one device, each checked against the allowlist
+- `crates/lighting`: brightness, effects and per-key colors, with every value checked against what the device reports
 - `crates/probe`: a command line tool that lists the HID++ features of connected devices
+- `crates/light`: a command line tool that sets the lighting of a connected device
 - `assets/icon`: the Chrylux icon as SVG, PNG in the common sizes, Windows ICO and a freedesktop `hicolor` tree
 
 ## Probe
@@ -31,12 +33,31 @@ It only reads. It sends ping, feature lookup, feature table and device name quer
 
 On Linux, the user running the probe needs read and write access to the device's `hidraw` node. A node that carries the HID++ collection together with a keyboard, mouse or other input collection is not opened, and the probe reports it as such.
 
+## Lighting tool
+
+```
+cargo run -p chrylux-light -- info
+cargo run -p chrylux-light -- static ff8800
+cargo run -p chrylux-light -- breathe 00a0ff --period 3000
+cargo run -p chrylux-light -- cycle --seconds 30
+cargo run -p chrylux-light -- keys ff0000 1 2 3 4
+cargo run -p chrylux-light -- brightness 50
+```
+
+`info` only reads. It prints the lighting control state, the brightness and its range, the clusters with their effects, and the zones that can have their own color.
+
+`static`, `breathe`, `cycle`, `off` and `keys` put the host in control of the lighting, show what was asked for, wait (10 seconds unless `--seconds` says otherwise) and then put the device back into the control state it was in before. Effects are sent with the request not to store them in the device. If the tool is stopped while it waits, the device stays under host control, and `release` hands the lighting back to the device.
+
+`brightness` without a value prints the brightness. With a value it sets it, after checking the value against the range the device reports.
+
+A color is six hexadecimal digits. A zone is an ID from the list that `info` prints. An effect the device does not list, a zone it does not have and a value outside its range are refused before anything is sent.
+
 ## Security
 
 Software that can write to a keyboard can also be abused to attack it, so Chrylux follows a few fixed rules:
 
 - Only typed, validated commands reach the device layer. There is no interface for raw HID data.
-- Requests are checked against a default-deny allowlist. Firmware update, receiver pairing and host switching are refused in code.
+- Requests are checked against a default-deny allowlist of features and functions. Firmware update, receiver pairing and host switching are refused in code, and so are the functions that change the lighting stored in the device.
 - No macros, key remapping or "run a program" actions.
 - No network access, no background service, no administrator rights.
 - Everything a device sends back is treated as untrusted input.

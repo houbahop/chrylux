@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Command line tool that sets the lighting of a connected Logitech device.
+//!
+//! The lighting commands put the host in control of the lighting, show what
+//! was asked for, wait, and then put the device back into the control state
+//! it was in before. Effects are sent with the request not to store them in
+//! the device.
+
+mod args;
+
+use std::fmt;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use chrylux_device::{Device, DeviceError};
+use chrylux_hidpp::{DEVICE_INDEX_DIRECT, ReportKind};
+use chrylux_lighting::effects::{self, Cluster, Control, Effect, HostControl, Location};
+use chrylux_lighting::{LightingError, Rgb, brightness, per_key};
+use chrylux_transport::TransportError;
+use chrylux_transport::hid::{HidEnumerator, HidTransport};
+
+use args::Command;
+
+const HELP: &str = "\
+chrylux-light: set the lighting of a connected Logitech device
+
+Usage: chrylux-light COMMAND [OPTION]...
+
+Commands:
+  info                   Show what the device reports about its lighting
+  brightness [VALUE]     Show the brightness, or set it
+  static COLOR           Show one color
+  breathe COLOR          Fade one color in and out
+  cycle                  Run through all colors
+  off                    Switch the lights off
+  keys COLOR ZONE...     Light the given zones and leave the others dark
+  release                Hand the lighting back to the device
+
+Options:
+  --seconds N            How long the lighting stays, 1 to 3600 (default 10)
+  --period MS            Length of one breathe or cycle run in milliseconds,
+                         1000 to 20000 (default 5000)
+  -h, --help             Show this help
+  -V, --version          Show the version
+
+COLOR is six hexadecimal digits, such as ff8800. ZONE is a zone ID from 1 to
+255, as listed by the info command.
+
+The commands from static to keys put the host in control of the lighting,
+wait for the given time and then put the device back into the control state
+it was in before. Effects are sent with the request not to store them in the
+device. If the tool is stopped while it waits, the device stays under host
+control. The release command hands the lighting back to the device then.
+";
+
+/// How long each device index gets to answer while looking for a device.
+const SCAN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How often the connected devices are looked at before giving up.
+const SCAN_ATTEMPTS: usize = 2;
+
+/// Device indexes to look at: the device itself, then the slots of a receiver.
+const DEVICE_INDEXES: [u8; 7] = [DEVICE_INDEX_DIRECT, 1, 2, 3, 4, 5, 6];
+
+/// Why a command did not succeed.
+#[derive(Debug)]
+enum Failure {
+    Transport(TransportError),
+    Lighting(LightingError),
+    NoDevice,
+    NoClusterWithEffect,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport(error) => write!(f, "{error}"),
+            Self::Lighting(error) => write!(f, "{error}"),
+            Self::NoDevice => f.write_str(
+                "no connected Logitech device with lighting effects answered. \
+                 Check that it is switched on and that this user may open its HID device.",
+            ),
+            Self::NoClusterWithEffect => f.write_str("the device does not have this effect"),
+        }
+    }
+}
+
+impl From<TransportError> for Failure {
+    fn from(error: TransportError) -> Self {
+        Self::Transport(error)
+    }
+}
+
+impl From<LightingError> for Failure {
+    fn from(error: LightingError) -> Self {
+        Self::Lighting(error)
+    }
+}
+
+impl From<DeviceError> for Failure {
+    fn from(error: DeviceError) -> Self {
+        Self::Lighting(error.into())
+    }
+}
+
+type Handle<'a> = Device<&'a mut HidTransport>;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = match args::parse(&args) {
+        Ok(command) => command,
+        Err(error) => {
+            eprint!("chrylux-light: {error}\n\n{HELP}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let outcome = match command {
+        Command::Help => {
+            print!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Command::Version => {
+            println!("chrylux-light {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Command::Info => with_device(info),
+        Command::Brightness(value) => with_device(|device| show_or_set_brightness(device, value)),
+        Command::Release => with_device(release),
+        Command::Effect { effect, hold } => with_device(|device| show_effect(device, effect, hold)),
+        Command::Keys { color, zones, hold } => {
+            with_device(|device| light_keys(device, color, &zones, hold))
+        }
+    };
+
+    match outcome {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => {
+            eprintln!("chrylux-light: {failure}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs `action` on the first connected device that has lighting effects.
+///
+/// A wireless device that is asleep can miss the first request, so the
+/// devices are looked at a second time if none answered.
+fn with_device(action: impl FnOnce(&mut Handle<'_>) -> Result<(), Failure>) -> Result<(), Failure> {
+    let enumerator = HidEnumerator::new()?;
+    for _attempt in 0..SCAN_ATTEMPTS {
+        for interface in enumerator.interfaces() {
+            let Ok(Some(mut transport)) = enumerator.open(&interface) else {
+                continue;
+            };
+            if !transport.supports(ReportKind::Long) {
+                continue;
+            }
+            for index in DEVICE_INDEXES {
+                if has_lighting_effects(&mut transport, index) {
+                    let mut device = Device::new(&mut transport, index, ReportKind::Long);
+                    return action(&mut device);
+                }
+            }
+        }
+    }
+    Err(Failure::NoDevice)
+}
+
+fn has_lighting_effects(transport: &mut HidTransport, index: u8) -> bool {
+    let mut device = Device::new(transport, index, ReportKind::Long).with_timeout(SCAN_TIMEOUT);
+    device.protocol_version().is_ok() && effects::control(&mut device).is_ok()
+}
+
+/// Turns "the device does not have this feature" into `None`.
+fn if_supported<T>(result: Result<T, LightingError>) -> Result<Option<T>, Failure> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(LightingError::Device(DeviceError::FeatureNotSupported(_))) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn info(device: &mut Handle<'_>) -> Result<(), Failure> {
+    println!("Device: {}", device.name()?);
+
+    let control = effects::control(device)?;
+    println!(
+        "Lighting control: mode {}, flags {:#04x}{}",
+        control.mode,
+        control.flags,
+        match control {
+            Control::HOST => " (host)",
+            Control::DEVICE => " (device)",
+            _ => "",
+        }
+    );
+
+    match if_supported(brightness::range(device))? {
+        Some(range) => {
+            let value = brightness::get(device)?;
+            println!(
+                "Brightness: {value} (range {} to {}, {} steps)",
+                range.min, range.max, range.steps
+            );
+        }
+        None => println!("Brightness: not available"),
+    }
+
+    for cluster in effects::clusters(device)? {
+        let names: Vec<String> = cluster
+            .effects
+            .iter()
+            .map(|slot| effect_name(slot.id))
+            .collect();
+        println!(
+            "Cluster {} ({}): {}",
+            cluster.index,
+            location_name(cluster.location),
+            names.join(", ")
+        );
+    }
+
+    match if_supported(per_key::zones(device))? {
+        Some(zones) => {
+            let ids: Vec<u8> = zones.iter().collect();
+            println!(
+                "Zones with their own color: {} ({})",
+                ids.len(),
+                ranges(&ids)
+            );
+        }
+        None => println!("Zones with their own color: not available"),
+    }
+    Ok(())
+}
+
+fn location_name(location: Location) -> String {
+    match location {
+        Location::Primary => "primary".to_owned(),
+        Location::Logo => "logo".to_owned(),
+        Location::Other(value) => format!("location {value:#06x}"),
+    }
+}
+
+fn effect_name(id: u16) -> String {
+    match id {
+        0x0000 => "off".to_owned(),
+        0x0001 => "static".to_owned(),
+        0x0003 => "cycle".to_owned(),
+        0x000A => "breathe".to_owned(),
+        other => format!("effect {other:#06x}"),
+    }
+}
+
+/// Writes ascending IDs as ranges, such as `1-3, 7, 9-10`.
+fn ranges(ids: &[u8]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut run: Option<(u8, u8)> = None;
+    for id in ids {
+        run = match run {
+            Some((first, last)) if last.checked_add(1) == Some(*id) => Some((first, *id)),
+            Some(finished) => {
+                parts.push(range_text(finished));
+                Some((*id, *id))
+            }
+            None => Some((*id, *id)),
+        };
+    }
+    if let Some(finished) = run {
+        parts.push(range_text(finished));
+    }
+    parts.join(", ")
+}
+
+fn range_text((first, last): (u8, u8)) -> String {
+    if first == last {
+        first.to_string()
+    } else {
+        format!("{first}-{last}")
+    }
+}
+
+fn show_or_set_brightness(device: &mut Handle<'_>, value: Option<u16>) -> Result<(), Failure> {
+    match value {
+        Some(value) => {
+            brightness::set(device, value)?;
+            println!("Brightness set to {value}.");
+        }
+        None => println!("Brightness: {}", brightness::get(device)?),
+    }
+    Ok(())
+}
+
+fn release(device: &mut Handle<'_>) -> Result<(), Failure> {
+    effects::set_control(device, Control::DEVICE)?;
+    println!("The device is in control of its lighting.");
+    Ok(())
+}
+
+fn show_effect(device: &mut Handle<'_>, effect: Effect, hold: Duration) -> Result<(), Failure> {
+    let clusters = effects::clusters(device)?;
+    let targets: Vec<&Cluster> = clusters
+        .iter()
+        .filter(|cluster| cluster.effects.iter().any(|slot| slot.id == effect.id()))
+        .collect();
+    if targets.is_empty() {
+        return Err(Failure::NoClusterWithEffect);
+    }
+
+    under_host_control(device, hold, |device| {
+        for cluster in targets {
+            effects::set_effect(device, cluster, effect)?;
+        }
+        Ok(())
+    })
+}
+
+fn light_keys(
+    device: &mut Handle<'_>,
+    color: Rgb,
+    targets: &[u8],
+    hold: Duration,
+) -> Result<(), Failure> {
+    let zones = per_key::zones(device)?;
+    if let Some(zone) = targets.iter().find(|zone| !zones.contains(**zone)) {
+        return Err(LightingError::UnknownZone(*zone).into());
+    }
+    let clusters = effects::clusters(device)?;
+    let dark = Effect::Static { color: Rgb::BLACK };
+
+    under_host_control(device, hold, |device| {
+        // Key colors are shown on top of a static effect.
+        for cluster in &clusters {
+            if cluster.effects.iter().any(|slot| slot.id == dark.id()) {
+                effects::set_effect(device, cluster, dark)?;
+            }
+        }
+        per_key::set_zones_to_one_color(device, &zones, color, targets)?;
+        per_key::commit(device)
+    })
+}
+
+/// Takes control of the lighting, applies it, waits and hands control back.
+///
+/// Control is handed back also if applying fails.
+fn under_host_control(
+    device: &mut Handle<'_>,
+    hold: Duration,
+    apply: impl FnOnce(&mut Handle<'_>) -> Result<(), LightingError>,
+) -> Result<(), Failure> {
+    let mut host = HostControl::take(device)?;
+    let applied = apply(host.device());
+    if applied.is_ok() {
+        println!("Holding the lighting for {} s.", hold.as_secs());
+        std::thread::sleep(hold);
+    }
+    let handed_back = host.release();
+    applied?;
+    handed_back?;
+    println!("Lighting control is back in the state it was in before.");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_written_as_ranges() {
+        assert_eq!(ranges(&[]), "");
+        assert_eq!(ranges(&[7]), "7");
+        assert_eq!(ranges(&[1, 2, 3, 7, 9, 10]), "1-3, 7, 9-10");
+        assert_eq!(ranges(&[254, 255]), "254-255");
+    }
+
+    #[test]
+    fn known_effects_and_locations_have_names() {
+        assert_eq!(effect_name(0x0001), "static");
+        assert_eq!(effect_name(0x000C), "effect 0x000c");
+        assert_eq!(location_name(Location::Logo), "logo");
+        assert_eq!(location_name(Location::Other(0x0007)), "location 0x0007");
+    }
+
+    #[test]
+    fn missing_feature_is_not_a_failure() {
+        let missing = LightingError::Device(DeviceError::FeatureNotSupported(
+            chrylux_policy::FeatureId(0x8040),
+        ));
+        assert!(matches!(if_supported::<()>(Err(missing)), Ok(None)));
+        assert!(matches!(if_supported(Ok(5)), Ok(Some(5))));
+        assert!(if_supported::<()>(Err(LightingError::MalformedReply)).is_err());
+    }
+}
