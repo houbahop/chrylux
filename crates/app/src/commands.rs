@@ -22,7 +22,7 @@ use chrylux_control::{ControlError, Controller, DeviceId};
 use tauri::State;
 use tauri::async_runtime::Receiver;
 
-use crate::dto::{CommandError, DeviceEntry, DeviceView, EffectInput, StateView};
+use crate::dto::{CommandError, DeviceEntry, DeviceView, EffectInput, ShownView, StateView};
 
 /// How many commands can wait while the worker is busy with another one.
 const QUEUE: usize = 16;
@@ -204,11 +204,12 @@ pub async fn show_effect(
     state: State<'_, AppState>,
     cluster: u8,
     effect: EffectInput,
-) -> Result<(), CommandError> {
+) -> Result<ShownView, CommandError> {
     let effect = effect.into_effect()?;
     state
         .run(move |controller| controller.session()?.show_effect(cluster, effect))
         .await
+        .map(ShownView::from)
 }
 
 /// Hands the lighting of the open device back to the device.

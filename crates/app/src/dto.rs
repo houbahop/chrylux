@@ -6,7 +6,7 @@
 //! rejects unknown fields, and is turned into a typed value of the lighting
 //! layer before it is used. Nothing here carries bytes for a device.
 
-use chrylux_control::{Capabilities, ControlError, DeviceSummary, State};
+use chrylux_control::{Capabilities, ControlError, DeviceSummary, Shown, State};
 use chrylux_lighting::Rgb;
 use chrylux_lighting::effects::{Cluster, Effect, Location, MAX_PERIOD_MS, MIN_PERIOD_MS};
 use serde::{Deserialize, Serialize};
@@ -117,6 +117,23 @@ impl From<State> for StateView {
         Self {
             host_in_control: state.host_in_control,
             brightness: state.brightness,
+        }
+    }
+}
+
+/// What showing an effect did besides the effect itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShownView {
+    /// Whether the application took control of the lighting for this
+    /// effect. Effects shown before are gone then, on every cluster.
+    pub took_control: bool,
+}
+
+impl From<Shown> for ShownView {
+    fn from(shown: Shown) -> Self {
+        Self {
+            took_control: shown.took_control,
         }
     }
 }
@@ -340,6 +357,11 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&state).unwrap(),
             r#"{"hostInControl":true,"brightness":40}"#
+        );
+        let shown = ShownView::from(Shown { took_control: true });
+        assert_eq!(
+            serde_json::to_string(&shown).unwrap(),
+            r#"{"tookControl":true}"#
         );
         assert_eq!(
             serde_json::to_string(&EffectKind::ALL).unwrap(),

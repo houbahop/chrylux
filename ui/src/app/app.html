@@ -115,7 +115,7 @@
                 [max]="range.max"
                 [value]="state()?.brightness ?? range.min"
                 [disabled]="busy()"
-                (change)="setBrightness(brightness.value)"
+                (change)="setBrightness(brightness)"
               />
               <span class="w-12 text-right text-sm text-ink-200 tabular-nums">
                 {{ state()?.brightness ?? '' }}

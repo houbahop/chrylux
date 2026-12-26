@@ -75,8 +75,8 @@ export class App {
     this.phase.set(this.device() === null ? 'empty' : 'ready');
   }
 
-  protected async setBrightness(text: string): Promise<void> {
-    const value = Number.parseInt(text, 10);
+  protected async setBrightness(slider: HTMLInputElement): Promise<void> {
+    const value = Number.parseInt(slider.value, 10);
     if (!Number.isFinite(value)) {
       return;
     }
@@ -84,6 +84,12 @@ export class App {
       await this.lighting.setBrightness(value);
     });
     await this.refresh();
+    // The slider is where the user left it. If the device did not take the
+    // value, the state is the same as before and would not move it back.
+    const confirmed = this.state()?.brightness;
+    if (confirmed !== null && confirmed !== undefined) {
+      slider.value = String(confirmed);
+    }
   }
 
   protected settingsFor(cluster: number): ClusterSettings {
@@ -104,7 +110,14 @@ export class App {
     }
     const before = this.settings();
     this.settings.set(new Map(before).set(cluster, chosen));
-    const shown = await this.run(() => this.lighting.showEffect(cluster, effect));
+    const shown = await this.run(async () => {
+      const { tookControl } = await this.lighting.showEffect(cluster, effect);
+      if (tookControl) {
+        // The device had the lighting, also if this window did not know:
+        // what was chosen for the other clusters is no longer shown there.
+        this.clearEffects(cluster);
+      }
+    });
     if (!shown) {
       this.settings.set(before);
     }
@@ -158,12 +171,17 @@ export class App {
     this.state.set(state);
     if (!state.hostInControl) {
       // The device shows its own lighting, so no effect counts as chosen.
-      const cleared = new Map<number, ClusterSettings>();
-      for (const [cluster, chosen] of this.settings()) {
-        cleared.set(cluster, { ...chosen, kind: null });
-      }
-      this.settings.set(cleared);
+      this.clearEffects(null);
     }
+  }
+
+  /** Forgets the chosen effect of every cluster, except the one given. */
+  private clearEffects(except: number | null): void {
+    const cleared = new Map<number, ClusterSettings>();
+    for (const [cluster, chosen] of this.settings()) {
+      cleared.set(cluster, cluster === except ? chosen : { ...chosen, kind: null });
+    }
+    this.settings.set(cleared);
   }
 
   /** Runs one command at a time and shows its error. Returns whether it succeeded. */

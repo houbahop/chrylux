@@ -50,6 +50,15 @@ export type Effect =
   | { readonly kind: 'breathe'; readonly color: string; readonly periodMs: number }
   | { readonly kind: 'cycle'; readonly periodMs: number };
 
+/** What showing an effect did besides the effect itself. */
+export interface EffectShown {
+  /**
+   * Whether the application took control of the lighting for this effect.
+   * Effects shown before are gone then, on every cluster.
+   */
+  tookControl: boolean;
+}
+
 /** Why a command failed. */
 export interface CommandError {
   readonly code: string;
@@ -94,8 +103,8 @@ export class Lighting {
   }
 
   /** Shows an effect on one cluster of the open device. */
-  showEffect(cluster: number, effect: Effect): Promise<void> {
-    return invoke<void>('show_effect', { cluster, effect });
+  showEffect(cluster: number, effect: Effect): Promise<EffectShown> {
+    return invoke<EffectShown>('show_effect', { cluster, effect });
   }
 
   /** Hands the lighting of the open device back to the device. */

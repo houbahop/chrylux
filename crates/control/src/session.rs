@@ -38,6 +38,17 @@ impl Capabilities {
     }
 }
 
+/// What showing an effect did besides the effect itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shown {
+    /// Whether the host took control of the lighting for this effect.
+    ///
+    /// It does for the first effect, and again after the device took the
+    /// lighting back on its own. Effects shown before that are gone then,
+    /// on every cluster.
+    pub took_control: bool,
+}
+
 /// What changes while a session is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct State {
@@ -126,7 +137,7 @@ impl<T: Transport> Session<T> {
     /// the device does not have, an effect the cluster does not list and a
     /// period outside the limits are refused before anything is sent,
     /// control included.
-    pub fn show_effect(&mut self, cluster: u8, effect: Effect) -> Result<(), ControlError> {
+    pub fn show_effect(&mut self, cluster: u8, effect: Effect) -> Result<Shown, ControlError> {
         let Some(target) = self
             .capabilities
             .clusters
@@ -138,11 +149,12 @@ impl<T: Transport> Session<T> {
         effects::check_effect(target, effect)?;
 
         Self::notice_lost_control(&mut self.device, &mut self.before)?;
-        if self.before.is_none() {
-            self.before = Some(effects::take_control(&mut self.device)?);
+        let took_control = self.before.is_none();
+        if took_control {
+            Self::take_control(&mut self.device, &mut self.before)?;
         }
         effects::set_effect(&mut self.device, target, effect)?;
-        Ok(())
+        Ok(Shown { took_control })
     }
 
     /// Hands the lighting back to the device.
@@ -155,16 +167,7 @@ impl<T: Transport> Session<T> {
     /// After an error the host still counts as in control, so that handing
     /// back can be tried again.
     pub fn hand_back(&mut self) -> Result<(), ControlError> {
-        let Some(before) = self.before else {
-            return Ok(());
-        };
-        let target = if before == Control::HOST {
-            Control::DEVICE
-        } else {
-            before
-        };
-        effects::set_control(&mut self.device, target)?;
-        self.before = None;
+        Self::restore(&mut self.device, &mut self.before)?;
         Ok(())
     }
 
@@ -180,6 +183,45 @@ impl<T: Transport> Session<T> {
         if before.is_some() && effects::control(device)? != Control::HOST {
             *before = None;
         }
+        Ok(())
+    }
+
+    /// Reads the control state of the device, then puts the host in control.
+    ///
+    /// The state is saved before the request is sent. If the reply to the
+    /// request is lost, the device can be under host control all the same,
+    /// and the saved state is what lets a later handback put that right.
+    /// It is written back at once, and it stays saved if that fails too.
+    fn take_control(
+        device: &mut Device<T>,
+        before: &mut Option<Control>,
+    ) -> Result<(), LightingError> {
+        *before = Some(effects::control(device)?);
+        let Err(taking) = effects::set_control(device, Control::HOST) else {
+            return Ok(());
+        };
+        Err(match Self::restore(device, before) {
+            Ok(()) => taking,
+            Err(restoring) => LightingError::ControlNotRestored {
+                taking: Box::new(taking),
+                restoring: Box::new(restoring),
+            },
+        })
+    }
+
+    /// Writes the saved control state back and forgets it. It stays saved
+    /// if the device does not confirm it.
+    fn restore(device: &mut Device<T>, before: &mut Option<Control>) -> Result<(), LightingError> {
+        let Some(saved) = *before else {
+            return Ok(());
+        };
+        let target = if saved == Control::HOST {
+            Control::DEVICE
+        } else {
+            saved
+        };
+        effects::set_control(device, target)?;
+        *before = None;
         Ok(())
     }
 }
@@ -355,10 +397,16 @@ mod tests {
         transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]));
 
         let mut session = open(&mut transport);
-        session.show_effect(0, RED).unwrap();
-        session
-            .show_effect(0, Effect::Cycle { period_ms: 5_000 })
-            .unwrap();
+        assert_eq!(
+            session.show_effect(0, RED),
+            Ok(Shown { took_control: true })
+        );
+        assert_eq!(
+            session.show_effect(0, Effect::Cycle { period_ms: 5_000 }),
+            Ok(Shown {
+                took_control: false
+            })
+        );
         session.hand_back().unwrap();
         // Handing back again, and dropping the session, send nothing more.
         session.hand_back().unwrap();
@@ -498,8 +546,14 @@ mod tests {
         transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x00, 0x06]));
 
         let mut session = open(&mut transport);
-        session.show_effect(0, RED).unwrap();
-        session.show_effect(0, RED).unwrap();
+        assert_eq!(
+            session.show_effect(0, RED),
+            Ok(Shown { took_control: true })
+        );
+        assert_eq!(
+            session.show_effect(0, RED),
+            Ok(Shown { took_control: true })
+        );
         session.hand_back().unwrap();
         drop(session);
 
@@ -513,6 +567,72 @@ mod tests {
                 long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]),
                 static_red(),
                 long(EFFECTS, CONTROL, &[0x01, 0x00, 0x06]),
+            ]
+        );
+    }
+
+    #[test]
+    fn control_that_could_not_be_put_back_can_still_be_handed_back() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x02, 0x06]));
+        // Neither taking control nor putting the old state back is
+        // confirmed, but the device is under host control afterwards.
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x00, 0x00]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
+        transport.queue_report(long(BRIGHTNESS, 1, &[0x00, 0x32]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]));
+
+        let mut session = open(&mut transport);
+        assert!(matches!(
+            session.show_effect(0, RED),
+            Err(ControlError::Lighting(
+                LightingError::ControlNotRestored { .. }
+            ))
+        ));
+        assert_eq!(
+            session.state(),
+            Ok(State {
+                host_in_control: true,
+                brightness: Some(50)
+            })
+        );
+        assert_eq!(session.hand_back(), Ok(()));
+        drop(session);
+
+        let handback = long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]);
+        assert_eq!(
+            writes(&transport),
+            vec![
+                long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]),
+                handback.clone(),
+                handback,
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_taking_of_control_that_was_put_back_leaves_nothing_to_hand_back() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x00, 0x00]));
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]));
+
+        let mut session = open(&mut transport);
+        assert_eq!(
+            session.show_effect(0, RED),
+            Err(ControlError::Lighting(LightingError::MalformedReply))
+        );
+        session.hand_back().unwrap();
+        drop(session);
+
+        assert_eq!(
+            writes(&transport),
+            vec![
+                long(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]),
+                long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]),
             ]
         );
     }

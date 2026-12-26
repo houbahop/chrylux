@@ -8,6 +8,7 @@ use std::time::Duration;
 use chrylux_device::{Device, DeviceError};
 use chrylux_hidpp::{DEVICE_INDEX_DIRECT, ReportKind};
 use chrylux_lighting::{brightness, effects};
+use chrylux_transport::Transport;
 use chrylux_transport::hid::{HidEnumerator, HidInterface, HidTransport};
 
 use crate::{ControlError, Session};
@@ -123,21 +124,8 @@ impl Controller {
             return;
         }
 
-        // A device answers at the direct index itself. A receiver answers
-        // there with a HID++ 1.0 error and has its devices in the slots.
-        let indexes: Vec<u8> = match probe(&mut transport, DEVICE_INDEX_DIRECT) {
-            Probe::Lighting(name) => {
-                self.add(name, interface, DEVICE_INDEX_DIRECT);
-                return;
-            }
-            Probe::NoLighting => return,
-            Probe::Hidpp10 => RECEIVER_SLOTS.collect(),
-            Probe::Silent => return,
-        };
-        for device_index in indexes {
-            if let Probe::Lighting(name) = probe(&mut transport, device_index) {
-                self.add(name, interface, device_index);
-            }
+        for (device_index, name) in lighting_devices(&mut transport) {
+            self.add(name, interface, device_index);
         }
     }
 
@@ -210,7 +198,27 @@ enum Probe {
     Silent,
 }
 
-fn probe(transport: &mut HidTransport, device_index: u8) -> Probe {
+/// The devices with lighting behind one interface: device index and name.
+///
+/// A device answers at the direct index itself. A receiver answers there
+/// with a HID++ 1.0 error and has its devices in the slots. The slots are
+/// also looked at if nothing usable comes from the direct index, because a
+/// receiver that stays silent there can still pass on what its devices say.
+fn lighting_devices<T: Transport>(transport: &mut T) -> Vec<(u8, String)> {
+    match probe(transport, DEVICE_INDEX_DIRECT) {
+        Probe::Lighting(name) => return vec![(DEVICE_INDEX_DIRECT, name)],
+        Probe::NoLighting => return Vec::new(),
+        Probe::Hidpp10 | Probe::Silent => {}
+    }
+    RECEIVER_SLOTS
+        .filter_map(|device_index| match probe(transport, device_index) {
+            Probe::Lighting(name) => Some((device_index, name)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn probe<T: Transport>(transport: &mut T, device_index: u8) -> Probe {
     let mut device =
         Device::new(transport, device_index, ReportKind::Long).with_timeout(SCAN_TIMEOUT);
     match device.protocol_version() {
@@ -233,6 +241,64 @@ fn probe(transport: &mut HidTransport, device_index: u8) -> Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrylux_device::SOFTWARE_ID;
+    use chrylux_hidpp::Frame;
+    use chrylux_transport::TransportError;
+    use chrylux_transport::mock::MockTransport;
+
+    const EFFECTS: u8 = 0x0A;
+    const NAME: u8 = 0x03;
+
+    fn reply(device_index: u8, feature_index: u8, function: u8, params: &[u8]) -> Vec<u8> {
+        Frame::request(
+            ReportKind::Long,
+            device_index,
+            feature_index,
+            function,
+            SOFTWARE_ID,
+            params,
+        )
+        .unwrap()
+        .to_bytes()
+    }
+
+    /// What a keyboard with effects and the name "Kb" answers to a probe.
+    fn queue_keyboard(transport: &mut MockTransport, device_index: u8) {
+        transport.queue_report(reply(device_index, 0, 1, &[4, 2, 1]));
+        transport.queue_report(reply(device_index, 0, 0, &[EFFECTS]));
+        transport.queue_report(reply(device_index, 0, 0, &[NAME]));
+        transport.queue_report(reply(device_index, NAME, 0, &[2]));
+        transport.queue_report(reply(device_index, NAME, 1, b"Kb"));
+    }
+
+    fn queue_no_answer(transport: &mut MockTransport) {
+        transport.queue_read_error(TransportError::Io("no answer".to_owned()));
+    }
+
+    #[test]
+    fn device_at_the_direct_index_ends_the_search() {
+        let mut transport = MockTransport::new();
+        queue_keyboard(&mut transport, DEVICE_INDEX_DIRECT);
+
+        assert_eq!(
+            lighting_devices(&mut transport),
+            vec![(DEVICE_INDEX_DIRECT, "Kb".to_owned())]
+        );
+        assert_eq!(transport.written().len(), 5);
+    }
+
+    #[test]
+    fn slots_are_looked_at_when_the_direct_index_gives_no_answer() {
+        let mut transport = MockTransport::new();
+        queue_no_answer(&mut transport);
+        queue_no_answer(&mut transport); // slot 1
+        queue_keyboard(&mut transport, 2);
+        for _ in 3..=6 {
+            queue_no_answer(&mut transport);
+        }
+
+        assert_eq!(lighting_devices(&mut transport), vec![(2, "Kb".to_owned())]);
+    }
 
     #[test]
     fn commands_without_a_scan_are_refused() {

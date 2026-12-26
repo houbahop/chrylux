@@ -35,7 +35,7 @@ mod controller;
 mod session;
 
 pub use controller::{Controller, DeviceId, DeviceSummary};
-pub use session::{Capabilities, Session, State};
+pub use session::{Capabilities, Session, Shown, State};
 
 /// Why a command did not produce a result.
 #[derive(Debug, Clone, PartialEq, Eq)]
