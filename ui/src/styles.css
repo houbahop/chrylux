@@ -1,0 +1,58 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+
+/*
+ * The only style sheet of the application. Components carry no styles of
+ * their own, so that nothing but this file has to pass the content security
+ * policy, which allows style sheets from the application's files only.
+ */
+@import 'tailwindcss';
+
+@theme {
+  --color-ink-950: #0b0d12;
+  --color-ink-900: #12151c;
+  --color-ink-800: #1a1e28;
+  --color-ink-700: #252a37;
+  --color-ink-600: #343b4c;
+  --color-ink-400: #8a93a8;
+  --color-ink-200: #c9cfdd;
+  --color-ink-50: #f3f5f9;
+  --color-sun-400: #ffd23f;
+  --color-sun-500: #f5bd1f;
+  --font-sans: 'Segoe UI', system-ui, -apple-system, 'Noto Sans', 'Liberation Sans', sans-serif;
+}
+
+@layer base {
+  html,
+  body {
+    height: 100%;
+  }
+
+  body {
+    background-color: var(--color-ink-950);
+    color: var(--color-ink-50);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  button:not(:disabled),
+  select:not(:disabled),
+  input:not(:disabled) {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-sun-400);
+    outline-offset: 2px;
+  }
+
+  input[type='range'] {
+    accent-color: var(--color-sun-400);
+  }
+
+  input[type='color'] {
+    background: none;
+    border: none;
+    padding: 0;
+  }
+}

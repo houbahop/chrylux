@@ -1,0 +1,144 @@
+<div class="mx-auto flex min-h-full max-w-3xl flex-col gap-5 p-6">
+  <header class="flex flex-wrap items-center gap-4">
+    <img src="chrylux.svg" alt="" class="h-11 w-11 rounded-xl" />
+    <div class="mr-auto">
+      <h1 class="text-xl leading-tight font-semibold">Chrylux</h1>
+      <p class="text-sm text-ink-400">
+        @switch (phase()) {
+          @case ('scanning') {
+            Looking for devices
+          }
+          @case ('empty') {
+            No device
+          }
+          @case ('ready') {
+            {{ device()?.name }}
+          }
+        }
+      </p>
+    </div>
+
+    @if (devices().length > 1) {
+      <select
+        #chooser
+        class="rounded-lg border border-ink-700 bg-ink-900 px-3 py-2 text-sm disabled:opacity-50"
+        aria-label="Device"
+        [disabled]="busy()"
+        (change)="select(chooser.value)"
+      >
+        @for (entry of devices(); track entry.id) {
+          <option [value]="entry.id" [selected]="entry.id === selectedId()">
+            {{ entry.name }}
+          </option>
+        }
+      </select>
+    }
+    <button
+      type="button"
+      class="rounded-lg border border-ink-700 bg-ink-900 px-4 py-2 text-sm font-medium hover:bg-ink-700 disabled:opacity-50"
+      [disabled]="busy()"
+      (click)="scan()"
+    >
+      Scan again
+    </button>
+  </header>
+
+  @if (error(); as message) {
+    <div
+      class="flex items-start gap-3 rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-100"
+      role="alert"
+    >
+      <p class="mr-auto select-text">{{ message }}</p>
+      <button
+        type="button"
+        class="rounded px-2 text-red-200 hover:bg-red-500/20"
+        aria-label="Dismiss"
+        (click)="dismissError()"
+      >
+        Dismiss
+      </button>
+    </div>
+  }
+
+  @switch (phase()) {
+    @case ('scanning') {
+      <p class="rounded-2xl border border-ink-700 bg-ink-900 p-8 text-center text-ink-400">
+        Looking for Logitech devices with lighting.
+      </p>
+    }
+    @case ('empty') {
+      <div class="rounded-2xl border border-ink-700 bg-ink-900 p-8 text-center">
+        <p class="font-medium">No device with lighting answered.</p>
+        <p class="mt-2 text-sm text-ink-400">
+          A wireless keyboard that is asleep does not answer. Press a key on it, then scan again.
+        </p>
+      </div>
+    }
+    @case ('ready') {
+      @if (device(); as open) {
+        <section
+          class="flex flex-wrap items-center gap-4 rounded-2xl border border-ink-700 bg-ink-900 p-5"
+        >
+          <span
+            class="h-2.5 w-2.5 rounded-full"
+            [class.bg-sun-400]="hostInControl()"
+            [class.bg-ink-600]="!hostInControl()"
+            aria-hidden="true"
+          ></span>
+          <p class="mr-auto text-sm" aria-live="polite">
+            @if (hostInControl()) {
+              Chrylux controls the lighting.
+            } @else {
+              The device controls its own lighting.
+            }
+          </p>
+          <button
+            type="button"
+            class="rounded-lg border border-ink-700 px-4 py-2 text-sm font-medium hover:bg-ink-700 disabled:opacity-40"
+            [disabled]="busy() || !hostInControl()"
+            (click)="handBack()"
+          >
+            Hand back to the device
+          </button>
+        </section>
+
+        @if (open.brightness; as range) {
+          <section class="rounded-2xl border border-ink-700 bg-ink-900 p-5">
+            <h2 class="text-sm font-semibold tracking-wide text-ink-200 uppercase">Brightness</h2>
+            <div class="mt-4 flex items-center gap-3">
+              <input
+                #brightness
+                type="range"
+                class="w-full disabled:opacity-50"
+                aria-label="Brightness"
+                [min]="range.min"
+                [max]="range.max"
+                [value]="state()?.brightness ?? range.min"
+                [disabled]="busy()"
+                (change)="setBrightness(brightness.value)"
+              />
+              <span class="w-12 text-right text-sm text-ink-200 tabular-nums">
+                {{ state()?.brightness ?? '' }}
+              </span>
+            </div>
+          </section>
+        }
+
+        @for (cluster of clusters(); track cluster.index) {
+          <app-cluster-card
+            [cluster]="cluster"
+            [settings]="settingsFor(cluster.index)"
+            [minPeriodMs]="open.minPeriodMs"
+            [maxPeriodMs]="open.maxPeriodMs"
+            [disabled]="busy()"
+            (settingsChange)="apply(cluster.index, $event)"
+          />
+        }
+      }
+    }
+  }
+
+  <footer class="mt-auto pt-2 text-xs text-ink-400">
+    Effects are not stored in the device. Closing Chrylux hands the lighting back.
+  </footer>
+</div>

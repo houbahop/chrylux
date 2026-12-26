@@ -1,0 +1,79 @@
+<section class="rounded-2xl border border-ink-700 bg-ink-900 p-5">
+  <h2 class="text-sm font-semibold tracking-wide text-ink-200 uppercase">{{ title() }}</h2>
+
+  <div
+    class="mt-4 inline-flex rounded-xl border border-ink-700 bg-ink-950 p-1"
+    role="group"
+    [attr.aria-label]="title() + ' effect'"
+  >
+    @for (option of kinds(); track option.kind) {
+      <button
+        type="button"
+        class="rounded-lg px-4 py-1.5 text-sm font-medium transition-colors disabled:opacity-50"
+        [class.bg-sun-400]="settings().kind === option.kind"
+        [class.text-ink-950]="settings().kind === option.kind"
+        [class.text-ink-200]="settings().kind !== option.kind"
+        [class.hover:bg-ink-700]="settings().kind !== option.kind"
+        [attr.aria-pressed]="settings().kind === option.kind"
+        [disabled]="disabled()"
+        (click)="choose(option.kind)"
+      >
+        {{ option.label }}
+      </button>
+    }
+  </div>
+
+  @if (settings().kind === null) {
+    <p class="mt-4 text-sm text-ink-400">The device shows its own lighting here.</p>
+  }
+
+  @if (hasColor()) {
+    <div class="mt-5 flex flex-wrap items-center gap-3">
+      <span class="w-16 text-sm text-ink-400">Color</span>
+      <input
+        #picker
+        type="color"
+        class="h-9 w-12 rounded-lg disabled:opacity-50"
+        [attr.aria-label]="title() + ' color'"
+        [value]="settings().color"
+        [disabled]="disabled()"
+        (change)="chooseColor(picker.value)"
+      />
+      <div class="flex flex-wrap gap-2">
+        @for (preset of presets; track preset.color) {
+          <button
+            type="button"
+            class="h-7 w-7 rounded-full border-2 transition-transform hover:scale-110 disabled:opacity-50"
+            [class.border-ink-50]="settings().color === preset.color"
+            [class.border-ink-600]="settings().color !== preset.color"
+            [style.background-color]="preset.color"
+            [attr.aria-label]="preset.name"
+            [attr.title]="preset.name"
+            [disabled]="disabled()"
+            (click)="chooseColor(preset.color)"
+          ></button>
+        }
+      </div>
+      <span class="font-mono text-xs text-ink-400">{{ settings().color }}</span>
+    </div>
+  }
+
+  @if (hasPeriod()) {
+    <div class="mt-5 flex items-center gap-3">
+      <span class="w-16 text-sm text-ink-400">Speed</span>
+      <input
+        #period
+        type="range"
+        class="w-64 max-w-full disabled:opacity-50"
+        step="500"
+        [attr.aria-label]="title() + ' length of one run in milliseconds'"
+        [min]="minPeriodMs()"
+        [max]="maxPeriodMs()"
+        [value]="settings().periodMs"
+        [disabled]="disabled()"
+        (change)="choosePeriod(period.value)"
+      />
+      <span class="text-sm text-ink-200 tabular-nums">{{ periodSeconds() }} s per run</span>
+    </div>
+  }
+</section>

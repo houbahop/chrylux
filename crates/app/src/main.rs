@@ -41,8 +41,16 @@ use commands::AppState;
 const MAIN_WINDOW: &str = "main";
 
 fn main() -> ExitCode {
+    let state = match AppState::start() {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!("chrylux: the device thread could not be started: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let app = tauri::Builder::default()
-        .manage(AppState::default())
+        .manage(state)
         .invoke_handler(tauri::generate_handler![
             commands::scan_devices,
             commands::open_device,
@@ -73,7 +81,7 @@ fn main() -> ExitCode {
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
             // The lighting goes back to the device before the process ends.
-            handle.state::<AppState>().close();
+            handle.state::<AppState>().shut_down();
         }
     });
     ExitCode::SUCCESS

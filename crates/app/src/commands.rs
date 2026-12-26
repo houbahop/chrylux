@@ -2,59 +2,110 @@
 
 //! The commands the user interface can call.
 //!
-//! Each command locks the one controller of the application, so commands
-//! run one after the other. Talking to a device blocks, so the work is done
-//! on a thread for blocking work and the window stays responsive.
+//! All work on a device is done by one thread, the worker, which owns the
+//! controller for as long as the application runs. A command sends its work
+//! there and waits for the result without blocking the window. Commands are
+//! therefore handled one after the other, in the order they arrive.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 
 use chrylux_control::{ControlError, Controller, DeviceId};
 use tauri::State;
 
 use crate::dto::{CommandError, DeviceEntry, DeviceView, EffectInput, StateView};
 
-/// The state of the application: one controller behind a lock.
-#[derive(Debug, Default)]
+/// One piece of work for the worker.
+type Job = Box<dyn FnOnce(&mut Controller) + Send>;
+
+/// The way to the worker, and the worker itself.
+#[derive(Debug)]
+struct Worker {
+    jobs: Sender<Job>,
+    thread: JoinHandle<()>,
+}
+
+/// The state of the application: the worker that owns the controller.
+#[derive(Debug)]
 pub struct AppState {
-    controller: Arc<Mutex<Controller>>,
+    /// `None` once the application is ending.
+    worker: Mutex<Option<Worker>>,
 }
 
 impl AppState {
-    /// Hands the lighting back to the open device and closes it.
+    /// Starts the worker. Nothing is opened until the first command.
+    pub fn start() -> std::io::Result<Self> {
+        let (jobs, inbox) = mpsc::channel::<Job>();
+        let thread = thread::Builder::new()
+            .name("chrylux-device".to_owned())
+            .spawn(move || {
+                // The controller is created here and never leaves this thread.
+                let mut controller = Controller::new();
+                for job in inbox {
+                    job(&mut controller);
+                }
+                // Every sender is gone: the application is ending.
+                if let Err(error) = controller.close() {
+                    eprintln!("chrylux: the lighting could not be handed back: {error}");
+                }
+            })?;
+        Ok(Self {
+            worker: Mutex::new(Some(Worker { jobs, thread })),
+        })
+    }
+
+    /// Ends the worker and waits for it.
     ///
-    /// Called when the application ends. There is nobody left to show an
-    /// error to, so a failure is written to the error output.
-    pub fn close(&self) {
-        if let Err(error) = lock(&self.controller).close() {
-            eprintln!("chrylux: the lighting could not be handed back: {error}");
+    /// The worker finishes the work it already has, hands the lighting of
+    /// the open device back and closes the device. Called when the
+    /// application ends, so that the process does not exit before that.
+    pub fn shut_down(&self) {
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(Worker { jobs, thread }) = worker {
+            drop(jobs);
+            if thread.join().is_err() {
+                eprintln!("chrylux: the device thread ended with an error");
+            }
         }
     }
 
-    /// Runs `work` with the controller on a thread for blocking work.
+    /// Runs `work` with the controller on the worker and returns its result.
     async fn run<R, W>(&self, work: W) -> Result<R, CommandError>
     where
         R: Send + 'static,
         W: FnOnce(&mut Controller) -> Result<R, ControlError> + Send + 'static,
     {
-        let controller = Arc::clone(&self.controller);
-        let joined =
-            tauri::async_runtime::spawn_blocking(move || work(&mut lock(&controller))).await;
-        match joined {
-            Ok(result) => result.map_err(CommandError::from),
-            Err(_) => Err(CommandError {
-                code: "internal",
-                message: "the command did not run to its end".to_owned(),
-            }),
+        let (reply, mut result) = tauri::async_runtime::channel(1);
+        let job: Job = Box::new(move |controller| {
+            // The command may have given up waiting. Its result is dropped then.
+            let _ = reply.blocking_send(work(controller));
+        });
+
+        let sent = match &*self.worker.lock().unwrap_or_else(PoisonError::into_inner) {
+            Some(worker) => worker.jobs.send(job).is_ok(),
+            None => false,
+        };
+        if !sent {
+            return Err(stopped());
+        }
+        match result.recv().await {
+            Some(result) => result.map_err(CommandError::from),
+            None => Err(stopped()),
         }
     }
 }
 
-/// Locks the controller. A lock that a panicking command left behind is
-/// taken over: the controller holds no state that a half-run command could
-/// have left inconsistent in a harmful way, and the application must still
-/// be able to hand the lighting back.
-fn lock(controller: &Mutex<Controller>) -> MutexGuard<'_, Controller> {
-    controller.lock().unwrap_or_else(PoisonError::into_inner)
+/// The error of a command that arrives while the application is ending.
+fn stopped() -> CommandError {
+    CommandError {
+        code: "stopped",
+        message: "the application is closing".to_owned(),
+    }
 }
 
 /// Looks for connected devices with lighting.

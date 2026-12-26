@@ -8,7 +8,7 @@ Status: draft, without independent review. Update it whenever a feature adds a n
 - 2026-12-24: update. Added the device layer, the transport backend and the probe to the enforced controls, and the shared device node limit on Linux.
 - 2026-12-26: update. Added the feature index check and the handling of unanswered requests to the enforced controls, and the order of replies on Windows to the known limits.
 - 2026-12-26: update. Added the function allowlist of the lighting features, the checks of the lighting layer and the handback of lighting control to the enforced controls. Added host control after an abrupt stop, the device's own dimming and a device change between requests to the known limits, and revised the limit on stored lighting.
-- 2026-12-26: update. Added the command layer for a user interface and the application shell with its permissions, content security policy and navigation rule to the enforced controls. Added the web view and its debugging interface to the known limits, and restated the dependency requirement.
+- 2026-12-26: update. Added the command layer for a user interface and the application shell with its permissions, content security policy and navigation rule to the enforced controls. Added the web view and its debugging interface to the known limits, and restated the dependency requirement. Added the rules for the npm packages of the user interface.
 
 ## What Chrylux protects
 
@@ -56,7 +56,7 @@ HID++ is one protocol for everything a device can do. The same channel that sets
 
 ### The supply chain is compromised
 
-- Few direct dependencies, each added for a stated purpose and without features that are not needed. Lockfiles committed, crates only from crates.io.
+- Few direct dependencies, each added for a stated purpose and without features that are not needed. Lockfiles committed, crates only from crates.io, npm packages only from the public npm registry and without install scripts.
 - CI runs with read-only permissions and without secrets, and third-party actions are pinned to a commit.
 - `cargo-deny` checks advisories, licenses and sources on every change.
 - Release artifacts must be signed. Any update mechanism must verify signatures.
@@ -78,6 +78,7 @@ HID++ is one protocol for everything a device can do. The same channel that sets
 - Text that comes from a device, such as its name, has control characters removed before it is shown.
 - `hidapi` is built with its pure Rust backends for Windows and Linux, so no C code is compiled or linked.
 - The CI and `cargo-deny` rules above are in `.github/workflows/ci.yml` and `deny.toml`.
+- The npm packages of the user interface come from the public npm registry, which `ui/.npmrc` names, in the versions of the committed lockfile. Install scripts of packages are switched off. CI installs with `npm ci`, verifies the registry signatures of the packages and checks them for known vulnerabilities.
 
 - `crates/control` is the only way from a user interface to a device. It offers a scan, a session with one device, effects, brightness and the handback of the lighting. A device is named by a number that the scan hands out and that carries no path or address. There is no parameter for a HID++ feature, a function or report bytes.
 - `crates/app` declares its six commands in `build.rs`, and its only capability allows these six for the main window. It grants no other permission: none of the framework's own commands for windows, events, paths or menus, and no plugin for the shell, the file system, HTTP, dialogs or updates is compiled in. The framework is built without its default features, so permissions cannot be changed while the application runs.

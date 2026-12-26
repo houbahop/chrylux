@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { Injectable } from '@angular/core';
+import { invoke } from '@tauri-apps/api/core';
+
+/** The effects the application can show. */
+export type EffectKind = 'off' | 'static' | 'breathe' | 'cycle';
+
+/** One device with lighting that a scan found. */
+export interface DeviceEntry {
+  /** Names the device for `open`. It means nothing outside the application. */
+  readonly id: number;
+  readonly name: string;
+}
+
+/** The brightness values a device accepts. */
+export interface BrightnessRange {
+  readonly min: number;
+  readonly max: number;
+  readonly steps: number;
+}
+
+/** One group of lights of a device. */
+export interface Cluster {
+  readonly index: number;
+  readonly location: 'primary' | 'logo' | 'other';
+  readonly effects: readonly EffectKind[];
+}
+
+/** What changes while a device is open. */
+export interface DeviceState {
+  readonly hostInControl: boolean;
+  readonly brightness: number | null;
+}
+
+/** An open device: what it can do and the state it is in. */
+export interface Device {
+  readonly name: string;
+  readonly brightness: BrightnessRange | null;
+  readonly clusters: readonly Cluster[];
+  readonly minPeriodMs: number;
+  readonly maxPeriodMs: number;
+  readonly state: DeviceState;
+}
+
+/** An effect with its settings, as the application core expects it. */
+export type Effect =
+  | { readonly kind: 'off' }
+  | { readonly kind: 'static'; readonly color: string }
+  | { readonly kind: 'breathe'; readonly color: string; readonly periodMs: number }
+  | { readonly kind: 'cycle'; readonly periodMs: number };
+
+/** Why a command failed. */
+export interface CommandError {
+  readonly code: string;
+  readonly message: string;
+}
+
+/** Turns whatever a command was rejected with into a `CommandError`. */
+export function toCommandError(reason: unknown): CommandError {
+  if (typeof reason === 'object' && reason !== null && 'message' in reason) {
+    const { code, message } = reason as { code?: unknown; message: unknown };
+    return { code: typeof code === 'string' ? code : 'unknown', message: String(message) };
+  }
+  return { code: 'rejected', message: String(reason) };
+}
+
+/**
+ * The six commands of the application core.
+ *
+ * This is everything the user interface can ask for. Each call is checked
+ * again in the core, which never takes bytes or device paths from here.
+ */
+@Injectable({ providedIn: 'root' })
+export class Lighting {
+  /** Looks for connected devices with lighting. Closes the open device. */
+  scan(): Promise<DeviceEntry[]> {
+    return invoke<DeviceEntry[]>('scan_devices');
+  }
+
+  /** Opens a device of the last scan. */
+  open(id: number): Promise<Device> {
+    return invoke<Device>('open_device', { id });
+  }
+
+  /** Reads the state of the open device. */
+  state(): Promise<DeviceState> {
+    return invoke<DeviceState>('device_state');
+  }
+
+  /** Sets the brightness of the open device. */
+  setBrightness(value: number): Promise<void> {
+    return invoke<void>('set_brightness', { value });
+  }
+
+  /** Shows an effect on one cluster of the open device. */
+  showEffect(cluster: number, effect: Effect): Promise<void> {
+    return invoke<void>('show_effect', { cluster, effect });
+  }
+
+  /** Hands the lighting of the open device back to the device. */
+  handBack(): Promise<void> {
+    return invoke<void>('hand_back');
+  }
+}

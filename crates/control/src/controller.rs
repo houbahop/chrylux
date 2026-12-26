@@ -2,6 +2,7 @@
 
 //! Finding devices and holding the session with one of them.
 
+use std::marker::PhantomData;
 use std::time::Duration;
 
 use chrylux_device::{Device, DeviceError};
@@ -54,11 +55,20 @@ struct Found {
 }
 
 /// Finds devices with lighting and holds the session with one of them.
+///
+/// A controller stays on the thread that created it, and the compiler
+/// enforces that. On Windows, a read that timed out stays pending in the
+/// operating system, and the operating system cancels it when the thread
+/// that started it ends. A controller that moved between threads would
+/// therefore see reads fail for no reason of the device. An application
+/// gives the controller a thread of its own and sends the work there.
 #[derive(Debug, Default)]
 pub struct Controller {
     found: Vec<Found>,
     next_id: u32,
     open: Option<(DeviceId, Session<HidTransport>)>,
+    /// Keeps the controller from being sent to another thread.
+    one_thread: PhantomData<*const ()>,
 }
 
 impl Controller {
@@ -219,13 +229,6 @@ fn probe(transport: &mut HidTransport, device_index: u8) -> Probe {
         _ => Probe::Lighting(UNNAMED.to_owned()),
     }
 }
-
-/// A controller can move to another thread, which lets an application keep
-/// it behind a lock.
-const _: fn() = || {
-    fn assert_send<T: Send>() {}
-    assert_send::<Controller>();
-};
 
 #[cfg(test)]
 mod tests {
