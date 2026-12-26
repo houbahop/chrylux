@@ -321,16 +321,21 @@ pub fn control<T: Transport>(device: &mut Device<T>) -> Result<Control, Lighting
 }
 
 /// Sets who is in control of the lighting.
+///
+/// The device confirms a write by sending the written state back. A reply
+/// that names another operation or another state is not taken for that
+/// confirmation and returns [`LightingError::MalformedReply`].
 pub fn set_control<T: Transport>(
     device: &mut Device<T>,
     control: Control,
 ) -> Result<(), LightingError> {
-    device.call(
-        FEATURE,
-        SOFTWARE_CONTROL,
-        &[WRITE_CONTROL, control.mode, control.flags],
-    )?;
-    Ok(())
+    let request = [WRITE_CONTROL, control.mode, control.flags];
+    let reply = device.call(FEATURE, SOFTWARE_CONTROL, &request)?;
+    if reply.params().get(..request.len()) == Some(request.as_slice()) {
+        Ok(())
+    } else {
+        Err(LightingError::MalformedReply)
+    }
 }
 
 /// Host control of the lighting of one device.
@@ -736,6 +741,46 @@ mod tests {
                 long(INDEX, SOFTWARE_CONTROL, &[WRITE_CONTROL, 0x02, 0x06]),
             ]
         );
+    }
+
+    #[test]
+    fn control_write_needs_the_written_state_in_the_reply() {
+        let wanted = Control {
+            mode: 0x02,
+            flags: 0x06,
+        };
+
+        let mut transport = ready();
+        transport.queue_report(long(INDEX, SOFTWARE_CONTROL, &[WRITE_CONTROL, 0x02, 0x06]));
+        assert_eq!(set_control(&mut device(&mut transport), wanted), Ok(()));
+
+        // Another operation, another mode, other flags.
+        for reply in [
+            [READ_CONTROL, 0x02, 0x06],
+            [WRITE_CONTROL, 0x03, 0x06],
+            [WRITE_CONTROL, 0x02, 0x04],
+        ] {
+            let mut transport = ready();
+            transport.queue_report(long(INDEX, SOFTWARE_CONTROL, &reply));
+            assert_eq!(
+                set_control(&mut device(&mut transport), wanted),
+                Err(LightingError::MalformedReply),
+                "reply {reply:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unconfirmed_handback_is_an_error() {
+        let mut transport = ready();
+        transport.queue_report(long(INDEX, SOFTWARE_CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(long(INDEX, SOFTWARE_CONTROL, &[0x01, 0x03, 0x04]));
+        // The device answers the handback with the host state.
+        transport.queue_report(long(INDEX, SOFTWARE_CONTROL, &[0x01, 0x03, 0x04]));
+
+        let mut device = device(&mut transport);
+        let host = HostControl::take(&mut device).unwrap();
+        assert_eq!(host.release(), Err(LightingError::MalformedReply));
     }
 
     #[test]

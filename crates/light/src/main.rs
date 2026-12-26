@@ -404,8 +404,10 @@ fn show_or_set_brightness(device: &mut Handle<'_>, value: Option<u16>) -> Result
 }
 
 fn release(device: &mut Handle<'_>) -> Result<(), Failure> {
-    let name = device_name(device)?;
+    // The handback comes first. The name is only for the message, so a
+    // failure to read it must not stand in the way.
     effects::set_control(device, Control::DEVICE)?;
+    let name = device_name(device).unwrap_or_else(|_| "(name not readable)".to_owned());
     println!("{name}: the device is in control of its lighting.");
     Ok(())
 }
