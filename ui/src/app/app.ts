@@ -2,6 +2,7 @@
 
 import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
 import { ClusterCard, ClusterSettings, effectOf } from './cluster-card';
+import { KeyColors } from './key-colors';
 import { Cluster, Device, DeviceEntry, DeviceState, Lighting, toCommandError } from './lighting';
 
 /** Where the application is in finding a device. */
@@ -12,7 +13,7 @@ const DEFAULT_PERIOD_MS = 5000;
 
 @Component({
   selector: 'app-root',
-  imports: [ClusterCard],
+  imports: [ClusterCard, KeyColors],
   templateUrl: './app.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: {
@@ -28,6 +29,10 @@ export class App {
   protected readonly device = signal<Device | null>(null);
   protected readonly state = signal<DeviceState | null>(null);
   protected readonly settings = signal<ReadonlyMap<number, ClusterSettings>>(new Map());
+  /** The color the user gave each key, by zone. */
+  protected readonly keyColors = signal<ReadonlyMap<number, string>>(new Map());
+  /** Whether the device shows the key colors at the moment. */
+  protected readonly keysActive = signal(false);
   protected readonly busy = signal(false);
 
   /** Counts the commands that were started, to tell an old state from a new one. */
@@ -35,6 +40,11 @@ export class App {
   protected readonly error = signal<string | null>(null);
 
   protected readonly hostInControl = computed(() => this.state()?.hostInControl ?? false);
+
+  /** The index of the cluster that holds the keys, if the device has one. */
+  protected readonly keysCluster = computed(
+    () => this.device()?.clusters.find((cluster) => cluster.location === 'primary')?.index ?? null,
+  );
 
   /** The clusters of the open device, the keys first. */
   protected readonly clusters = computed(() => {
@@ -117,9 +127,36 @@ export class App {
         // what was chosen for the other clusters is no longer shown there.
         this.clearEffects(cluster);
       }
+      if (tookControl || cluster === this.keysCluster()) {
+        // An effect on the keys takes the place of their single colors.
+        this.keysActive.set(false);
+      }
     });
     if (!shown) {
       this.settings.set(before);
+    }
+    await this.refresh();
+  }
+
+  /** Keeps the colors the user gave the keys and shows them on the device. */
+  protected async applyKeyColors(colors: ReadonlyMap<number, string>): Promise<void> {
+    const before = { colors: this.keyColors(), active: this.keysActive() };
+    this.keyColors.set(colors);
+    this.keysActive.set(true);
+    const shown = await this.run(async () => {
+      const keys = [...colors].map(([zone, color]) => ({ zone, color }));
+      const { tookControl } = await this.lighting.showKeyColors(keys);
+      if (tookControl) {
+        // The device had the lighting: every effect chosen before is gone.
+        this.clearEffects(null);
+      } else {
+        // The single colors take the place of the effect on the keys.
+        this.forgetEffect(this.keysCluster());
+      }
+    });
+    if (!shown) {
+      this.keyColors.set(before.colors);
+      this.keysActive.set(before.active);
     }
     await this.refresh();
   }
@@ -161,6 +198,8 @@ export class App {
     this.device.set(null);
     this.state.set(null);
     this.settings.set(new Map());
+    this.keyColors.set(new Map());
+    this.keysActive.set(false);
     this.selectedId.set(id);
     const device = await this.lighting.open(id);
     this.device.set(device);
@@ -170,8 +209,9 @@ export class App {
   private setState(state: DeviceState): void {
     this.state.set(state);
     if (!state.hostInControl) {
-      // The device shows its own lighting, so no effect counts as chosen.
+      // The device shows its own lighting, so nothing counts as chosen.
       this.clearEffects(null);
+      this.keysActive.set(false);
     }
   }
 
@@ -182,6 +222,14 @@ export class App {
       cleared.set(cluster, cluster === except ? chosen : { ...chosen, kind: null });
     }
     this.settings.set(cleared);
+  }
+
+  /** Forgets the chosen effect of one cluster. */
+  private forgetEffect(cluster: number | null): void {
+    const chosen = cluster === null ? undefined : this.settings().get(cluster);
+    if (cluster !== null && chosen !== undefined) {
+      this.settings.set(new Map(this.settings()).set(cluster, { ...chosen, kind: null }));
+    }
   }
 
   /** Runs one command at a time and shows its error. Returns whether it succeeded. */

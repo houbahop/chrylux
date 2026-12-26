@@ -22,7 +22,10 @@ use chrylux_control::{ControlError, Controller, DeviceId};
 use tauri::State;
 use tauri::async_runtime::Receiver;
 
-use crate::dto::{CommandError, DeviceEntry, DeviceView, EffectInput, ShownView, StateView};
+use crate::dto::{
+    CommandError, DeviceEntry, DeviceView, EffectInput, KeyColorInput, ShownView, StateView,
+    key_colors,
+};
 
 /// How many commands can wait while the worker is busy with another one.
 const QUEUE: usize = 16;
@@ -208,6 +211,19 @@ pub async fn show_effect(
     let effect = effect.into_effect()?;
     state
         .run(move |controller| controller.session()?.show_effect(cluster, effect))
+        .await
+        .map(ShownView::from)
+}
+
+/// Shows colors on single keys of the open device.
+#[tauri::command]
+pub async fn show_key_colors(
+    state: State<'_, AppState>,
+    keys: Vec<KeyColorInput>,
+) -> Result<ShownView, CommandError> {
+    let colors = key_colors(keys)?;
+    state
+        .run(move |controller| controller.session()?.show_key_colors(&colors))
         .await
         .map(ShownView::from)
 }

@@ -1,0 +1,92 @@
+<section class="rounded-2xl border border-ink-700 bg-ink-900 p-5">
+  <div class="flex flex-wrap items-center gap-3">
+    <h2 class="mr-auto text-sm font-semibold tracking-wide text-ink-200 uppercase">Key colors</h2>
+    <div
+      class="inline-flex rounded-xl border border-ink-700 bg-ink-950 p-1"
+      role="group"
+      aria-label="Shape of the keyboard"
+    >
+      @for (option of shapes; track option.shape) {
+        <button
+          type="button"
+          class="rounded-lg px-3 py-1 text-xs font-medium transition-colors"
+          [class.bg-ink-700]="shape() === option.shape"
+          [class.text-ink-50]="shape() === option.shape"
+          [class.text-ink-400]="shape() !== option.shape"
+          [attr.aria-pressed]="shape() === option.shape"
+          (click)="chooseShape(option.shape)"
+        >
+          {{ option.label }}
+        </button>
+      }
+    </div>
+  </div>
+
+  <p class="mt-2 text-sm text-ink-400">
+    @if (active()) {
+      The keys show these colors.
+    } @else {
+      Pick a color, then click a key to give it that color.
+    }
+  </p>
+
+  <div class="mt-4 flex flex-wrap items-center gap-3">
+    <span class="w-16 text-sm text-ink-400">Color</span>
+    <input
+      #picker
+      type="color"
+      class="h-9 w-12 rounded-lg disabled:opacity-50"
+      aria-label="Color for the next key"
+      [value]="paint()"
+      [disabled]="disabled()"
+      (change)="choosePaint(picker.value)"
+    />
+    <div class="flex flex-wrap gap-2">
+      @for (preset of presets; track preset.color) {
+        <button
+          type="button"
+          class="h-7 w-7 rounded-full border-2 transition-transform hover:scale-110 disabled:opacity-50"
+          [class.border-ink-50]="paint() === preset.color"
+          [class.border-ink-600]="paint() !== preset.color"
+          [style.background-color]="preset.color"
+          [attr.aria-label]="preset.name"
+          [attr.title]="preset.name"
+          [disabled]="disabled()"
+          (click)="choosePaint(preset.color)"
+        ></button>
+      }
+    </div>
+    <button
+      type="button"
+      class="ml-auto rounded-lg border border-ink-700 px-4 py-2 text-sm font-medium hover:bg-ink-700 disabled:opacity-40"
+      [disabled]="disabled()"
+      (click)="paintAll()"
+    >
+      Color all keys
+    </button>
+  </div>
+
+  <div class="mt-5 overflow-x-auto">
+    <div class="relative aspect-[49/15] min-w-[36rem]" role="group" aria-label="Keys">
+      @for (key of keys(); track key.zone) {
+        <button
+          type="button"
+          class="absolute overflow-hidden rounded-md border-2 border-ink-900 text-[0.6rem] ring-1 ring-ink-700 ring-inset leading-none font-medium outline-offset-0 hover:brightness-125 focus-visible:outline-2 focus-visible:outline-sun-400 disabled:opacity-30"
+          [class.text-ink-950]="key.light"
+          [class.text-ink-200]="!key.light"
+          [style.left.%]="key.left"
+          [style.top.%]="key.top"
+          [style.width.%]="key.width"
+          [style.height.%]="key.height"
+          [style.background-color]="key.color"
+          [attr.aria-label]="key.label + ', ' + key.color"
+          [attr.data-zone]="key.zone"
+          [disabled]="disabled() || !key.present"
+          (click)="paintKey(key.zone)"
+        >
+          {{ key.label }}
+        </button>
+      }
+    </div>
+  </div>
+</section>

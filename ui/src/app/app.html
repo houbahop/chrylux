@@ -144,6 +144,16 @@
             (settingsChange)="apply(cluster.index, $event)"
           />
         }
+
+        @if (open.keyZones.length > 0) {
+          <app-key-colors
+            [zones]="open.keyZones"
+            [colors]="keyColors()"
+            [active]="keysActive()"
+            [disabled]="busy()"
+            (colorsChange)="applyKeyColors($event)"
+          />
+        }
       }
     }
   }

@@ -38,6 +38,8 @@ export interface Device {
   readonly name: string;
   readonly brightness: BrightnessRange | null;
   readonly clusters: readonly Cluster[];
+  /** The zones whose color can be set one by one. Empty if there are none. */
+  readonly keyZones: readonly number[];
   readonly minPeriodMs: number;
   readonly maxPeriodMs: number;
   readonly state: DeviceState;
@@ -49,6 +51,13 @@ export type Effect =
   | { readonly kind: 'static'; readonly color: string }
   | { readonly kind: 'breathe'; readonly color: string; readonly periodMs: number }
   | { readonly kind: 'cycle'; readonly periodMs: number };
+
+/** The color of one zone, as the application core expects it. */
+export interface KeyColor {
+  readonly zone: number;
+  /** As `#rrggbb`. */
+  readonly color: string;
+}
 
 /** What showing an effect did besides the effect itself. */
 export interface EffectShown {
@@ -75,7 +84,7 @@ export function toCommandError(reason: unknown): CommandError {
 }
 
 /**
- * The six commands of the application core.
+ * The seven commands of the application core.
  *
  * This is everything the user interface can ask for. Each call is checked
  * again in the core, which never takes bytes or device paths from here.
@@ -105,6 +114,11 @@ export class Lighting {
   /** Shows an effect on one cluster of the open device. */
   showEffect(cluster: number, effect: Effect): Promise<EffectShown> {
     return invoke<EffectShown>('show_effect', { cluster, effect });
+  }
+
+  /** Shows a color on each of the given zones of the open device. */
+  showKeyColors(keys: readonly KeyColor[]): Promise<EffectShown> {
+    return invoke<EffectShown>('show_key_colors', { keys });
   }
 
   /** Hands the lighting of the open device back to the device. */

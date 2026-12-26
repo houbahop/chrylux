@@ -4,7 +4,7 @@
 //!
 //! The window shows a user interface that is compiled into the binary. The
 //! user interface is the least trusted part of the application, so it gets
-//! exactly six commands, all of them about lighting, and no other way to
+//! exactly seven commands, all of them about lighting, and no other way to
 //! reach the device, the file system, the network or other programs:
 //!
 //! - The commands are declared in `build.rs`, and the single capability in
@@ -89,6 +89,7 @@ fn main() -> ExitCode {
             commands::device_state,
             commands::set_brightness,
             commands::show_effect,
+            commands::show_key_colors,
             commands::hand_back,
         ])
         .setup(|app| {
