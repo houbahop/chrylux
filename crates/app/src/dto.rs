@@ -31,14 +31,15 @@ impl From<DeviceSummary> for DeviceEntry {
 }
 
 /// The brightness values a device accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrightnessView {
     /// Lowest brightness.
     pub min: u16,
     /// Highest brightness.
     pub max: u16,
-    /// Number of steps the device divides the range into, or 0.
-    pub steps: u8,
+    /// The values the device tells apart, lowest first. Empty if it does
+    /// not report any: then every value of the range can be asked for.
+    pub levels: Vec<u16>,
 }
 
 /// The effects the user interface can ask for.
@@ -167,7 +168,7 @@ impl DeviceView {
             brightness: capabilities.brightness().map(|range| BrightnessView {
                 min: range.min,
                 max: range.max,
-                steps: range.steps,
+                levels: range.levels(),
             }),
             clusters: capabilities
                 .clusters()

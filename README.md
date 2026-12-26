@@ -34,7 +34,7 @@ cd ..
 cargo run -p chrylux-app
 ```
 
-The application finds the connected devices with lighting and opens the first one. For each cluster of the device, such as the keys and the logo, it offers the effects off, static, breathe and cycle with a color and a speed, and it sets the brightness. The first effect puts the application in control of the lighting. Effects are sent with the request not to store them in the device.
+The application finds the connected devices with lighting and opens the first one. For each cluster of the device, such as the keys and the logo, it offers the effects off, static, breathe and cycle with a color and a speed, and it sets the brightness. Where the device reports how many levels of brightness it has, the slider stops at these levels. The first effect puts the application in control of the lighting. Effects are sent with the request not to store them in the device.
 
 For a keyboard with a color per key, the application shows a picture of the keyboard. A click gives a key the chosen color, and "Color all keys" gives it to every key. These colors take the place of the effect on the keys. The picture comes in the ANSI and the ISO shape and takes its labels from the layout the user types with, where the web view knows it. It shows a full-size keyboard with G keys, and a key whose light the device does not report cannot be chosen.
 

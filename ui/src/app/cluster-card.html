@@ -37,7 +37,7 @@
         [attr.aria-label]="title() + ' color'"
         [value]="settings().color"
         [disabled]="disabled()"
-        (change)="chooseColor(picker.value)"
+        (input)="chooseColor(picker.value)"
       />
       <div class="flex flex-wrap gap-2">
         @for (preset of presets; track preset.color) {

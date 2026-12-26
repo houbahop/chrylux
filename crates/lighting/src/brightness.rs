@@ -32,6 +32,29 @@ impl BrightnessRange {
     pub const fn contains(&self, value: u16) -> bool {
         self.min <= value && value <= self.max
     }
+
+    /// The values the device tells apart, lowest first, or nothing if it
+    /// reports no steps.
+    ///
+    /// The device reports how many levels it has, not which. A keyboard
+    /// that reports 5 steps up to 100 was seen to keep 0, 12, 25, 50 and
+    /// 100: each level is half the one above it, and the lowest value of
+    /// the range is a level of its own. A value between two levels is taken
+    /// as the lower one, so the halves are rounded up here. Such a keyboard
+    /// keeps the 13 it is sent as 12.
+    pub fn levels(&self) -> Vec<u16> {
+        if self.steps < 2 {
+            return Vec::new();
+        }
+        let mut levels = vec![self.min];
+        for halvings in (0..u32::from(self.steps) - 1).rev() {
+            let level = self.max.div_ceil(1 << halvings);
+            if levels.last().is_some_and(|below| level > *below) {
+                levels.push(level);
+            }
+        }
+        levels
+    }
 }
 
 /// Reads the range of brightness values the device accepts.
@@ -108,6 +131,19 @@ mod tests {
                 steps: 5
             })
         );
+    }
+
+    #[test]
+    fn levels_halve_from_the_highest_down() {
+        let range = |min, max, steps| BrightnessRange { min, max, steps };
+
+        assert_eq!(range(0, 100, 5).levels(), [0, 13, 25, 50, 100]);
+        assert_eq!(range(0, 255, 3).levels(), [0, 128, 255]);
+        // A half at or below the lowest value is not a level of its own.
+        assert_eq!(range(30, 100, 5).levels(), [30, 50, 100]);
+        assert_eq!(range(0, 2, 15).levels(), [0, 1, 2]);
+        assert_eq!(range(0, 100, 0).levels(), []);
+        assert_eq!(range(0, 100, 1).levels(), []);
     }
 
     #[test]

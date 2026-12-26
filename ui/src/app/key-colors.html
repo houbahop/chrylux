@@ -39,7 +39,7 @@
       aria-label="Color for the next key"
       [value]="paint()"
       [disabled]="disabled()"
-      (change)="choosePaint(picker.value)"
+      (input)="choosePaint(picker.value)"
     />
     <div class="flex flex-wrap gap-2">
       @for (preset of presets; track preset.color) {

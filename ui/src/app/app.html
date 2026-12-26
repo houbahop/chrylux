@@ -26,7 +26,7 @@
         #chooser
         class="rounded-lg border border-ink-700 bg-ink-900 px-3 py-2 text-sm disabled:opacity-50"
         aria-label="Device"
-        [disabled]="busy()"
+        [disabled]="phase() === 'scanning'"
         (change)="select(chooser.value)"
       >
         @for (entry of devices(); track entry.id) {
@@ -39,7 +39,7 @@
     <button
       type="button"
       class="rounded-lg border border-ink-700 bg-ink-900 px-4 py-2 text-sm font-medium hover:bg-ink-700 disabled:opacity-50"
-      [disabled]="busy()"
+      [disabled]="phase() === 'scanning'"
       (click)="scan()"
     >
       Scan again
@@ -105,14 +105,14 @@
           <button
             type="button"
             class="rounded-lg border border-ink-700 px-4 py-2 text-sm font-medium hover:bg-ink-700 disabled:opacity-40"
-            [disabled]="busy() || !hostInControl()"
+            [disabled]="!hostInControl()"
             (click)="handBack()"
           >
             Hand back to the device
           </button>
         </section>
 
-        @if (open.brightness; as range) {
+        @if (open.brightness) {
           <section class="rounded-2xl border border-ink-700 bg-ink-900 p-5">
             <h2 class="text-sm font-semibold tracking-wide text-ink-200 uppercase">Brightness</h2>
             <div class="mt-4 flex items-center gap-3">
@@ -121,10 +121,9 @@
                 type="range"
                 class="w-full disabled:opacity-50"
                 aria-label="Brightness"
-                [min]="range.min"
-                [max]="range.max"
-                [value]="state()?.brightness ?? range.min"
-                [disabled]="busy()"
+                [min]="sliderEnds().min"
+                [max]="sliderEnds().max"
+                [value]="sliderPlace()"
                 (change)="setBrightness(brightness)"
               />
               <span class="w-12 text-right text-sm text-ink-200 tabular-nums">
@@ -140,7 +139,6 @@
             [settings]="settingsFor(cluster.index)"
             [minPeriodMs]="open.minPeriodMs"
             [maxPeriodMs]="open.maxPeriodMs"
-            [disabled]="busy()"
             (settingsChange)="apply(cluster.index, $event)"
           />
         }
@@ -150,7 +148,6 @@
             [zones]="open.keyZones"
             [colors]="keyColors()"
             [active]="keysActive()"
-            [disabled]="busy()"
             (colorsChange)="applyKeyColors($event)"
           />
         }

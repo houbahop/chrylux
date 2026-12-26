@@ -17,7 +17,8 @@ export interface DeviceEntry {
 export interface BrightnessRange {
   readonly min: number;
   readonly max: number;
-  readonly steps: number;
+  /** The values the device tells apart, lowest first. Empty if unknown. */
+  readonly levels: readonly number[];
 }
 
 /** One group of lights of a device. */
