@@ -374,16 +374,23 @@ impl<T: Transport> Device<T> {
         self.round_trip(feature_index, function, params, belongs)
     }
 
+    /// Notes that a request may be out without its reply having been seen.
+    fn mark_unanswered(&mut self) {
+        self.unanswered = true;
+        self.software_id = next_software_id(self.software_id);
+    }
+
     /// Writes one request and waits for the reply that belongs to it.
     ///
     /// Reports that do not parse, events, replies meant for other software on
     /// the same device, and replies that `belongs` turns down are skipped
     /// until the timeout runs out.
     ///
-    /// After a timeout or a failed read the reply may still arrive. The
-    /// handle then continues with another software ID and is marked as out
-    /// of step with the device, so that the late reply cannot be taken for
-    /// the reply to a later request.
+    /// After a timeout, a failed read or a failed write the reply may still
+    /// arrive: a write can go out although the transport reported a failure.
+    /// The handle then continues with another software ID and is marked as
+    /// out of step with the device, so that the late reply cannot be taken
+    /// for the reply to a later request.
     fn round_trip(
         &mut self,
         feature_index: u8,
@@ -399,7 +406,10 @@ impl<T: Transport> Device<T> {
             self.software_id,
             params,
         )?;
-        self.transport.write_report(&request.to_bytes())?;
+        if let Err(error) = self.transport.write_report(&request.to_bytes()) {
+            self.mark_unanswered();
+            return Err(error.into());
+        }
 
         let deadline = Instant::now() + self.timeout;
         loop {
@@ -412,8 +422,7 @@ impl<T: Transport> Device<T> {
             let bytes = match report {
                 Ok(Some(bytes)) => bytes,
                 unanswered => {
-                    self.unanswered = true;
-                    self.software_id = next_software_id(self.software_id);
+                    self.mark_unanswered();
                     return Err(unanswered
                         .err()
                         .map_or(DeviceError::Timeout, DeviceError::Transport));
@@ -626,6 +635,39 @@ mod tests {
         assert_eq!(
             device.transport().written().last(),
             Some(&reply_to(next_id, 0x01, FEATURE_SET_GET_COUNT, &[]))
+        );
+    }
+
+    #[test]
+    fn late_reply_after_a_failed_write_is_not_taken_for_the_next_request() {
+        let mut transport = MockTransport::new();
+        let failure = TransportError::Io("write failed".to_owned());
+        transport.queue_write_error(failure.clone());
+        let mut device = device(&mut transport);
+
+        // The transport reports a failure for the lookup of the device name
+        // feature, but the request reaches the device.
+        assert_eq!(device.name(), Err(DeviceError::Transport(failure)));
+
+        let next_id = next_software_id(SOFTWARE_ID);
+        let transport = &mut *device.transport;
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x03, 0, 0]));
+        transport.queue_report(reply_to(next_id, 0, ROOT_PING, &[4, 2, 1]));
+        transport.queue_report(reply_to(next_id, 0, ROOT_GET_FEATURE, &[0x01, 0, 2]));
+        transport.queue_report(reply_to(next_id, 0x01, FEATURE_SET_GET_COUNT, &[7]));
+
+        let count = device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+
+        assert_eq!(count.params().first(), Some(&7));
+        assert_eq!(
+            device.transport().written(),
+            &[
+                reply_to(next_id, 0, ROOT_PING, &[0, 0, 1]),
+                reply_to(next_id, 0, ROOT_GET_FEATURE, &[0x00, 0x01]),
+                reply_to(next_id, 0x01, FEATURE_SET_GET_COUNT, &[]),
+            ]
         );
     }
 

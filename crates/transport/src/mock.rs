@@ -12,6 +12,7 @@ use crate::{Transport, TransportError};
 pub struct MockTransport {
     written: Vec<Vec<u8>>,
     incoming: VecDeque<Result<Vec<u8>, TransportError>>,
+    write_errors: VecDeque<TransportError>,
     disconnected: bool,
 }
 
@@ -32,6 +33,12 @@ impl MockTransport {
         self.incoming.push_back(Err(error));
     }
 
+    /// Makes one later [`Transport::write_report`] fail with `error`. The
+    /// report of that call is not recorded.
+    pub fn queue_write_error(&mut self, error: TransportError) {
+        self.write_errors.push_back(error);
+    }
+
     /// Reports written so far, oldest first.
     pub fn written(&self) -> &[Vec<u8>] {
         &self.written
@@ -47,6 +54,9 @@ impl Transport for MockTransport {
     fn write_report(&mut self, report: &[u8]) -> Result<(), TransportError> {
         if self.disconnected {
             return Err(TransportError::Disconnected);
+        }
+        if let Some(error) = self.write_errors.pop_front() {
+            return Err(error);
         }
         self.written.push(report.to_vec());
         Ok(())
@@ -92,6 +102,20 @@ mod tests {
             Err(TransportError::Io("failed".to_owned()))
         );
         assert_eq!(transport.read_report(TIMEOUT).unwrap(), Some(vec![1]));
+    }
+
+    #[test]
+    fn queued_write_error_fails_one_write() {
+        let mut transport = MockTransport::new();
+        transport.queue_write_error(TransportError::Io("failed".to_owned()));
+
+        assert_eq!(
+            transport.write_report(&[1]),
+            Err(TransportError::Io("failed".to_owned()))
+        );
+        transport.write_report(&[2]).unwrap();
+
+        assert_eq!(transport.written(), &[vec![2u8]]);
     }
 
     #[test]
