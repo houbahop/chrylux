@@ -442,7 +442,14 @@ impl<T: Transport> Device<T> {
             }
             match frame.error() {
                 Some(ErrorReply::Hidpp20 { code, .. }) => return Err(DeviceError::Hidpp20(code)),
-                Some(ErrorReply::Hidpp10 { code, .. }) => return Err(DeviceError::Hidpp10(code)),
+                Some(ErrorReply::Hidpp10 { code, .. }) => {
+                    // A HID++ 1.0 error comes from a receiver that cannot
+                    // reach the device, or from a device without features.
+                    // The device that answers next may be another one, so
+                    // the indexes learned so far are forgotten.
+                    self.indexes.clear();
+                    return Err(DeviceError::Hidpp10(code));
+                }
                 None if belongs(&frame) => return Ok(frame),
                 None => {}
             }
@@ -711,6 +718,48 @@ mod tests {
                 reply_to(next_id, 0x05, 0, &[]),
             ]
         );
+    }
+
+    #[test]
+    fn feature_indexes_are_looked_up_again_after_a_hidpp10_error() {
+        // 0x08: unknown device, 0x09: the receiver cannot reach the device.
+        for code in [0x08u8, 0x09] {
+            let mut transport = MockTransport::new();
+            transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x0C, 0, 2]));
+            transport.queue_report(reply(0x0C, 0, &[0xAA]));
+            transport.queue_report([
+                0x10,
+                DEVICE_INDEX,
+                0x8F,
+                0x0C,
+                0x10 | SOFTWARE_ID,
+                code,
+                0x00,
+            ]);
+            // The device that answers afterwards has the feature at another index.
+            transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x05, 0, 2]));
+            transport.queue_report(reply(0x05, 0, &[0xBB]));
+            let mut device = device(&mut transport);
+
+            device.call(FeatureId(0x8081), 0, &[]).unwrap();
+            assert_eq!(
+                device.call(FeatureId(0x8081), 1, &[]),
+                Err(DeviceError::Hidpp10(code))
+            );
+            let reply = device.call(FeatureId(0x8081), 0, &[]).unwrap();
+
+            assert_eq!(reply.params().first(), Some(&0xBB));
+            assert_eq!(
+                device.transport().written(),
+                &[
+                    request(0, ROOT_GET_FEATURE, &[0x80, 0x81]),
+                    request(0x0C, 0, &[]),
+                    request(0x0C, 1, &[]),
+                    request(0, ROOT_GET_FEATURE, &[0x80, 0x81]),
+                    request(0x05, 0, &[]),
+                ]
+            );
+        }
     }
 
     #[test]
