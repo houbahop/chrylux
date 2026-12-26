@@ -1,4 +1,7 @@
-<div class="mx-auto flex min-h-full max-w-3xl flex-col gap-5 p-6">
+<div
+  class="mx-auto flex min-h-full max-w-3xl flex-col gap-5 p-6"
+  [attr.aria-busy]="phase() === 'scanning'"
+>
   <header class="flex flex-wrap items-center gap-4">
     <img src="chrylux.svg" alt="" class="h-11 w-11 rounded-xl" />
     <div class="mr-auto">
@@ -62,9 +65,16 @@
 
   @switch (phase()) {
     @case ('scanning') {
-      <p class="rounded-2xl border border-ink-700 bg-ink-900 p-8 text-center text-ink-400">
-        Looking for Logitech devices with lighting.
-      </p>
+      <div
+        role="status"
+        class="flex items-center justify-center gap-3 rounded-2xl border border-ink-700 bg-ink-900 p-8 text-ink-400"
+      >
+        <span
+          aria-hidden="true"
+          class="h-5 w-5 shrink-0 animate-spin rounded-full border-2 border-ink-700 border-t-sun-400 motion-reduce:animate-none"
+        ></span>
+        <p>Looking for Logitech devices with lighting.</p>
+      </div>
     }
     @case ('empty') {
       <div class="rounded-2xl border border-ink-700 bg-ink-900 p-8 text-center">
