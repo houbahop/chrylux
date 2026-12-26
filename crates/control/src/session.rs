@@ -580,8 +580,9 @@ impl<T: Transport> Session<T> {
     ///
     /// Nothing is sent after this, also not when the session is dropped,
     /// so that [`Session::is_gone`] says afterwards all there is to learn
-    /// about the device.
-    pub fn close(&mut self) -> Result<(), ControlError> {
+    /// about the device. The session is of no use from then on, which is
+    /// why only its owner in this crate and its drop close it.
+    pub(crate) fn close(&mut self) -> Result<(), ControlError> {
         if self.closed {
             return Ok(());
         }
@@ -605,8 +606,11 @@ impl<T: Transport> Session<T> {
         Self::notice_lost_control(&mut self.device, &mut self.before)?;
         let took_control = self.before.is_none();
         if took_control {
-            Self::take_control(&mut self.device, &mut self.before)?;
+            let saved = effects::control(&mut self.device)?;
+            // The request that follows can put the host in control also if
+            // its reply is lost and the way back fails as well.
             self.start_over();
+            Self::take_control(&mut self.device, &mut self.before, saved)?;
         }
         let woke = self.capabilities.power && effects::ensure_active(&mut self.device)?;
         if woke {
@@ -638,7 +642,7 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
-    /// Reads the control state of the device, then puts the host in control.
+    /// Puts the host in control of a device whose control state was `saved`.
     ///
     /// The state is saved before the request is sent. If the reply to the
     /// request is lost, the device can be under host control all the same,
@@ -647,8 +651,9 @@ impl<T: Transport> Session<T> {
     fn take_control(
         device: &mut Device<T>,
         before: &mut Option<Control>,
+        saved: Control,
     ) -> Result<(), LightingError> {
-        *before = Some(effects::control(device)?);
+        *before = Some(saved);
         let Err(taking) = effects::set_control(device, Control::HOST) else {
             return Ok(());
         };
@@ -2350,6 +2355,32 @@ mod tests {
         let count = asked(&session);
         assert_eq!(session.attend(Instant::now), Ok(false));
         assert_eq!(asked(&session), count);
+        std::mem::forget(session);
+    }
+
+    #[test]
+    fn command_that_could_not_take_control_keeps_nothing_from_before() {
+        let mut transport = MockTransport::new();
+        queue_open_with_power(&mut transport);
+        queue_first_effect(&mut transport);
+        // The device has the lighting back. The next command asks for
+        // control, and gets no usable answer to that or to the way back.
+        transport.queue_report(long(EFFECTS, CONTROL, &DEVICE_HAS_IT));
+        transport.queue_report(long(EFFECTS, CONTROL, &DEVICE_HAS_IT));
+        transport.queue_report(busy(EFFECTS, CONTROL));
+        transport.queue_report(busy(EFFECTS, CONTROL));
+
+        let mut session = open(&mut transport);
+        session.show_effect(0, RED).unwrap();
+        assert!(session.wants_attention());
+
+        assert!(matches!(
+            session.show_effect(0, RED),
+            Err(ControlError::Lighting(
+                LightingError::ControlNotRestored { .. }
+            ))
+        ));
+        assert!(!session.wants_attention());
         std::mem::forget(session);
     }
 

@@ -260,6 +260,9 @@ pub enum DeviceError {
     Hidpp10(u8),
     /// The reply did not have the expected content.
     MalformedReply,
+    /// More reports waited than are read before a request, so that a
+    /// reply from before could not be ruled out. Nothing was sent.
+    TooManyReports,
 }
 
 impl fmt::Display for DeviceError {
@@ -284,6 +287,9 @@ impl fmt::Display for DeviceError {
                 write!(f, "device refused the request: HID++ 1.0 error {code:#04x}")
             }
             Self::MalformedReply => f.write_str("device sent an unexpected reply"),
+            Self::TooManyReports => {
+                f.write_str("more reports of the device wait than can be read at once")
+            }
         }
     }
 }
@@ -383,11 +389,12 @@ impl<T: Transport> Device<T> {
     }
 
     /// Reads the reports that wait in the transport, without waiting for
-    /// more, and counts the events among them.
-    fn skip_waiting(&mut self) -> Result<(), DeviceError> {
+    /// more, and counts the events among them. Returns whether none is
+    /// left: not if more waited than are read in one go.
+    fn skip_waiting(&mut self) -> Result<bool, DeviceError> {
         for _ in 0..WAITING_REPORTS {
             let Some(bytes) = self.transport.read_report(Duration::ZERO)? else {
-                return Ok(());
+                return Ok(true);
             };
             if let Ok(frame) = Frame::parse(&bytes) {
                 self.note_event(&frame);
@@ -395,7 +402,7 @@ impl<T: Transport> Device<T> {
         }
         // What was not read can be an event.
         self.events = self.events.saturating_add(1);
-        Ok(())
+        Ok(false)
     }
 
     /// Forgets the feature indexes learned so far, so that they are looked
@@ -612,7 +619,18 @@ impl<T: Transport> Device<T> {
         // to this: another handle of the program can have asked the same
         // with the same software ID. Nothing was sent so far, so a read
         // that fails leaves no request without its reply.
-        self.skip_waiting()?;
+        match self.skip_waiting() {
+            Ok(true) => {}
+            // Some still wait, and a reply to this request can be among
+            // them. The next request reads on.
+            Ok(false) => return Err(DeviceError::TooManyReports),
+            // A transport that failed can come back with another device,
+            // which assigns its own feature indexes.
+            Err(error) => {
+                self.indexes.clear();
+                return Err(error);
+            }
+        }
 
         let software_id = self.software_ids.current();
         let request = Frame::request(
@@ -1268,6 +1286,62 @@ mod tests {
         assert_eq!(count(&mut device), 1);
         assert_eq!(count(&mut device), 2);
         assert_eq!(device.take_events(), Ok(1));
+    }
+
+    #[test]
+    fn request_is_not_sent_while_reports_still_wait() {
+        let mut transport = MockTransport::new();
+        // Replies to other software, and one behind them that looks like
+        // the reply to the request.
+        for _ in 0..WAITING_REPORTS {
+            transport.queue_waiting_report(reply_to(0x03, 0x0A, 5, &[0, 3, 4]));
+        }
+        transport.queue_waiting_report(reply(0, ROOT_PING, &[9, 9, 2]));
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 2]));
+
+        let mut device = device(&mut transport);
+        assert_eq!(device.protocol_version(), Err(DeviceError::TooManyReports));
+        assert!(device.transport().written().is_empty());
+        // The next request reads the rest, and is sent.
+        assert_eq!(
+            device.protocol_version(),
+            Ok(ProtocolVersion { major: 4, minor: 2 })
+        );
+        assert_eq!(device.transport().written().len(), 1);
+        // That more waited than were read counted as an event.
+        assert_eq!(device.take_events(), Ok(1));
+    }
+
+    #[test]
+    fn read_that_fails_before_a_request_forgets_the_feature_indexes() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x05, 0, 0]));
+        transport.queue_report(reply(0x05, 0, &[1]));
+        transport.queue_waiting_read_error(TransportError::Io("failed".to_owned()));
+        // Afterwards the feature is at another index.
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x07, 0, 0]));
+        transport.queue_report(reply(0x07, 0, &[1]));
+
+        let mut device = device(&mut transport);
+        device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+        assert!(
+            device
+                .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+                .is_err()
+        );
+        device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+
+        let asked: Vec<u8> = device
+            .transport()
+            .written()
+            .iter()
+            .map(|request| request[2])
+            .collect();
+        assert_eq!(asked, [0x00, 0x05, 0x00, 0x07]);
     }
 
     #[test]
