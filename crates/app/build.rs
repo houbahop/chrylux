@@ -20,6 +20,7 @@ const COMMANDS: &[&str] = &[
     "save_profile",
     "show_profile",
     "delete_profile",
+    "quit",
 ];
 
 fn main() {

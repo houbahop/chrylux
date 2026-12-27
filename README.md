@@ -46,9 +46,11 @@ What a device shows can be kept as a profile under a name, and a profile can be 
 
 For a keyboard with a color per key, the application shows a picture of the keyboard. A click gives a key the chosen color, and "Color all keys" gives it to every key. These colors take the place of the effect on the keys. The picture comes in the ANSI and the ISO shape and takes its labels from the layout the user types with, where the web view knows it. It shows a full-size keyboard with G keys, and a key whose light the device does not report cannot be chosen. On a G915 with the ISO shape, every key of the picture lit the key it shows.
 
-Closing the window does not end the application. It keeps running behind its icon in the system tray, and the lighting stays as it was set. A click on the icon brings the window back, and so does starting Chrylux again: the application runs once per user. "Hand back to the device" in the window and "Quit Chrylux" in the menu of the icon put the device back in control.
+Closing the window does not end the application. It keeps running behind its icon in the system tray, and the lighting stays as it was set. A click on the icon brings the window back, and so does starting Chrylux again: the application runs once per user. "Hand back to the device" in the window puts the device back in control, and so does quitting, with "Quit Chrylux" in the window or in the menu of the icon.
 
-The user interface is built first, because the application compiles it into its binary and loads nothing else. Building needs Node.js 24. On Linux it also needs the development packages of WebKitGTK 4.1 and GTK 3, and running the application needs the library `libayatana-appindicator3` or `libappindicator3` for the tray icon. With a device, the application has been run on Windows only: with a G915 keyboard connected through its LIGHTSPEED receiver. For Linux, see below.
+Not every Linux desktop shows tray icons, and Chrylux cannot tell whether one does. On Linux the window is therefore hidden only if a second start can bring it back, which needs a directory of the user alone for the lock file: the run time directory of the user, or the directory of the settings. Where there is neither, closing the window quits the application, and it says so when it starts.
+
+The user interface is built first, because the application compiles it into its binary and loads nothing else. Building needs Node.js 24. On Linux it also needs the development packages of WebKitGTK 4.1 and GTK 3, and the tray icon needs the library `libayatana-appindicator3` or `libappindicator3` when the application runs. Without that library the application runs without the icon. With a device, the application has been run on Windows only: with a G915 keyboard connected through its LIGHTSPEED receiver. For Linux, see below.
 
 ## Probe
 
@@ -100,7 +102,7 @@ The rule applies to a device when it is connected, so a receiver that was plugge
 
 `packaging/linux/check-deb.sh` checks a package: that it holds every file and directory this repository puts into it and no other, each owned by root and with the mode it is meant to have, and no script. CI builds the package and runs that check.
 
-On Linux, Chrylux has been run without a device only, in a container with a virtual display and Debian 13: the package was built, installed and removed, the window came up, a scan found nothing, and a second start left the first one running. The rule passed the syntax check of `udevadm` and has not been used with a device.
+On Linux, Chrylux has been run without a device only, in a container with a virtual display and Debian 13: the package was built, installed and removed, the window came up, a scan found nothing, and a second start left the first one running. Closing the window, bringing it back with a second start and quitting from the window were tried there without the tray library, without a tray that shows icons, and without a run time directory. The rule passed the syntax check of `udevadm` and has not been used with a device.
 
 ## Security
 
@@ -109,7 +111,7 @@ Software that can write to a keyboard can also be abused to attack it, so Chrylu
 - Only typed, validated commands reach the device layer. There is no interface for raw HID data.
 - Requests are checked against a default-deny allowlist of features and functions. Firmware update, receiver pairing and host switching are refused in code, and so are the functions that change the lighting stored in the device.
 - No macros, key remapping or "run a program" actions.
-- The window of the application can call ten lighting commands and nothing else. It has no access to files, other programs or the network, and it cannot load pages from outside the application.
+- The window of the application can call ten lighting commands and one that ends the application, and nothing else. It has no access to files, other programs or the network, and it cannot load pages from outside the application.
 - No network access, no background service, no administrator rights.
 - Everything a device sends back is treated as untrusted input.
 

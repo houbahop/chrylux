@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "The only capability. It lets the main window call the lighting commands of the application and nothing else: no core, window, event, file, shell or network permission.",
+  "description": "The only capability. It lets the main window call the lighting commands of the application and the command that ends it, and nothing else: no core, window, event, file, shell or network permission.",
   "local": true,
   "windows": ["main"],
   "permissions": [
@@ -14,6 +14,7 @@
     "allow-hand-back",
     "allow-save-profile",
     "allow-show-profile",
-    "allow-delete-profile"
+    "allow-delete-profile",
+    "allow-quit"
   ]
 }

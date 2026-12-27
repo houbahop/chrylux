@@ -470,6 +470,18 @@ pub async fn delete_profile(
         .await
 }
 
+/// Ends the application, as "Quit" in the menu of the tray icon does. The
+/// lighting is handed back to the device on the way out.
+///
+/// The window has this command because not every desktop shows the tray
+/// icon, and a window that was closed is hidden where a second start can
+/// bring it back: without it, such a desktop would have no way to quit.
+#[tauri::command]
+pub fn quit(app: tauri::AppHandle) {
+    // Ends the event loop, which hands the lighting back.
+    app.exit(0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

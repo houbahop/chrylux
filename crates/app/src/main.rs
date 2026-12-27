@@ -4,8 +4,9 @@
 //!
 //! The window shows a user interface that is compiled into the binary. The
 //! user interface is the least trusted part of the application, so it gets
-//! exactly ten commands, all of them about lighting, and no other way to
-//! reach the device, the file system, the network or other programs:
+//! exactly eleven commands, ten about lighting and one that ends the
+//! application, and no other way to reach the device, the file system, the
+//! network or other programs:
 //!
 //! - The commands are declared in `build.rs`, and the single capability in
 //!   `capabilities/main.json` allows them for the main window and allows
@@ -17,9 +18,10 @@
 //!   [`is_app_url`], and the content security policy in `tauri.conf.json`
 //!   allows scripts and styles from those pages only.
 //!
-//! Closing the window hides it, and the application keeps running behind
-//! its icon in the system tray, see [`tray`]. The lighting goes back to the
-//! device when the application quits.
+//! Closing the window hides it where it can be brought back, and the
+//! application keeps running behind its icon in the system tray, see
+//! [`tray`]. The lighting goes back to the device when the application
+//! quits.
 //!
 //! The application runs once per user, see [`instance`]. Starting it again
 //! brings the window of the running application back and opens no device.
@@ -100,6 +102,7 @@ fn main() -> ExitCode {
             commands::save_profile,
             commands::show_profile,
             commands::delete_profile,
+            commands::quit,
         ])
         .setup(|app| {
             WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
@@ -108,13 +111,17 @@ fn main() -> ExitCode {
                 .min_inner_size(640.0, 480.0)
                 .on_navigation(is_app_url)
                 .build()?;
-            tray::install(app);
-            if let Some(instance) = instance {
+            let second_start_returns = instance.is_some_and(|instance| {
                 let handle = app.handle().clone();
-                if let Err(error) = instance.watch(move || tray::show_window(&handle)) {
-                    eprintln!("chrylux: a second start cannot bring the window back: {error}");
+                match instance.watch(move || tray::show_window(&handle)) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        eprintln!("chrylux: a second start cannot bring the window back: {error}");
+                        false
+                    }
                 }
-            }
+            });
+            tray::install(app, second_start_returns);
             Ok(())
         })
         .build(tauri::generate_context!());

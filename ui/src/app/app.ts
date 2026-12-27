@@ -356,6 +356,14 @@ export class App {
     }
   }
 
+  /**
+   * Ends the application. It does not wait for what is being sent: the
+   * core finishes the command that runs and hands the lighting back.
+   */
+  protected quit(): void {
+    this.lighting.quit().catch((reason: unknown) => this.fail(reason));
+  }
+
   protected dismissError(): void {
     this.error.set(null);
   }
