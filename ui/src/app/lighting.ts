@@ -39,7 +39,7 @@ export interface DeviceState {
   readonly brightness: number | null;
 }
 
-/** An open device: what it can do and the state it is in. */
+/** An open device: what it can do, the state it is in and what it shows. */
 export interface Device {
   readonly name: string;
   readonly brightness: BrightnessRange | null;
@@ -49,6 +49,11 @@ export interface Device {
   readonly minPeriodMs: number;
   readonly maxPeriodMs: number;
   readonly state: DeviceState;
+  /**
+   * What the device shows of the application. The core keeps what was
+   * chosen for a device and shows it again when the device is opened.
+   */
+  readonly shown: ShownLighting;
 }
 
 /** An effect with its settings, as the application core expects it. */
@@ -63,6 +68,17 @@ export interface KeyColor {
   readonly zone: number;
   /** As `#rrggbb`. */
   readonly color: string;
+}
+
+/** The lighting a device shows for the application. */
+export interface ShownLighting {
+  /** The effect of each cluster that has one. */
+  readonly effects: readonly { readonly cluster: number; readonly effect: Effect }[];
+  /**
+   * The colors of single keys. With colors, the cluster of the keys has a
+   * dark effect below them.
+   */
+  readonly keyColors: readonly KeyColor[];
 }
 
 /** What showing an effect did besides the effect itself. */
@@ -102,7 +118,7 @@ export class Lighting {
     return invoke<DeviceEntry[]>('scan_devices');
   }
 
-  /** Opens a device of the last scan. */
+  /** Opens a device of the last scan. It shows what was chosen for it last. */
   open(id: number): Promise<Device> {
     return invoke<Device>('open_device', { id });
   }

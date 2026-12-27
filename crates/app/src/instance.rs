@@ -18,7 +18,8 @@
 //! to it can put links in the place of the two files. On Windows it is in
 //! the local application data of the user. On Linux it is in the run time
 //! directory of the user, it is created without access for others, and it
-//! is refused if others have access to it. Without such a directory the
+//! is refused if others have access to it, see
+//! [`chrylux_store::private_directory`]. Without such a directory the
 //! application starts all the same and says that it cannot tell whether it
 //! is already running.
 
@@ -29,9 +30,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-/// The directory of the application below the base directory of the user.
-/// It has the name of the identifier in `tauri.conf.json`.
-const DIRECTORY: &str = "io.github.houbahop.chrylux";
+use chrylux_store::{DIRECTORY, private_directory};
+
 const LOCK_FILE: &str = "instance.lock";
 const REQUEST_FILE: &str = "instance.show";
 
@@ -81,42 +81,6 @@ fn directory_from(windows: bool, variable: impl Fn(&str) -> Option<PathBuf>) -> 
         .map(|base| base.join(DIRECTORY))
 }
 
-/// Creates `directory`, if it is missing, without access for other users.
-fn create_private(directory: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(directory)
-}
-
-/// Refuses a directory that other users have access to, or that is a link.
-///
-/// A directory that passes and that this user can write to is the user's
-/// own: nobody else could have created it with these rights and left it
-/// usable. On Windows the rights come from the directory above, which is
-/// the user's.
-fn check_private(directory: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let metadata = fs::symlink_metadata(directory)?;
-        let private = metadata.file_type().is_dir() && metadata.permissions().mode() & 0o077 == 0;
-        if !private {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the directory is open to other users",
-            ));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = directory;
-    Ok(())
-}
-
 /// Leaves the request for the running application.
 ///
 /// The file is only ever created, never opened if it exists, so a link in
@@ -142,8 +106,7 @@ enum Claim {
 
 /// Takes the lock in `directory`, or leaves a request for its holder.
 fn claim(directory: &Path) -> io::Result<Claim> {
-    create_private(directory)?;
-    check_private(directory)?;
+    private_directory(directory)?;
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -255,7 +218,7 @@ mod tests {
     #[test]
     fn request_for_an_ended_application_is_dropped() {
         let directory = TestDirectory::new("leftover");
-        create_private(&directory.0).unwrap();
+        private_directory(&directory.0).unwrap();
         File::create(directory.0.join(REQUEST_FILE)).unwrap();
 
         let running = first(&directory);

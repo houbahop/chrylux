@@ -23,6 +23,10 @@
 //!
 //! The application runs once per user, see [`instance`]. Starting it again
 //! brings the window of the running application back and opens no device.
+//!
+//! What the user chose for a device is kept in a file of the user and shown
+//! again when the device is opened, see [`kept`]. The user interface has no
+//! command for that file: its content follows from the lighting commands.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![cfg_attr(
@@ -38,6 +42,7 @@
 mod commands;
 mod dto;
 mod instance;
+mod kept;
 mod tray;
 
 use std::process::ExitCode;

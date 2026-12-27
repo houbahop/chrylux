@@ -14,6 +14,26 @@ export interface ClusterSettings {
   readonly periodMs: number;
 }
 
+/**
+ * The settings that show `effect` as chosen. What the effect does not have
+ * is taken from `rest`.
+ */
+export function settingsOf(
+  effect: Effect,
+  rest: Pick<ClusterSettings, 'color' | 'periodMs'>,
+): ClusterSettings {
+  switch (effect.kind) {
+    case 'off':
+      return { ...rest, kind: 'off' };
+    case 'static':
+      return { ...rest, kind: 'static', color: effect.color };
+    case 'breathe':
+      return { kind: 'breathe', color: effect.color, periodMs: effect.periodMs };
+    case 'cycle':
+      return { ...rest, kind: 'cycle', periodMs: effect.periodMs };
+  }
+}
+
 /** The effect that `settings` describe, or `null` if none is chosen. */
 export function effectOf(settings: ClusterSettings): Effect | null {
   switch (settings.kind) {

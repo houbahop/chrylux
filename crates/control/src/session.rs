@@ -91,9 +91,14 @@ pub struct State {
     pub brightness: Option<u16>,
 }
 
-/// What a device was asked to show and confirmed, kept to show it again.
-#[derive(Debug, Clone, Default, PartialEq)]
-struct Lighting {
+/// Lighting of a device: the effect of each cluster, and the colors of
+/// single keys.
+///
+/// A session keeps what its device was asked to show and confirmed, see
+/// [`Session::lighting`], and shows lighting that was kept elsewhere, see
+/// [`Session::show_lighting`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lighting {
     /// The effect of each cluster, by the index of the cluster.
     effects: BTreeMap<u8, Effect>,
     /// The colors of single keys, by zone. Empty while the keys show an
@@ -102,7 +107,31 @@ struct Lighting {
 }
 
 impl Lighting {
-    fn is_empty(&self) -> bool {
+    /// Lighting from the effect of each cluster, by the index of the
+    /// cluster, and the color of single keys, by zone.
+    ///
+    /// Nothing is checked here. Whether a device has the clusters, effects
+    /// and zones is checked where the lighting is shown.
+    pub const fn new(effects: BTreeMap<u8, Effect>, key_colors: BTreeMap<u8, Rgb>) -> Self {
+        Self {
+            effects,
+            key_colors,
+        }
+    }
+
+    /// The effect of each cluster, by the index of the cluster.
+    pub const fn effects(&self) -> &BTreeMap<u8, Effect> {
+        &self.effects
+    }
+
+    /// The colors of single keys, by zone. Keys with colors show them on
+    /// top of the dark effect that their cluster has then.
+    pub const fn key_colors(&self) -> &BTreeMap<u8, Rgb> {
+        &self.key_colors
+    }
+
+    /// Whether there is neither an effect nor a key color.
+    pub fn is_empty(&self) -> bool {
         self.effects.is_empty() && self.key_colors.is_empty()
     }
 }
@@ -345,6 +374,63 @@ impl<T: Transport> Session<T> {
         Ok(Shown { took_control })
     }
 
+    /// Shows `wanted`, as [`Session::show_effect`] and
+    /// [`Session::show_key_colors`] do for its parts one after the other.
+    /// Returns whether the device shows all of it afterwards. It does not
+    /// if it took the lighting back in between.
+    ///
+    /// The lighting can come from a file, so all of it is checked against
+    /// what the device reported before anything is sent: if the device
+    /// lacks one cluster, effect or zone of it, nothing of it is shown.
+    pub fn show_lighting(&mut self, wanted: &Lighting) -> Result<bool, ControlError> {
+        self.check(wanted)?;
+        if wanted.is_empty() {
+            return Ok(true);
+        }
+        self.replay(wanted)
+    }
+
+    /// Whether the device has every cluster, effect and zone of `wanted`.
+    /// Nothing is sent.
+    fn check(&self, wanted: &Lighting) -> Result<(), ControlError> {
+        for (index, effect) in &wanted.effects {
+            let cluster = self
+                .capabilities
+                .clusters
+                .iter()
+                .find(|cluster| cluster.index() == *index)
+                .ok_or(ControlError::UnknownCluster(*index))?;
+            effects::check_effect(cluster, *effect)?;
+        }
+        if wanted.key_colors.is_empty() {
+            return Ok(());
+        }
+        let Some(zones) = &self.capabilities.key_zones else {
+            return Err(ControlError::NoKeyColors);
+        };
+        match wanted
+            .key_colors
+            .keys()
+            .find(|zone| !zones.contains(**zone))
+        {
+            Some(zone) => Err(LightingError::UnknownZone(*zone).into()),
+            None => Ok(()),
+        }
+    }
+
+    /// What the device was asked to show and confirmed since the host took
+    /// control. It is kept to be shown again when the device takes the
+    /// lighting back, and it is empty while the device shows its own.
+    pub const fn lighting(&self) -> &Lighting {
+        &self.lighting
+    }
+
+    /// The name the device reported, if it reported one. A device without
+    /// one cannot be told from another device.
+    pub fn reported_name(&self) -> Option<&str> {
+        self.reported_name.as_deref()
+    }
+
     /// Whether another device answered in place of the one the session
     /// was opened with. Every request of the session fails from then on,
     /// and nothing is sent.
@@ -513,6 +599,8 @@ impl<T: Transport> Session<T> {
     /// fails or stays unfinished, all of it stays to be shown again.
     fn show_again(&mut self) -> Result<(), ControlError> {
         let wanted = self.lighting.clone();
+        // What the keys showed before says nothing about now.
+        self.key_colors_shown = false;
         let complete = self.replay(&wanted);
         if self.gone {
             return complete.map(|_| ());
@@ -531,8 +619,6 @@ impl<T: Transport> Session<T> {
     /// to take control once more after the first request: the device took
     /// the lighting back in between, and what was sent before is gone.
     fn replay(&mut self, wanted: &Lighting) -> Result<bool, ControlError> {
-        // What the keys showed before says nothing about now.
-        self.key_colors_shown = false;
         let mut complete = true;
         let mut first = true;
         for (cluster, effect) in &wanted.effects {
@@ -1699,6 +1785,98 @@ mod tests {
     }
 
     #[test]
+    fn kept_lighting_with_key_colors_is_shown_and_kept_again() {
+        let red = Rgb::new(0xFF, 0, 0);
+        let blue = Rgb::new(0, 0, 0xFF);
+        let black = Effect::Static { color: Rgb::BLACK };
+        let wanted = Lighting::new(
+            BTreeMap::from([(0, black)]),
+            BTreeMap::from([(1, red), (2, blue)]),
+        );
+
+        let mut transport = MockTransport::new();
+        queue_open_with_keys(&mut transport);
+        queue_first_key_colors(&mut transport);
+
+        let mut session = open(&mut transport);
+        assert!(session.lighting().is_empty());
+        assert_eq!(session.show_lighting(&wanted), Ok(true));
+        assert_eq!(session.lighting(), &wanted);
+        assert!(session.wants_attention());
+        std::mem::forget(session);
+
+        let both = [KEY_RED.as_slice(), &KEY_BLUE.repeat(3)].concat();
+        assert_eq!(
+            writes(&transport),
+            vec![
+                long(EFFECTS, CONTROL, &TAKEN),
+                dark(),
+                long(KEYS, 1, &both),
+                long(KEYS, 7, &[0; 5]),
+            ]
+        );
+    }
+
+    #[test]
+    fn kept_lighting_that_does_not_fit_the_device_is_not_shown_in_part() {
+        let red = Rgb::new(0xFF, 0, 0);
+        let fits = BTreeMap::from([(0, RED)]);
+        let colors = |zone: u8| BTreeMap::from([(zone, red)]);
+
+        let mut transport = MockTransport::new();
+        queue_open_with_keys(&mut transport);
+        let mut session = open(&mut transport);
+        let count = asked(&session);
+
+        // A cluster, an effect and a zone the device does not have, each
+        // next to something that it has.
+        let cluster = Lighting::new(BTreeMap::from([(0, RED), (5, RED)]), BTreeMap::new());
+        assert_eq!(
+            session.show_lighting(&cluster),
+            Err(ControlError::UnknownCluster(5))
+        );
+        let breathe = Effect::Breathe {
+            color: red,
+            period_ms: 5_000,
+        };
+        let effect = Lighting::new(BTreeMap::from([(0, breathe)]), colors(1));
+        assert!(matches!(
+            session.show_lighting(&effect),
+            Err(ControlError::Lighting(_))
+        ));
+        let period = Lighting::new(
+            BTreeMap::from([(0, Effect::Cycle { period_ms: 1 })]),
+            BTreeMap::new(),
+        );
+        assert!(matches!(
+            session.show_lighting(&period),
+            Err(ControlError::Lighting(_))
+        ));
+        let zone = Lighting::new(fits.clone(), colors(9));
+        assert_eq!(
+            session.show_lighting(&zone),
+            Err(LightingError::UnknownZone(9).into())
+        );
+        assert_eq!(session.show_lighting(&Lighting::default()), Ok(true));
+
+        assert_eq!(asked(&session), count);
+        assert!(session.lighting().is_empty());
+        std::mem::forget(session);
+
+        // And key colors on a device that has none.
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        let mut session = open(&mut transport);
+        let count = asked(&session);
+        assert_eq!(
+            session.show_lighting(&Lighting::new(fits, colors(1))),
+            Err(ControlError::NoKeyColors)
+        );
+        assert_eq!(asked(&session), count);
+        std::mem::forget(session);
+    }
+
+    #[test]
     fn key_colors_that_were_made_dark_are_not_shown_again() {
         let red = Rgb::new(0xFF, 0, 0);
         let blue = Rgb::new(0, 0, 0xFF);
@@ -1807,6 +1985,57 @@ mod tests {
             SET_EFFECT,
             &[cluster, 1, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01],
         )
+    }
+
+    #[test]
+    fn kept_lighting_is_shown_on_every_cluster_it_names() {
+        let wanted = Lighting::new(BTreeMap::from([(0, RED), (1, RED)]), BTreeMap::new());
+
+        let mut transport = MockTransport::new();
+        queue_open_with_logo(&mut transport);
+        queue_first_effect(&mut transport);
+        transport.queue_report(long(EFFECTS, CONTROL, &HOST_HAS_IT));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+
+        let mut session = open(&mut transport);
+        assert_eq!(session.show_lighting(&wanted), Ok(true));
+        assert_eq!(session.lighting(), &wanted);
+        assert_eq!(session.reported_name(), Some("Kb"));
+        std::mem::forget(session);
+
+        assert_eq!(
+            writes(&transport),
+            vec![
+                long(EFFECTS, CONTROL, &TAKEN),
+                static_red_on(0),
+                static_red_on(1),
+            ]
+        );
+    }
+
+    #[test]
+    fn kept_lighting_the_device_took_back_in_between_counts_as_shown_in_part() {
+        let wanted = Lighting::new(BTreeMap::from([(0, RED), (1, RED)]), BTreeMap::new());
+
+        let mut transport = MockTransport::new();
+        queue_open_with_logo(&mut transport);
+        queue_first_effect(&mut transport);
+        // The device has the lighting again before the second effect.
+        transport.queue_report(long(EFFECTS, CONTROL, &DEVICE_HAS_IT));
+        transport.queue_report(long(EFFECTS, CONTROL, &DEVICE_HAS_IT));
+        transport.queue_report(long(EFFECTS, CONTROL, &TAKEN));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+
+        let mut session = open(&mut transport);
+        assert_eq!(session.show_lighting(&wanted), Ok(false));
+        // Only the second effect is on the device.
+        assert_eq!(
+            session.lighting(),
+            &Lighting::new(BTreeMap::from([(1, RED)]), BTreeMap::new())
+        );
+        std::mem::forget(session);
     }
 
     #[test]
