@@ -206,7 +206,7 @@ mod tests {
     #[test]
     fn file_that_is_not_understood_counts_as_nothing_kept() {
         let directory = TestDirectory::new("unreadable");
-        std::fs::create_dir_all(&directory.0).unwrap();
+        chrylux_store::private_directory(&directory.0).unwrap();
         std::fs::write(directory.file().path(), b"{}").unwrap();
         let now = Instant::now();
 

@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::directory::{private_directory, settings_directory};
+use crate::directory::{check_private, private_directory, settings_directory};
 use crate::format::{FormatError, MAX_FILE_BYTES, SavedLighting};
 
 const FILE: &str = "lighting.json";
@@ -40,11 +40,21 @@ impl LightingFile {
         self.directory.join(FILE)
     }
 
-    /// Reads the file. A file that is missing is nothing kept.
+    /// Reads the file. A file that is missing is nothing kept, and nothing
+    /// is created.
     ///
-    /// The file is not read through a link, not if it is something else
-    /// than a regular file, and not beyond [`MAX_FILE_BYTES`].
+    /// The file is not read from a directory that
+    /// [`crate::private_directory`] refuses, not through a link, not if it
+    /// is something else than a regular file, and not beyond
+    /// [`MAX_FILE_BYTES`].
     pub fn load(&self) -> Result<SavedLighting, LoadError> {
+        match check_private(&self.directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(SavedLighting::default());
+            }
+            Err(error) => return Err(LoadError::Io(error)),
+        }
         let path = self.path();
         // Of the entry itself, not of what a link there points to.
         let metadata = match fs::symlink_metadata(&path) {
@@ -63,10 +73,7 @@ impl LightingFile {
         }
         // Something else can be there since it was looked at, and a file
         // can have grown.
-        let file = File::open(&path).map_err(LoadError::Io)?;
-        if !file.metadata().map_err(LoadError::Io)?.is_file() {
-            return Err(LoadError::NotAFile);
-        }
+        let file = open_regular(&path)?;
         let mut bytes = Vec::new();
         file.take(limit.saturating_add(1))
             .read_to_end(&mut bytes)
@@ -100,6 +107,41 @@ impl LightingFile {
     }
 }
 
+/// Opens the regular file `path` for reading. A link there is not
+/// followed, and neither it nor anything else that is not a regular file
+/// is opened for more than a look at what it is.
+fn open_regular(path: &Path) -> Result<File, LoadError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Without waiting for the other end of a pipe that is there.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        /// Opens a link itself and not what it points to.
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(LoadError::NotAFile);
+        }
+        Err(error) => return Err(LoadError::Io(error)),
+    };
+    // Of what was opened, whatever has the name by now.
+    if file.metadata().map_err(LoadError::Io)?.is_file() {
+        Ok(file)
+    } else {
+        Err(LoadError::NotAFile)
+    }
+}
+
 /// Creates the file `path`, for the user alone, with `bytes` in it. Fails
 /// if something is there already.
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -119,7 +161,8 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LoadError {
-    /// The operating system refused.
+    /// The operating system refused, or the directory of the file is a
+    /// link or open to other users.
     Io(io::Error),
     /// A link, a directory or something else is in the place of the file.
     NotAFile,
@@ -239,6 +282,90 @@ mod tests {
 
         assert_eq!(file.load().unwrap(), SavedLighting::default());
         file.save(&one_device()).unwrap();
+        assert_eq!(file.load().unwrap(), one_device());
+    }
+
+    #[test]
+    fn regular_file_is_opened_and_a_directory_is_not() {
+        let directory = TestDirectory::new("regular");
+        private_directory(&directory.0).unwrap();
+        let path = directory.0.join("file");
+        fs::write(&path, b"content").unwrap();
+
+        let mut read = String::new();
+        open_regular(&path)
+            .unwrap()
+            .read_to_string(&mut read)
+            .unwrap();
+        assert_eq!(read, "content");
+        assert!(open_regular(&directory.0).is_err());
+        assert!(matches!(
+            open_regular(&directory.0.join("missing")),
+            Err(LoadError::Io(error)) if error.kind() == io::ErrorKind::NotFound
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_is_not_followed_when_the_file_is_opened() {
+        let directory = TestDirectory::new("nofollow");
+        private_directory(&directory.0).unwrap();
+        let target = directory.0.join("target");
+        fs::write(&target, b"content").unwrap();
+        let link = directory.0.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(matches!(open_regular(&link), Err(LoadError::NotAFile)));
+        assert!(matches!(
+            open_regular(&directory.0),
+            Err(LoadError::NotAFile)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_in_a_directory_that_is_not_private_is_not_read() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let directory = TestDirectory::new("shared");
+        let file = file(&directory);
+        file.save(&one_device()).unwrap();
+        assert_eq!(file.load().unwrap(), one_device());
+
+        // Through a link to the directory.
+        let link = directory.0.join("link");
+        symlink(directory.0.join("settings"), &link).unwrap();
+        let through = LightingFile::in_directory(link);
+        assert!(matches!(
+            through.load(),
+            Err(LoadError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+
+        // And once others have access to the directory.
+        let settings = directory.0.join("settings");
+        fs::set_permissions(&settings, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            file.load(),
+            Err(LoadError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_in_the_place_of_the_directory_is_neither_read_nor_written_through() {
+        use crate::directory::tests::junction;
+        let directory = TestDirectory::new("junction-file");
+        let file = file(&directory);
+        file.save(&one_device()).unwrap();
+
+        let link = directory.0.join("link");
+        junction(&link, &directory.0.join("settings"));
+        let through = LightingFile::in_directory(link);
+        assert!(matches!(
+            through.load(),
+            Err(LoadError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        let error = through.save(&SavedLighting::default()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(file.load().unwrap(), one_device());
     }
 

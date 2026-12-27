@@ -16,10 +16,13 @@ pub const DIRECTORY: &str = "io.github.houbahop.chrylux";
 /// link.
 ///
 /// Whoever can write to a directory can put links in the place of its
-/// files. A directory that passes and that this user can write to is the
-/// user's own: nobody else could have created it with these rights and
-/// left it usable. On Windows the rights come from the directory above,
-/// which is the user's.
+/// files, and a link in the place of the directory leads everything that
+/// is written there to another place. A directory that passes and that
+/// this user can write to is the user's own: nobody else could have
+/// created it with these rights and left it usable. On Windows the rights
+/// come from the directory above, which is the user's, and a link is every
+/// directory that the file system resolves to something else, a junction
+/// included.
 pub fn private_directory(directory: &Path) -> io::Result<()> {
     create_private(directory)?;
     check_private(directory)
@@ -36,22 +39,39 @@ fn create_private(directory: &Path) -> io::Result<()> {
     builder.create(directory)
 }
 
-fn check_private(directory: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let metadata = fs::symlink_metadata(directory)?;
-        let private = metadata.file_type().is_dir() && metadata.permissions().mode() & 0o077 == 0;
-        if !private {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "the directory is open to other users",
-            ));
-        }
+/// Refuses `directory` as [`private_directory`] does, without creating
+/// it. A directory that is missing is an error of the kind "not found".
+pub(crate) fn check_private(directory: &Path) -> io::Result<()> {
+    // Of the entry itself, not of what a link there points to.
+    let metadata = fs::symlink_metadata(directory)?;
+    if is_private(&metadata) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the directory is a link or open to other users",
+        ))
     }
-    #[cfg(not(unix))]
-    let _ = directory;
-    Ok(())
+}
+
+#[cfg(unix)]
+fn is_private(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.file_type().is_dir() && metadata.permissions().mode() & 0o077 == 0
+}
+
+#[cfg(windows)]
+fn is_private(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    /// Set for everything the file system resolves to something else:
+    /// links, junctions and mount points.
+    const REPARSE_POINT: u32 = 0x400;
+    metadata.file_type().is_dir() && metadata.file_attributes() & REPARSE_POINT == 0
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_private(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_dir()
 }
 
 /// The directory for what the application keeps for the user from one run
@@ -98,6 +118,49 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// Makes `link` a junction to the directory `target`, which needs no
+    /// right that a user lacks.
+    #[cfg(windows)]
+    pub(crate) fn junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_in_the_place_of_the_directory_is_refused() {
+        let directory = TestDirectory::new("junction");
+        let target = directory.0.join("target");
+        private_directory(&target).unwrap();
+        let link = directory.0.join("link");
+        junction(&link, &target);
+        assert!(link.is_dir());
+
+        let error = private_directory(&link).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let error = check_private(&link).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn checking_does_not_create_the_directory() {
+        let directory = TestDirectory::new("checked");
+        let error = check_private(&directory.0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!directory.0.exists());
+
+        // A file in the place of the directory is not one.
+        fs::write(&directory.0, b"").unwrap();
+        let error = check_private(&directory.0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        fs::remove_file(&directory.0).unwrap();
     }
 
     fn absolute(name: &str) -> PathBuf {

@@ -11,7 +11,8 @@
 //! user can write to it:
 //!
 //! - It is read only if it is a regular file of at most
-//!   [`MAX_FILE_BYTES`], and never through a link.
+//!   [`MAX_FILE_BYTES`], never through a link, and only from a directory
+//!   that passes the rule below.
 //! - Its content has to be exactly what [`SavedLighting::to_json`] writes:
 //!   a field that is unknown, missing or of another type makes the whole
 //!   file count as unreadable, and so do more entries than the limits
@@ -20,8 +21,9 @@
 //!   clusters, effects and zones is checked where the lighting is shown,
 //!   as for every other lighting command.
 //!
-//! The directory of the file has to belong to the user alone, see
-//! [`private_directory`].
+//! The directory of the file has to belong to the user alone and must not
+//! be a link, see [`private_directory`]. That is checked before the file
+//! is read and before it is written.
 
 #![cfg_attr(
     not(test),

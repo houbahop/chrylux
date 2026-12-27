@@ -344,6 +344,7 @@ version = "0.1.0"
 dependencies = [
  "chrylux-control",
  "chrylux-lighting",
+ "libc",
  "serde",
  "serde_json",
 ]

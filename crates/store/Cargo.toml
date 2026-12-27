@@ -15,5 +15,10 @@ chrylux-lighting.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 
+# For the flags that open a file without following a link. No function of
+# it is called.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true
