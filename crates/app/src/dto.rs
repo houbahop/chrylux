@@ -107,7 +107,7 @@ impl From<&Cluster> for ClusterView {
 }
 
 /// What changes while a device is open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateView {
     /// Whether the application is in control of the lighting.
@@ -117,14 +117,33 @@ pub struct StateView {
     pub suspended: bool,
     /// The brightness, if the device has one.
     pub brightness: Option<u16>,
+    /// The name of the profile that the device shows, if it shows one.
+    pub active_profile: Option<String>,
+    /// The name of the profile that was shown or saved last, if the
+    /// device shows other lighting by now and no profile at all.
+    pub changed_profile: Option<String>,
 }
 
-impl From<State> for StateView {
-    fn from(state: State) -> Self {
+/// The profiles of a device that the user interface marks. The names are
+/// the ones the user interface knows already, and nothing else of a
+/// profile leaves the core.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileMarks {
+    /// The profile that the device shows.
+    pub active: Option<String>,
+    /// The profile that was shown or saved last and is no longer shown.
+    pub changed: Option<String>,
+}
+
+impl StateView {
+    /// The view of the state of a device and of the marks of its profiles.
+    pub fn new(state: State, marks: ProfileMarks) -> Self {
         Self {
             host_in_control: state.host_in_control,
             suspended: state.suspended,
             brightness: state.brightness,
+            active_profile: marks.active,
+            changed_profile: marks.changed,
         }
     }
 }
@@ -306,7 +325,7 @@ impl DeviceView {
     /// the lighting it shows and the names of its profiles.
     pub fn new(
         capabilities: &Capabilities,
-        state: State,
+        state: StateView,
         shown: &Lighting,
         profiles: Option<Vec<String>>,
     ) -> Self {
@@ -328,7 +347,7 @@ impl DeviceView {
                 .unwrap_or_default(),
             min_period_ms: MIN_PERIOD_MS,
             max_period_ms: MAX_PERIOD_MS,
-            state: state.into(),
+            state,
             shown: shown.into(),
             profiles,
         }
@@ -758,14 +777,28 @@ mod tests {
 
     #[test]
     fn views_use_the_names_the_user_interface_expects() {
-        let state = StateView {
+        let state = State {
             host_in_control: true,
             suspended: false,
             brightness: Some(40),
         };
         assert_eq!(
-            serde_json::to_string(&state).unwrap(),
-            r#"{"hostInControl":true,"suspended":false,"brightness":40}"#
+            serde_json::to_string(&StateView::new(state, ProfileMarks::default())).unwrap(),
+            concat!(
+                r#"{"hostInControl":true,"suspended":false,"brightness":40,"#,
+                r#""activeProfile":null,"changedProfile":null}"#,
+            )
+        );
+        let marks = ProfileMarks {
+            active: Some("Work".to_owned()),
+            changed: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&StateView::new(state, marks)).unwrap(),
+            concat!(
+                r#"{"hostInControl":true,"suspended":false,"brightness":40,"#,
+                r#""activeProfile":"Work","changedProfile":null}"#,
+            )
         );
         let shown = ShownView::from(Shown { took_control: true });
         assert_eq!(

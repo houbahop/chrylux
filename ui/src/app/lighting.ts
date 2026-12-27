@@ -37,6 +37,16 @@ export interface DeviceState {
    */
   readonly suspended: boolean;
   readonly brightness: number | null;
+  /**
+   * The name of the profile that the device shows, if it shows one:
+   * showing that profile would change nothing.
+   */
+  readonly activeProfile: string | null;
+  /**
+   * The name of the profile that was shown or saved last, if the device
+   * shows other lighting by now and no profile at all.
+   */
+  readonly changedProfile: string | null;
 }
 
 /** An open device: what it can do, the state it is in and what it shows. */

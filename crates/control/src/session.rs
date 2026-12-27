@@ -492,6 +492,33 @@ impl<T: Transport> Session<T> {
         &self.lighting
     }
 
+    /// Whether the device shows all of `wanted`, so that showing it with
+    /// [`Session::show_lighting`] would change nothing.
+    ///
+    /// That is less than being the same as [`Session::lighting`]: a
+    /// cluster that `wanted` does not name can show anything. The keys
+    /// count as named with an effect for their cluster or with colors,
+    /// and their colors have to be the same then, none included.
+    ///
+    /// Nothing is asked of the device: this is about what it confirmed.
+    /// Lighting that is empty is never shown, and nothing is while a part
+    /// of the lighting still waits to be shown again.
+    pub fn shows(&self, wanted: &Lighting) -> bool {
+        if wanted.is_empty() || self.incomplete {
+            return false;
+        }
+        let effects_shown = wanted
+            .effects
+            .iter()
+            .all(|(cluster, effect)| self.lighting.effects.get(cluster) == Some(effect));
+        let keys_named = !wanted.key_colors.is_empty()
+            || wanted
+                .effects
+                .keys()
+                .any(|cluster| is_primary(&self.capabilities.clusters, *cluster));
+        effects_shown && (!keys_named || wanted.key_colors == self.lighting.key_colors)
+    }
+
     /// The name the device reported, if it reported one. A device without
     /// one cannot be told from another device.
     pub fn reported_name(&self) -> Option<&str> {
@@ -2228,6 +2255,66 @@ mod tests {
                 static_red_on(1),
             ]
         );
+    }
+
+    #[test]
+    fn device_shows_lighting_that_names_a_part_of_what_it_shows() {
+        let blue = Effect::Static {
+            color: Rgb::new(0, 0, 0xFF),
+        };
+        let wanted = Lighting::new(BTreeMap::from([(0, RED), (1, RED)]), BTreeMap::new());
+
+        let mut transport = MockTransport::new();
+        queue_open_with_logo(&mut transport);
+        queue_first_effect(&mut transport);
+        transport.queue_report(long(EFFECTS, CONTROL, &HOST_HAS_IT));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+
+        let mut session = open(&mut transport);
+        // A device that shows its own lighting shows nothing of the host.
+        assert!(!session.shows(&wanted));
+        assert_eq!(session.show_lighting(&wanted), Ok(true));
+        let before = asked(&session);
+
+        assert!(session.shows(&wanted));
+        for cluster in [0, 1] {
+            let alone = Lighting::new(BTreeMap::from([(cluster, RED)]), BTreeMap::new());
+            assert!(session.shows(&alone));
+            let other = Lighting::new(BTreeMap::from([(cluster, blue)]), BTreeMap::new());
+            assert!(!session.shows(&other));
+        }
+        let unknown = Lighting::new(BTreeMap::from([(0, RED), (2, RED)]), BTreeMap::new());
+        assert!(!session.shows(&unknown));
+        assert!(!session.shows(&Lighting::default()));
+        // Nothing was asked of the device for that.
+        assert_eq!(asked(&session), before);
+        std::mem::forget(session);
+    }
+
+    #[test]
+    fn key_colors_are_part_of_what_the_keys_show() {
+        let red = Rgb::new(0xFF, 0, 0);
+        let blue = Rgb::new(0, 0, 0xFF);
+        let black = Effect::Static { color: Rgb::BLACK };
+        let colors = BTreeMap::from([(1, red), (2, blue)]);
+        let wanted = Lighting::new(BTreeMap::from([(0, black)]), colors.clone());
+
+        let mut transport = MockTransport::new();
+        queue_open_with_keys(&mut transport);
+        queue_first_key_colors(&mut transport);
+
+        let mut session = open(&mut transport);
+        assert_eq!(session.show_lighting(&wanted), Ok(true));
+
+        assert!(session.shows(&wanted));
+        assert!(session.shows(&Lighting::new(BTreeMap::new(), colors)));
+        // One color less is other lighting, and so are dark keys.
+        let fewer = Lighting::new(BTreeMap::new(), BTreeMap::from([(1, red)]));
+        assert!(!session.shows(&fewer));
+        let dark_keys = Lighting::new(BTreeMap::from([(0, black)]), BTreeMap::new());
+        assert!(!session.shows(&dark_keys));
+        std::mem::forget(session);
     }
 
     #[test]

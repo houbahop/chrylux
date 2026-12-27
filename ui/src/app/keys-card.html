@@ -1,0 +1,136 @@
+<section class="flex flex-col gap-4 rounded-2xl border border-ink-700 bg-ink-900 p-5">
+  <div class="flex flex-wrap items-center gap-3">
+    <h2 class="mr-auto text-sm font-semibold tracking-wide text-ink-200 uppercase">Keys</h2>
+    @if (cluster() !== null) {
+      <div
+        class="inline-flex rounded-xl border border-ink-700 bg-ink-950 p-1"
+        role="group"
+        aria-label="What the keys show"
+      >
+        @for (option of sides; track option.side) {
+          <button
+            type="button"
+            class="flex items-center gap-2 rounded-lg px-4 py-1.5 text-sm font-semibold transition-colors"
+            [class.bg-sun-400]="side() === option.side && active() === option.side"
+            [class.text-ink-950]="side() === option.side && active() === option.side"
+            [class.bg-ink-700]="side() === option.side && active() !== option.side"
+            [class.text-ink-50]="side() === option.side && active() !== option.side"
+            [class.text-ink-200]="side() !== option.side"
+            [class.hover:bg-ink-800]="side() !== option.side"
+            [attr.aria-pressed]="side() === option.side"
+            (click)="chosenSide.set(option.side)"
+          >
+            @if (active() === option.side && side() !== option.side) {
+              <span class="h-2 w-2 rounded-full bg-sun-400" aria-hidden="true"></span>
+            }
+            {{ option.label }}
+            @if (active() === option.side) {
+              <span class="sr-only">, shown by the keys</span>
+            }
+          </button>
+        }
+      </div>
+    }
+  </div>
+
+  <p class="text-sm text-ink-400" aria-live="polite">{{ note() }}</p>
+
+  @if (side() === 'effect') {
+    @if (cluster(); as keys) {
+      <app-effect-controls
+        name="Keys"
+        [kinds]="keys.effects"
+        [settings]="settings()"
+        [minPeriodMs]="minPeriodMs()"
+        [maxPeriodMs]="maxPeriodMs()"
+        (settingsChange)="settingsChange.emit($event)"
+      />
+    }
+  } @else {
+    <div class="flex flex-wrap items-center gap-3">
+      <input
+        #picker
+        type="color"
+        class="h-9 w-12 rounded-lg"
+        aria-label="Color for the next key"
+        [value]="paint()"
+        (input)="choosePaint(picker.value)"
+      />
+      <div class="flex flex-wrap gap-2">
+        @for (preset of presets; track preset.color) {
+          <button
+            type="button"
+            class="h-7 w-7 rounded-full border-2 transition-transform hover:scale-110"
+            [class.border-ink-50]="paint() === preset.color"
+            [class.border-ink-600]="paint() !== preset.color"
+            [style.background-color]="preset.color"
+            [attr.aria-label]="preset.name"
+            [attr.title]="preset.name"
+            [attr.aria-pressed]="paint() === preset.color"
+            (click)="choosePaint(preset.color)"
+          ></button>
+        }
+      </div>
+      <button
+        type="button"
+        class="ml-auto rounded-lg border border-ink-700 px-4 py-2 text-sm font-medium hover:bg-ink-700"
+        (click)="paintAll()"
+      >
+        Color all keys
+      </button>
+    </div>
+  }
+
+  <div class="overflow-x-auto rounded-xl border border-ink-700 bg-ink-950 p-3">
+    <div
+      class="relative aspect-[49/15] min-w-[32rem]"
+      role="group"
+      aria-label="Keys"
+      [attr.aria-hidden]="side() === 'effect' ? 'true' : null"
+    >
+      @for (key of keys(); track key.zone) {
+        <button
+          type="button"
+          class="absolute overflow-hidden rounded-md border-2 border-ink-950 text-[0.6rem] leading-none font-medium ring-1 ring-ink-700 outline-offset-0 ring-inset enabled:hover:brightness-125 focus-visible:outline-2 focus-visible:outline-sun-400"
+          [class.text-black]="key.light"
+          [class.text-white]="!key.light"
+          [class.opacity-30]="key.missing"
+          [style.left.%]="key.left"
+          [style.top.%]="key.top"
+          [style.width.%]="key.width"
+          [style.height.%]="key.height"
+          [style.background-color]="key.color"
+          [attr.aria-label]="key.name"
+          [attr.data-zone]="key.zone"
+          [disabled]="!key.paintable"
+          (click)="paintKey(key.zone)"
+        >
+          {{ key.label }}
+        </button>
+      }
+    </div>
+  </div>
+
+  <div class="flex flex-wrap items-center justify-end gap-3">
+    <span class="text-xs text-ink-400">Shape of the keyboard</span>
+    <div
+      class="inline-flex rounded-xl border border-ink-700 bg-ink-950 p-1"
+      role="group"
+      aria-label="Shape of the keyboard"
+    >
+      @for (option of shapes; track option.shape) {
+        <button
+          type="button"
+          class="rounded-lg px-3 py-1 text-xs font-medium transition-colors"
+          [class.bg-ink-700]="shape() === option.shape"
+          [class.text-ink-50]="shape() === option.shape"
+          [class.text-ink-400]="shape() !== option.shape"
+          [attr.aria-pressed]="shape() === option.shape"
+          (click)="chooseShape(option.shape)"
+        >
+          {{ option.label }}
+        </button>
+      }
+    </div>
+  </div>
+</section>

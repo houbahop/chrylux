@@ -122,7 +122,7 @@ fn main() -> ExitCode {
             let page = page(app.state::<tray::Tray>().on_close(), second_start_returns);
             WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App(page.into()))
                 .title("Chrylux")
-                .inner_size(960.0, 680.0)
+                .inner_size(1180.0, 720.0)
                 .min_inner_size(640.0, 480.0)
                 .on_navigation(is_app_url)
                 .build()?;

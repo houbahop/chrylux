@@ -35,7 +35,7 @@ use tauri::async_runtime::Receiver;
 
 use crate::dto::{
     AboutView, CommandError, DeviceEntry, DeviceView, EffectSettings, KeyColorInput, LightingView,
-    ProfileShownView, ShownView, StateView, key_colors,
+    ProfileMarks, ProfileShownView, ShownView, StateView, key_colors,
 };
 use crate::kept::Kept;
 
@@ -51,6 +51,10 @@ const ATTEND_EVERY: Duration = Duration::from_millis(250);
 struct Core {
     controller: Controller,
     kept: Kept,
+    /// The name of the profile of the open device that was shown or saved
+    /// last, for as long as the device shows lighting of the host. It is
+    /// not kept for the next start.
+    last_profile: Option<String>,
 }
 
 /// One piece of work for the worker.
@@ -99,6 +103,7 @@ impl AppState {
                 let mut core = Core {
                     controller: Controller::new(),
                     kept: Kept::load(file),
+                    last_profile: None,
                 };
                 // Leaving the loop drops the work that still waits.
                 while let Some(job) = next_job(&inbox, core.wait(Instant::now())) {
@@ -228,6 +233,60 @@ impl Core {
                 .note(session.reported_name(), session.lighting(), Instant::now());
         }
     }
+
+    /// Reads the state of the open device, and says which of its profiles
+    /// to mark.
+    fn state(&mut self) -> Result<StateView, CommandError> {
+        let session = self.controller.session()?;
+        let state = session.state()?;
+        if session.lighting().is_empty() {
+            // The device shows nothing of the host, so there is no profile
+            // that it showed last and that was changed since.
+            self.last_profile = None;
+        }
+        let marks = profile_marks(session, &self.kept, self.last_profile.as_deref());
+        Ok(StateView::new(state, marks))
+    }
+}
+
+/// Which profiles of the device of `session` to mark. `last` is the name
+/// of the profile that was shown or saved last.
+///
+/// A profile is active if the device shows all of it, see
+/// [`Session::shows`]. More than one profile can be: the one that was
+/// shown or saved last comes first, then one that names everything the
+/// device shows, then the first in the order of the profiles.
+///
+/// Without an active profile, the one that was shown or saved last counts
+/// as changed. Nothing is marked while the device shows no lighting of
+/// the host, and nothing is asked of the device.
+fn profile_marks<T: Transport>(
+    session: &Session<T>,
+    kept: &Kept,
+    last: Option<&str>,
+) -> ProfileMarks {
+    let Some(device) = session.reported_name() else {
+        return ProfileMarks::default();
+    };
+    let shown = session.lighting();
+    if shown.is_empty() {
+        return ProfileMarks::default();
+    }
+    let last = last.filter(|name| kept.profile(device, name).is_some());
+    let names = kept.profiles(device);
+    let is_shown = |name: &&str| {
+        kept.profile(device, name)
+            .is_some_and(|profile| session.shows(profile))
+    };
+    let names = || names.iter().map(String::as_str);
+    let active = last
+        .filter(is_shown)
+        .or_else(|| names().find(|name| kept.profile(device, name) == Some(shown)))
+        .or_else(|| names().find(is_shown));
+    ProfileMarks {
+        active: active.map(str::to_owned),
+        changed: last.filter(|_| active.is_none()).map(str::to_owned),
+    }
 }
 
 /// Waits for the next piece of work. `None` means that the application is
@@ -261,6 +320,7 @@ fn stopped() -> CommandError {
 pub async fn scan_devices(state: State<'_, AppState>) -> Result<Vec<DeviceEntry>, CommandError> {
     state
         .run(|core| {
+            core.last_profile = None;
             let found = core.controller.scan()?;
             Ok(found.into_iter().map(DeviceEntry::from).collect())
         })
@@ -276,6 +336,8 @@ pub async fn scan_devices(state: State<'_, AppState>) -> Result<Vec<DeviceEntry>
 pub async fn open_device(state: State<'_, AppState>, id: u32) -> Result<DeviceView, CommandError> {
     state
         .run(move |core| {
+            // Another device may be open from here on.
+            core.last_profile = None;
             let session = core.controller.open(DeviceId(id))?;
             let kept = session.reported_name().and_then(|name| core.kept.of(name));
             if let Some(lighting) = kept {
@@ -290,10 +352,13 @@ pub async fn open_device(state: State<'_, AppState>, id: u32) -> Result<DeviceVi
                 }
             }
             let current = session.state()?;
+            // What was kept for the device is shown again, so a profile
+            // that it showed when the application ended is active again.
+            let marks = profile_marks(session, &core.kept, None);
             let profiles = session.reported_name().map(|name| core.kept.profiles(name));
             Ok(DeviceView::new(
                 session.capabilities(),
-                current,
+                StateView::new(current, marks),
                 session.lighting(),
                 profiles,
             ))
@@ -301,12 +366,11 @@ pub async fn open_device(state: State<'_, AppState>, id: u32) -> Result<DeviceVi
         .await
 }
 
-/// Reads the state of the open device.
+/// Reads the state of the open device. It says as well which profile of
+/// the device is active, by its name.
 #[tauri::command]
 pub async fn device_state(state: State<'_, AppState>) -> Result<StateView, CommandError> {
-    state
-        .run(|core| Ok(core.controller.session()?.state()?.into()))
-        .await
+    state.run(Core::state).await
 }
 
 /// Reads what the open device reports about its battery and its firmware.
@@ -371,6 +435,7 @@ pub async fn hand_back(state: State<'_, AppState>) -> Result<(), CommandError> {
         .run(|core| {
             core.controller.session()?.hand_back()?;
             core.keep_shown();
+            core.last_profile = None;
             Ok(())
         })
         .await
@@ -397,7 +462,9 @@ pub async fn save_profile(
                 .ok_or_else(CommandError::no_profiles)?;
             core.kept
                 .save_profile(device, &name, session.lighting(), Instant::now())?;
-            Ok(core.kept.profiles(device))
+            let names = core.kept.profiles(device);
+            core.last_profile = Some(name);
+            Ok(names)
         })
         .await
 }
@@ -415,7 +482,12 @@ pub async fn show_profile(
     state
         .run(move |core| {
             let session = core.controller.session()?;
-            show_kept_profile(session, &mut core.kept, &name, Instant::now())
+            let shown = show_kept_profile(session, &mut core.kept, &name, Instant::now())?;
+            // A profile that the device shows in part was not shown.
+            if shown.failure.is_none() {
+                core.last_profile = Some(name);
+            }
+            Ok(shown)
         })
         .await
 }
@@ -474,6 +546,9 @@ pub async fn delete_profile(
                 .reported_name()
                 .ok_or_else(CommandError::no_profiles)?;
             core.kept.delete_profile(device, &name, Instant::now());
+            if core.last_profile.as_deref() == Some(name.as_str()) {
+                core.last_profile = None;
+            }
             Ok(core.kept.profiles(device))
         })
         .await
@@ -611,6 +686,77 @@ mod tests {
         assert_eq!(profile.failure, None);
         assert_eq!(profile.shown, LightingView::from(&on_both(RED)));
         assert_eq!(kept.of("Kb"), Some(&on_both(RED)));
+        std::mem::forget(session);
+    }
+
+    #[test]
+    fn profile_that_the_device_shows_is_marked_as_active() {
+        const BLUE: Rgb = Rgb::new(0, 0, 0xFF);
+        let now = Instant::now();
+        let mut kept = Kept::load(None);
+        kept.save_profile("Kb", "Blue", &lighting(BLUE), now)
+            .unwrap();
+        kept.save_profile("Kb", "Keys", &lighting(RED), now)
+            .unwrap();
+        kept.save_profile("Kb", "Both", &on_both(RED), now).unwrap();
+        let marks = |active: Option<&str>, changed: Option<&str>| ProfileMarks {
+            active: active.map(str::to_owned),
+            changed: changed.map(str::to_owned),
+        };
+
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]));
+        transport.queue_report(reply(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
+        transport.queue_report(reply(EFFECTS, SET_EFFECT, &[]));
+        let mut session = open(&mut transport);
+
+        // The device shows its own lighting, and so no profile.
+        assert_eq!(profile_marks(&session, &kept, None), marks(None, None));
+        assert_eq!(
+            profile_marks(&session, &kept, Some("Keys")),
+            marks(None, None)
+        );
+
+        let shown = show_kept_profile(&mut session, &mut kept, "Both", now).unwrap();
+        assert_eq!(shown.failure, None);
+        // Both clusters are red. That is all of two profiles, and the one
+        // that names both clusters comes first.
+        assert_eq!(
+            profile_marks(&session, &kept, None),
+            marks(Some("Both"), None)
+        );
+        // Unless the other one was shown last.
+        assert_eq!(
+            profile_marks(&session, &kept, Some("Keys")),
+            marks(Some("Keys"), None)
+        );
+        // A profile that is not shown is not the changed one while
+        // another one is active.
+        for last in ["Blue", "Gone"] {
+            assert_eq!(
+                profile_marks(&session, &kept, Some(last)),
+                marks(Some("Both"), None)
+            );
+        }
+
+        // With only a profile that the device does not show, that one is
+        // changed if it was shown last.
+        let mut other = Kept::load(None);
+        other
+            .save_profile("Kb", "Blue", &lighting(BLUE), now)
+            .unwrap();
+        assert_eq!(profile_marks(&session, &other, None), marks(None, None));
+        assert_eq!(
+            profile_marks(&session, &other, Some("Blue")),
+            marks(None, Some("Blue"))
+        );
+        assert_eq!(
+            profile_marks(&session, &other, Some("Gone")),
+            marks(None, None)
+        );
         std::mem::forget(session);
     }
 

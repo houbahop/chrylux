@@ -19,12 +19,19 @@
   --color-sun-400: #ffd23f;
   --color-sun-500: #f5bd1f;
   --font-sans: 'Segoe UI', system-ui, -apple-system, 'Noto Sans', 'Liberation Sans', sans-serif;
+  /* From this width on, the window has two columns. */
+  --breakpoint-wide: 68rem;
 }
 
 @layer base {
   html,
   body {
     height: 100%;
+  }
+
+  html {
+    /* Scroll bars and the controls of the system in their dark form. */
+    color-scheme: dark;
   }
 
   body {

@@ -1,5 +1,8 @@
-<div class="mx-auto flex min-h-full max-w-3xl flex-col gap-5 p-6" [attr.aria-busy]="searching()">
-  <header class="flex flex-wrap items-center gap-4">
+<div
+  class="mx-auto flex min-h-full max-w-[92.5rem] flex-col gap-5 p-6"
+  [attr.aria-busy]="searching()"
+>
+  <header class="flex flex-wrap items-center gap-x-4 gap-y-3">
     <img src="chrylux.svg" alt="" class="h-11 w-11 rounded-xl" />
     <div class="mr-auto">
       <h1 class="text-xl leading-tight font-semibold">Chrylux</h1>
@@ -21,6 +24,35 @@
       </p>
     </div>
 
+    @if (phase() === 'ready' && device() !== null) {
+      <p
+        class="flex max-w-md items-center gap-2 rounded-2xl bg-ink-800 px-3 py-1.5 text-sm text-ink-200"
+        aria-live="polite"
+      >
+        <span
+          class="h-2 w-2 shrink-0 rounded-full"
+          [class.bg-emerald-400]="hostInControl() && !suspended()"
+          [class.bg-ink-600]="!hostInControl() || suspended()"
+          aria-hidden="true"
+        ></span>
+        @if (suspended()) {
+          The device took its lighting back while no key was pressed. The next choice here takes it
+          again.
+        } @else if (hostInControl()) {
+          Chrylux controls the lighting
+        } @else {
+          The device controls its own lighting
+        }
+      </p>
+      <button
+        type="button"
+        class="rounded-lg border border-ink-700 bg-ink-900 px-4 py-2 text-sm font-medium hover:bg-ink-700 disabled:opacity-40"
+        [disabled]="!hostInControl()"
+        (click)="handBack()"
+      >
+        Hand back to the device
+      </button>
+    }
     @if (devices().length > 1) {
       <select
         #chooser
@@ -67,7 +99,7 @@
     @case ('scanning') {
       <div
         role="status"
-        class="flex items-center justify-center gap-3 rounded-2xl border border-ink-700 bg-ink-900 p-8 text-ink-400"
+        class="mx-auto flex w-full max-w-3xl items-center justify-center gap-3 rounded-2xl border border-ink-700 bg-ink-900 p-8 text-ink-400"
       >
         <span
           aria-hidden="true"
@@ -79,7 +111,7 @@
     @case ('opening') {
       <div
         role="status"
-        class="flex items-center justify-center gap-3 rounded-2xl border border-ink-700 bg-ink-900 p-8 text-ink-400"
+        class="mx-auto flex w-full max-w-3xl items-center justify-center gap-3 rounded-2xl border border-ink-700 bg-ink-900 p-8 text-ink-400"
       >
         <span
           aria-hidden="true"
@@ -89,7 +121,9 @@
       </div>
     }
     @case ('empty') {
-      <div class="rounded-2xl border border-ink-700 bg-ink-900 p-8 text-center">
+      <div
+        class="mx-auto w-full max-w-3xl rounded-2xl border border-ink-700 bg-ink-900 p-8 text-center"
+      >
         <p class="font-medium">No device with lighting answered.</p>
         <p class="mt-2 text-sm text-ink-400">
           A wireless keyboard that is asleep does not answer. Press a key on it, then scan again.
@@ -98,177 +132,217 @@
     }
     @case ('ready') {
       @if (device(); as open) {
-        <section
-          class="flex flex-wrap items-center gap-4 rounded-2xl border border-ink-700 bg-ink-900 p-5"
+        <div
+          class="grid items-start gap-5 wide:grid-cols-[23rem_minmax(0,1fr)] wide:grid-rows-[auto_1fr]"
         >
-          <span
-            class="h-2.5 w-2.5 rounded-full"
-            [class.bg-sun-400]="hostInControl() && !suspended()"
-            [class.bg-ink-600]="!hostInControl() || suspended()"
-            aria-hidden="true"
-          ></span>
-          <p class="mr-auto text-sm" aria-live="polite">
-            @if (suspended()) {
-              The device took its lighting back while no key was pressed. The next choice here takes
-              it again.
-            } @else if (hostInControl()) {
-              Chrylux controls the lighting.
-            } @else {
-              The device controls its own lighting.
-            }
-          </p>
-          <button
-            type="button"
-            class="rounded-lg border border-ink-700 px-4 py-2 text-sm font-medium hover:bg-ink-700 disabled:opacity-40"
-            [disabled]="!hostInControl()"
-            (click)="handBack()"
-          >
-            Hand back to the device
-          </button>
-        </section>
+          @if (profiles(); as names) {
+            <section
+              class="flex min-w-0 flex-col gap-4 rounded-2xl border border-ink-700 bg-ink-900 p-5 wide:col-start-1 wide:row-start-1"
+            >
+              <h2 class="text-sm font-semibold tracking-wide text-ink-200 uppercase">Profiles</h2>
+              @if (names.length > 0) {
+                <ul class="flex flex-col gap-2">
+                  @for (name of names; track name) {
+                    <li
+                      class="flex min-h-14 items-center gap-2 rounded-xl border px-3 py-2"
+                      [class.border-sun-400]="name === activeProfile()"
+                      [class.bg-ink-800]="name === activeProfile()"
+                      [class.border-ink-700]="name !== activeProfile()"
+                      [attr.aria-current]="name === activeProfile() ? 'true' : null"
+                    >
+                      <div class="mr-auto min-w-0">
+                        <p class="truncate text-sm font-semibold" [attr.title]="name">{{ name }}</p>
+                        @if (name === changedProfile()) {
+                          <p class="text-xs text-sun-400">Changed since</p>
+                        }
+                      </div>
+                      @if (name === activeProfile()) {
+                        <span
+                          class="rounded-full bg-sun-400 px-3 py-1 text-xs font-bold text-ink-950"
+                        >
+                          Active
+                        </span>
+                      } @else {
+                        <button
+                          type="button"
+                          class="rounded-lg border border-ink-600 px-3 py-1.5 text-sm font-medium hover:bg-ink-700"
+                          [attr.aria-label]="'Show profile ' + name"
+                          (click)="showProfile(name)"
+                        >
+                          Show
+                        </button>
+                      }
+                      <button
+                        type="button"
+                        class="rounded-lg px-2 py-1.5 text-sm text-ink-400 hover:bg-ink-700 hover:text-ink-50"
+                        [attr.aria-label]="'Delete profile ' + name"
+                        (click)="deleteProfile(name)"
+                      >
+                        Delete
+                      </button>
+                    </li>
+                  }
+                </ul>
+              } @else {
+                <p class="text-sm text-ink-400">This device has no profile yet.</p>
+              }
+              <div class="flex flex-wrap items-center gap-2">
+                <input
+                  #profileName
+                  type="text"
+                  maxlength="40"
+                  class="min-w-0 flex-[1_1_9rem] rounded-lg border border-ink-600 bg-ink-950 px-3 py-2 text-sm placeholder:text-ink-400 disabled:opacity-40"
+                  placeholder="Name of the profile"
+                  aria-label="Name of the profile"
+                  [disabled]="!hostInControl() || suspended()"
+                  (keydown.enter)="saveProfile(profileName)"
+                />
+                <button
+                  type="button"
+                  class="rounded-lg border border-ink-600 px-4 py-2 text-sm font-medium whitespace-nowrap hover:bg-ink-700 disabled:opacity-40"
+                  [disabled]="!hostInControl() || suspended()"
+                  (click)="saveProfile(profileName)"
+                >
+                  Save what is shown
+                </button>
+              </div>
+              <p class="text-xs text-ink-400">
+                A profile keeps the effects and key colors that this device shows, under a name, and
+                not the brightness. A name that a profile has already replaces that profile. A
+                profile is active while the device shows what it holds.
+              </p>
+            </section>
+          }
 
-        @if (profiles(); as names) {
-          <section class="rounded-2xl border border-ink-700 bg-ink-900 p-5">
-            <h2 class="text-sm font-semibold tracking-wide text-ink-200 uppercase">Profiles</h2>
-            <p class="mt-2 text-sm text-ink-400">
-              A profile keeps the effects and key colors that this device shows, under a name. The
-              brightness is not part of it.
-            </p>
-            @if (names.length > 0) {
-              <ul class="mt-4 flex flex-col gap-2">
-                @for (name of names; track name) {
-                  <li class="flex items-center gap-2">
-                    <span class="mr-auto min-w-0 truncate text-sm">{{ name }}</span>
-                    <button
-                      type="button"
-                      class="rounded-lg border border-ink-700 px-3 py-1.5 text-sm font-medium hover:bg-ink-700"
-                      [attr.aria-label]="'Show profile ' + name"
-                      (click)="showProfile(name)"
-                    >
-                      Show
-                    </button>
-                    <button
-                      type="button"
-                      class="rounded-lg border border-ink-700 px-3 py-1.5 text-sm font-medium hover:bg-ink-700"
-                      [attr.aria-label]="'Delete profile ' + name"
-                      (click)="deleteProfile(name)"
-                    >
-                      Delete
-                    </button>
-                  </li>
-                }
-              </ul>
-            }
-            <div class="mt-4 flex flex-wrap items-center gap-2">
-              <input
-                #profileName
-                type="text"
-                maxlength="40"
-                class="min-w-0 flex-1 rounded-lg border border-ink-700 bg-ink-950 px-3 py-2 text-sm placeholder:text-ink-400 disabled:opacity-40"
-                placeholder="Name of the profile"
-                aria-label="Name of the profile"
-                [disabled]="!hostInControl() || suspended()"
-                (keydown.enter)="saveProfile(profileName)"
+          <div
+            class="flex min-w-0 flex-col gap-5 wide:col-start-2 wide:row-span-2 wide:row-start-1"
+          >
+            @if (keysPictured()) {
+              <app-keys-card
+                [cluster]="keys()"
+                [settings]="settingsFor(keysCluster() ?? -1)"
+                [minPeriodMs]="open.minPeriodMs"
+                [maxPeriodMs]="open.maxPeriodMs"
+                [zones]="open.keyZones"
+                [colors]="keyColors()"
+                [colorsActive]="keysActive()"
+                (settingsChange)="applyToKeys($event)"
+                (colorsChange)="applyKeyColors($event)"
               />
+            }
+
+            <div class="flex flex-wrap items-stretch gap-5">
+              @for (cluster of clusters(); track cluster.index) {
+                <app-cluster-card
+                  class="block min-w-0 flex-[3_1_20rem]"
+                  [cluster]="cluster"
+                  [settings]="settingsFor(cluster.index)"
+                  [minPeriodMs]="open.minPeriodMs"
+                  [maxPeriodMs]="open.maxPeriodMs"
+                  (settingsChange)="apply(cluster.index, $event)"
+                />
+              }
+
+              @if (open.brightness) {
+                <section
+                  class="flex min-w-0 flex-[2_1_16rem] flex-col gap-4 rounded-2xl border border-ink-700 bg-ink-900 p-5"
+                >
+                  <div class="flex items-center justify-between gap-3">
+                    <h2 class="text-sm font-semibold tracking-wide text-ink-200 uppercase">
+                      Brightness
+                    </h2>
+                    @if (steps().length === 0) {
+                      <span class="text-sm text-ink-200 tabular-nums">
+                        {{ state()?.brightness ?? '' }}
+                      </span>
+                    }
+                  </div>
+                  @if (steps().length > 0) {
+                    <div class="flex gap-1" role="group" aria-label="Brightness">
+                      @for (level of steps(); track level) {
+                        <button
+                          type="button"
+                          class="h-9 min-w-0 flex-1 rounded-lg border text-sm tabular-nums transition-colors"
+                          [class.border-sun-400]="level === step()"
+                          [class.bg-sun-400]="level === step()"
+                          [class.font-bold]="level === step()"
+                          [class.text-ink-950]="level === step()"
+                          [class.border-ink-600]="level !== step()"
+                          [class.text-ink-200]="level !== step()"
+                          [class.hover:bg-ink-700]="level !== step()"
+                          [attr.aria-pressed]="level === step()"
+                          (click)="chooseBrightness(level)"
+                        >
+                          {{ level }}
+                        </button>
+                      }
+                    </div>
+                  } @else {
+                    <input
+                      #brightness
+                      type="range"
+                      class="w-full"
+                      aria-label="Brightness"
+                      [min]="sliderEnds().min"
+                      [max]="sliderEnds().max"
+                      [value]="sliderPlace()"
+                      (change)="setBrightness(brightness)"
+                    />
+                  }
+                </section>
+              }
+            </div>
+          </div>
+
+          <section
+            class="flex min-w-0 flex-col gap-4 rounded-2xl border border-ink-700 bg-ink-900 p-5 wide:col-start-1"
+            [class.wide:row-start-2]="profiles() !== null"
+            [class.wide:row-start-1]="profiles() === null"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <h2 class="text-sm font-semibold tracking-wide text-ink-200 uppercase">
+                Battery and firmware
+              </h2>
               <button
                 type="button"
-                class="rounded-lg border border-ink-700 px-4 py-2 text-sm font-medium hover:bg-ink-700 disabled:opacity-40"
-                [disabled]="!hostInControl() || suspended()"
-                (click)="saveProfile(profileName)"
+                class="rounded-lg border border-ink-600 px-3 py-1.5 text-sm font-medium hover:bg-ink-700"
+                (click)="readAbout()"
               >
-                Save what is shown
+                Read again
               </button>
             </div>
-            <p class="mt-2 text-xs text-ink-400">
-              A name that a profile has already replaces that profile.
-            </p>
-          </section>
-        }
-
-        @if (open.brightness) {
-          <section class="rounded-2xl border border-ink-700 bg-ink-900 p-5">
-            <h2 class="text-sm font-semibold tracking-wide text-ink-200 uppercase">Brightness</h2>
-            <div class="mt-4 flex items-center gap-3">
-              <input
-                #brightness
-                type="range"
-                class="w-full disabled:opacity-50"
-                aria-label="Brightness"
-                [min]="sliderEnds().min"
-                [max]="sliderEnds().max"
-                [value]="sliderPlace()"
-                (change)="setBrightness(brightness)"
-              />
-              <span class="w-12 text-right text-sm text-ink-200 tabular-nums">
-                {{ state()?.brightness ?? '' }}
-              </span>
-            </div>
-          </section>
-        }
-
-        @for (cluster of clusters(); track cluster.index) {
-          <app-cluster-card
-            [cluster]="cluster"
-            [settings]="settingsFor(cluster.index)"
-            [minPeriodMs]="open.minPeriodMs"
-            [maxPeriodMs]="open.maxPeriodMs"
-            (settingsChange)="apply(cluster.index, $event)"
-          />
-        }
-
-        @if (open.keyZones.length > 0) {
-          <app-key-colors
-            [zones]="open.keyZones"
-            [colors]="keyColors()"
-            [active]="keysActive()"
-            (colorsChange)="applyKeyColors($event)"
-          />
-        }
-
-        <section class="rounded-2xl border border-ink-700 bg-ink-900 p-5">
-          <div class="flex items-center justify-between gap-3">
-            <h2 class="text-sm font-semibold tracking-wide text-ink-200 uppercase">
-              Battery and firmware
-            </h2>
-            <button
-              type="button"
-              class="rounded-lg border border-ink-700 px-3 py-1.5 text-sm font-medium hover:bg-ink-700"
-              (click)="readAbout()"
-            >
-              Read again
-            </button>
-          </div>
-          @if (about(); as told) {
-            <dl class="mt-4 grid grid-cols-[auto_1fr] gap-x-6 gap-y-2 text-sm">
-              <dt class="text-ink-400">Battery</dt>
-              <dd>
-                @if (told.battery; as battery) {
-                  {{ batteryText(battery) }}
-                } @else {
-                  Not reported by this device
-                }
-              </dd>
-              @for (part of told.firmware; track $index) {
-                <dt class="text-ink-400">{{ partLabel(part.kind) }}</dt>
+            @if (about(); as told) {
+              <dl class="grid grid-cols-[auto_1fr] gap-x-6 gap-y-2 text-sm">
+                <dt class="text-ink-400">Battery</dt>
                 <dd>
-                  {{ part.version }}
-                  @if (part.active) {
-                    <span class="text-ink-400">(running)</span>
+                  @if (told.battery; as battery) {
+                    {{ batteryText(battery) }}
+                  } @else {
+                    Not reported by this device
                   }
                 </dd>
-              }
-            </dl>
-            <p class="mt-3 text-xs text-ink-400">
-              Read at {{ aboutReadAt() }}. The device reports the voltage of its battery, not how
-              full it is.
-            </p>
-          } @else if (aboutFailure() === null) {
-            <p class="mt-4 text-sm text-ink-400">Reading.</p>
-          }
-          @if (aboutFailure(); as failure) {
-            <p class="mt-3 text-sm text-ink-400" role="status">Could not be read: {{ failure }}</p>
-          }
-        </section>
+                @for (part of told.firmware; track $index) {
+                  <dt class="text-ink-400">{{ partLabel(part.kind) }}</dt>
+                  <dd>
+                    {{ part.version }}
+                    @if (part.active) {
+                      <span class="text-ink-400">(running)</span>
+                    }
+                  </dd>
+                }
+              </dl>
+              <p class="text-xs text-ink-400">
+                Read at {{ aboutReadAt() }}. The device reports the voltage of its battery, not how
+                full it is.
+              </p>
+            } @else if (aboutFailure() === null) {
+              <p class="text-sm text-ink-400">Reading.</p>
+            }
+            @if (aboutFailure(); as failure) {
+              <p class="text-sm text-ink-400" role="status">Could not be read: {{ failure }}</p>
+            }
+          </section>
+        </div>
       }
     }
   }
