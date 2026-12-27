@@ -40,8 +40,8 @@ const DEVICE = 'device';
 const CONTROL = 'control';
 const BRIGHTNESS = 'brightness';
 const KEYS = 'keys';
-const SAVE_PROFILE = 'save profile';
 const SHOW_PROFILE = 'show profile';
+const saveOf = (profile: string) => `save profile ${profile}`;
 const deleteOf = (profile: string) => `delete profile ${profile}`;
 const effectOn = (cluster: number) => `effect ${cluster}`;
 
@@ -84,6 +84,8 @@ export class App {
    * settings above run ahead of it while a choice waits to be sent.
    */
   private readonly confirmed = new Map<number, ClusterSettings>();
+  /** The key colors that the device confirmed last. */
+  private confirmedKeyColors: ReadonlyMap<number, string> = new Map();
 
   /** What waits to be sent, by control, in the order it was asked for. */
   private readonly wishes = new Map<string, Wish>();
@@ -261,12 +263,12 @@ export class App {
 
   /** Keeps the colors the user gave the keys and shows them on the device. */
   protected applyKeyColors(colors: ReadonlyMap<number, string>): void {
-    const before = this.keyColors();
     this.keyColors.set(colors);
     void this.ask(KEYS, {
       send: async () => {
         const keys = [...colors].map(([zone, color]) => ({ zone, color }));
         const { tookControl } = await this.lighting.showKeyColors(keys);
+        this.confirmedKeyColors = colors;
         this.keysActive.set(true);
         if (tookControl) {
           // The device had the lighting: every effect chosen before is gone.
@@ -276,7 +278,9 @@ export class App {
           this.forgetEffect(this.keysCluster());
         }
       },
-      undo: () => this.keyColors.set(before),
+      // Back to what the keys show by now. That can be other colors than
+      // when these were chosen: a profile may have come between.
+      undo: () => this.keyColors.set(this.confirmedKeyColors),
     });
   }
 
@@ -290,10 +294,15 @@ export class App {
     if (name === '') {
       return;
     }
-    void this.ask(SAVE_PROFILE, {
+    // Each name is a wish of its own: one that waits does not give way to
+    // the next name.
+    void this.ask(saveOf(name), {
       send: async () => {
         this.profiles.set(await this.lighting.saveProfile(name));
-        field.value = '';
+        // The field may hold the next name by now.
+        if (field.value.trim() === name) {
+          field.value = '';
+        }
       },
     });
   }
@@ -372,14 +381,20 @@ export class App {
     this.setState(device.state);
   }
 
-  /** Makes the controls show what `device` shows, in place of what was chosen. */
+  /**
+   * Makes the controls show what `device` shows, in place of what was
+   * chosen. A control whose wish still waits to be sent stays as the user
+   * left it: the device shows that next, or the control goes back to what
+   * is shown here if the device refuses.
+   */
   private adopt({ effects, keyColors }: ShownLighting, device: Device): void {
     const keys = device.clusters.find((cluster) => cluster.location === 'primary')?.index;
     // A cluster keeps its color and its speed, also where the effect that
     // is shown lacks one of them or where no effect is shown.
     const settings = new Map<number, ClusterSettings>();
     for (const [cluster, chosen] of this.settings()) {
-      settings.set(cluster, { ...chosen, kind: null });
+      const waits = this.wishes.has(effectOn(cluster));
+      settings.set(cluster, waits ? chosen : { ...chosen, kind: null });
     }
     this.confirmed.clear();
     for (const { cluster, effect } of effects) {
@@ -389,12 +404,17 @@ export class App {
         continue;
       }
       const rest = settings.get(cluster) ?? { color: DEFAULT_COLOR, periodMs: DEFAULT_PERIOD_MS };
-      const chosen = settingsOf(effect, rest);
-      settings.set(cluster, chosen);
-      this.confirmed.set(cluster, chosen);
+      const shown = settingsOf(effect, rest);
+      this.confirmed.set(cluster, shown);
+      if (!this.wishes.has(effectOn(cluster))) {
+        settings.set(cluster, shown);
+      }
     }
     this.settings.set(settings);
-    this.keyColors.set(new Map(keyColors.map(({ zone, color }) => [zone, color])));
+    this.confirmedKeyColors = new Map(keyColors.map(({ zone, color }) => [zone, color]));
+    if (!this.wishes.has(KEYS)) {
+      this.keyColors.set(this.confirmedKeyColors);
+    }
     this.keysActive.set(keyColors.length > 0);
   }
 

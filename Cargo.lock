@@ -272,8 +272,11 @@ name = "chrylux-app"
 version = "0.1.0"
 dependencies = [
  "chrylux-control",
+ "chrylux-device",
+ "chrylux-hidpp",
  "chrylux-lighting",
  "chrylux-store",
+ "chrylux-transport",
  "serde",
  "serde_json",
  "tauri",

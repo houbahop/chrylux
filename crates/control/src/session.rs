@@ -302,13 +302,7 @@ impl<T: Transport> Session<T> {
         // the device answered with a refusal, or if the effect was not
         // sent: then the keys are as before. After any other failure the
         // effect may be shown all the same.
-        let refused = matches!(
-            shown,
-            Err(LightingError::Device(
-                DeviceError::Hidpp20(_) | DeviceError::Hidpp10(_) | DeviceError::TooManyReports
-            ))
-        );
-        if target.location() == Location::Primary && !refused {
+        if target.location() == Location::Primary && !was_refused(&shown) {
             self.key_colors_shown = false;
         }
         shown?;
@@ -329,6 +323,17 @@ impl<T: Transport> Session<T> {
     /// not have and a zone that is named twice are refused before anything
     /// is sent, control included.
     pub fn show_key_colors(&mut self, colors: &[(u8, Rgb)]) -> Result<Shown, ControlError> {
+        self.put_key_colors(colors, false)
+    }
+
+    /// Shows `colors` as [`Session::show_key_colors`] does. With
+    /// `from_dark`, the keys are made dark first also if they show key
+    /// colors already, so that `colors` take the place of those.
+    fn put_key_colors(
+        &mut self,
+        colors: &[(u8, Rgb)],
+        from_dark: bool,
+    ) -> Result<Shown, ControlError> {
         let Some(zones) = &self.capabilities.key_zones else {
             return Err(ControlError::NoKeyColors);
         };
@@ -346,14 +351,20 @@ impl<T: Transport> Session<T> {
         let Some(zones) = &self.capabilities.key_zones else {
             return Err(ControlError::NoKeyColors);
         };
-        if !self.key_colors_shown {
+        if from_dark || !self.key_colors_shown {
             let dark = Effect::Static { color: Rgb::BLACK };
             let keys =
                 self.capabilities.clusters.iter().find(|cluster| {
                     cluster.location() == Location::Primary && cluster.supports(dark)
                 });
             if let Some(keys) = keys {
-                effects::set_effect(&mut self.device, keys, dark)?;
+                let shown = effects::set_effect(&mut self.device, keys, dark);
+                // The keys keep their colors only if the device refused
+                // the effect or if it was not sent.
+                if !was_refused(&shown) {
+                    self.key_colors_shown = false;
+                }
+                shown?;
                 // The keys are dark now, whatever they showed before, and
                 // that is what there is to show again until they have
                 // colors.
@@ -382,7 +393,8 @@ impl<T: Transport> Session<T> {
     /// Key colors of `wanted` take the place of the ones the keys show:
     /// the keys are made dark first, so that a key without a color in
     /// `wanted` has none afterwards. A cluster that `wanted` does not name
-    /// keeps what it shows.
+    /// keeps what it shows. So do the keys if a part of `wanted` fails
+    /// before their turn.
     ///
     /// The lighting can come from a file, so all of it is checked against
     /// what the device reported before anything is sent: if the device
@@ -392,10 +404,7 @@ impl<T: Transport> Session<T> {
         if wanted.is_empty() {
             return Ok(true);
         }
-        if !wanted.key_colors.is_empty() {
-            self.key_colors_shown = false;
-        }
-        self.replay(wanted)
+        self.replay(wanted, true)
     }
 
     /// Whether the device has every cluster, effect and zone of `wanted`.
@@ -609,7 +618,7 @@ impl<T: Transport> Session<T> {
         let wanted = self.lighting.clone();
         // What the keys showed before says nothing about now.
         self.key_colors_shown = false;
-        let complete = self.replay(&wanted);
+        let complete = self.replay(&wanted, false);
         if self.gone {
             return complete.map(|_| ());
         }
@@ -626,7 +635,10 @@ impl<T: Transport> Session<T> {
     /// Returns whether all of `wanted` is shown. It is not if the host had
     /// to take control once more after the first request: the device took
     /// the lighting back in between, and what was sent before is gone.
-    fn replay(&mut self, wanted: &Lighting) -> Result<bool, ControlError> {
+    ///
+    /// With `from_dark`, the key colors of `wanted` take the place of the
+    /// ones the keys show.
+    fn replay(&mut self, wanted: &Lighting, from_dark: bool) -> Result<bool, ControlError> {
         let mut complete = true;
         let mut first = true;
         for (cluster, effect) in &wanted.effects {
@@ -644,7 +656,7 @@ impl<T: Transport> Session<T> {
                 .iter()
                 .map(|(zone, color)| (*zone, *color))
                 .collect();
-            let shown = self.show_key_colors(&colors)?;
+            let shown = self.put_key_colors(&colors, from_dark)?;
             complete &= first || !shown.took_control;
         }
         Ok(complete)
@@ -807,6 +819,18 @@ fn is_primary(clusters: &[Cluster], index: u8) -> bool {
     clusters
         .iter()
         .any(|cluster| cluster.index() == index && cluster.location() == Location::Primary)
+}
+
+/// Whether a request to show something left the device as it was: it
+/// answered with a refusal, or the request was not sent. After any other
+/// failure the device may show it all the same.
+fn was_refused(shown: &Result<(), LightingError>) -> bool {
+    matches!(
+        shown,
+        Err(LightingError::Device(
+            DeviceError::Hidpp20(_) | DeviceError::Hidpp10(_) | DeviceError::TooManyReports
+        ))
+    )
 }
 
 /// The name a device reports, if it reports one that is not blank.
@@ -2008,6 +2032,12 @@ mod tests {
     /// A device with one cluster for the keys and one for the logo, with a
     /// power state of its lighting and without key colors.
     fn queue_open_with_logo(transport: &mut MockTransport) {
+        queue_open_with_logo_up_to_keys(transport);
+        transport.queue_report(lookup(0)); // no key colors
+    }
+
+    /// The replies of that device up to the question for key colors.
+    fn queue_open_with_logo_up_to_keys(transport: &mut MockTransport) {
         transport.queue_report(lookup(NAME));
         transport.queue_report(long(NAME, 0, &[2]));
         transport.queue_report(long(NAME, 1, b"Kb"));
@@ -2021,7 +2051,65 @@ mod tests {
             transport.queue_report(long(EFFECTS, 0, &[cluster, 0x01, 0x00, 0x01]));
         }
         transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
-        transport.queue_report(lookup(0)); // no key colors
+    }
+
+    /// The same device, with the zones 1 to 7 for key colors.
+    fn queue_open_with_logo_and_keys(transport: &mut MockTransport) {
+        queue_open_with_logo_up_to_keys(transport);
+        transport.queue_report(lookup(KEYS));
+        let mut page = [0u8; 16];
+        page[2] = 0b1111_1110;
+        transport.queue_report(long(KEYS, 0, &page));
+        for number in 1..=2 {
+            let mut page = [0u8; 16];
+            page[1] = number;
+            transport.queue_report(long(KEYS, 0, &page));
+        }
+    }
+
+    #[test]
+    fn key_colors_stay_when_kept_lighting_fails_before_their_turn() {
+        let red = Rgb::new(0xFF, 0, 0);
+        let blue = Rgb::new(0, 0, 0xFF);
+        let wanted = Lighting::new(BTreeMap::from([(1, RED)]), BTreeMap::from([(2, blue)]));
+
+        let mut transport = MockTransport::new();
+        queue_open_with_logo_and_keys(&mut transport);
+        // Red on one key.
+        queue_take(&mut transport);
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(long(KEYS, 1, &[]));
+        transport.queue_report(long(KEYS, 7, &[]));
+        // The effect on the logo is refused by the device.
+        transport.queue_report(long(EFFECTS, CONTROL, &HOST_HAS_IT));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(busy(EFFECTS, SET_EFFECT));
+        // Blue on another key, on top of what the keys show.
+        transport.queue_report(long(EFFECTS, CONTROL, &HOST_HAS_IT));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(long(KEYS, 1, &[]));
+        transport.queue_report(long(KEYS, 7, &[]));
+
+        let mut session = open(&mut transport);
+        session.show_key_colors(&[(1, red)]).unwrap();
+        assert!(session.show_lighting(&wanted).is_err());
+        // The keys were not reached, and they still show their colors.
+        assert!(session.key_colors_shown);
+        assert_eq!(session.lighting().key_colors(), &BTreeMap::from([(1, red)]));
+        session.show_key_colors(&[(2, blue)]).unwrap();
+        assert_eq!(
+            session.lighting().key_colors(),
+            &BTreeMap::from([(1, red), (2, blue)])
+        );
+        std::mem::forget(session);
+
+        // The keys were made dark once, before the first color.
+        let darkened = writes(&transport)
+            .iter()
+            .filter(|request| **request == dark())
+            .count();
+        assert_eq!(darkened, 1);
     }
 
     fn static_red_on(cluster: u8) -> Vec<u8> {
