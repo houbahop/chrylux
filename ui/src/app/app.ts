@@ -73,6 +73,12 @@ export class App {
   protected readonly settings = signal<ReadonlyMap<number, ClusterSettings>>(new Map());
   /** The color the user gave each key, by zone. */
   protected readonly keyColors = signal<ReadonlyMap<number, string>>(new Map());
+  /**
+   * Whether closing the window quits the application. The core says so in
+   * the address of the page, where it cannot bring a hidden window back.
+   */
+  protected readonly closingQuits =
+    new URLSearchParams(globalThis.location.search).get('close') === 'quit';
   /** Whether the device shows the key colors at the moment. */
   protected readonly keysActive = signal(false);
   /** The names of the profiles of the open device. `null` if it has none to offer. */

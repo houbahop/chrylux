@@ -105,12 +105,6 @@ fn main() -> ExitCode {
             commands::quit,
         ])
         .setup(|app| {
-            WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
-                .title("Chrylux")
-                .inner_size(960.0, 680.0)
-                .min_inner_size(640.0, 480.0)
-                .on_navigation(is_app_url)
-                .build()?;
             let second_start_returns = instance.is_some_and(|instance| {
                 let handle = app.handle().clone();
                 match instance.watch(move || tray::show_window(&handle)) {
@@ -121,7 +115,15 @@ fn main() -> ExitCode {
                     }
                 }
             });
+            // Before the window, which says what closing it does.
             tray::install(app, second_start_returns);
+            let page = page(app.state::<tray::Tray>().on_close());
+            WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App(page.into()))
+                .title("Chrylux")
+                .inner_size(960.0, 680.0)
+                .min_inner_size(640.0, 480.0)
+                .on_navigation(is_app_url)
+                .build()?;
             Ok(())
         })
         .build(tauri::generate_context!());
@@ -141,6 +143,16 @@ fn main() -> ExitCode {
         }
     });
     ExitCode::SUCCESS
+}
+
+/// The page the window loads. Its address tells the user interface what
+/// closing the window does, so that it can say so. That is all the address
+/// carries, and the user interface can do nothing with it but show a text.
+fn page(on_close: tray::OnClose) -> &'static str {
+    match on_close {
+        tray::OnClose::Hide => "index.html",
+        tray::OnClose::Quit => "index.html?close=quit",
+    }
 }
 
 /// Whether `url` is a page of the application itself.
@@ -169,6 +181,15 @@ mod tests {
 
     fn allowed(url: &str) -> bool {
         is_app_url(&Url::parse(url).unwrap())
+    }
+
+    #[test]
+    fn page_says_when_closing_the_window_quits() {
+        assert_eq!(page(tray::OnClose::Hide), "index.html");
+        assert_eq!(page(tray::OnClose::Quit), "index.html?close=quit");
+        // Both are pages of the application.
+        assert!(allowed("tauri://localhost/index.html?close=quit"));
+        assert!(allowed("http://tauri.localhost/index.html?close=quit"));
     }
 
     #[test]

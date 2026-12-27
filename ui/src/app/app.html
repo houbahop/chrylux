@@ -230,9 +230,14 @@
 
   <footer class="mt-auto flex flex-wrap items-center gap-x-4 gap-y-2 pt-2 text-xs text-ink-400">
     <p class="min-w-0 flex-1 basis-80">
-      Effects are not stored in the device. Chrylux keeps running when this window is closed: its
-      icon in the system tray, or starting Chrylux again, brings the window back. Quitting hands the
-      lighting back to the device.
+      @if (closingQuits) {
+        Effects are not stored in the device. Closing this window quits Chrylux, because the window
+        could not be brought back on this system. Quitting hands the lighting back to the device.
+      } @else {
+        Effects are not stored in the device. Chrylux keeps running when this window is closed: its
+        icon in the system tray, or starting Chrylux again, brings the window back. Quitting hands
+        the lighting back to the device.
+      }
     </p>
     <button
       type="button"
