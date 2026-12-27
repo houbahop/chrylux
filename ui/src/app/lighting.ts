@@ -122,7 +122,8 @@ export function toCommandError(reason: unknown): CommandError {
 }
 
 /**
- * The ten commands of the application core.
+ * The eleven commands of the application core: ten for the lighting and
+ * one that ends the application.
  *
  * This is everything the user interface can ask for. Each call is checked
  * again in the core, which never takes bytes or device paths from here.
@@ -183,5 +184,10 @@ export class Lighting {
   /** Gives up a profile of the open device. Returns the names of its profiles. */
   deleteProfile(name: string): Promise<string[]> {
     return invoke<string[]>('delete_profile', { name });
+  }
+
+  /** Ends the application. The lighting goes back to the device. */
+  quit(): Promise<void> {
+    return invoke<void>('quit');
   }
 }

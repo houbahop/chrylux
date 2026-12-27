@@ -17,8 +17,9 @@
 //! The directory has to belong to the user alone, because whoever can write
 //! to it can put links in the place of the two files. On Windows it is in
 //! the local application data of the user. On Linux it is in the run time
-//! directory of the user, it is created without access for others, and it
-//! is refused if others have access to it, see
+//! directory of the user or, for a user without one, in the directory of
+//! the settings. It is created without access for others, and it is
+//! refused if others have access to it, see
 //! [`chrylux_store::private_directory`]. Without such a directory the
 //! application starts all the same and says that it cannot tell whether it
 //! is already running.
@@ -30,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use chrylux_store::{DIRECTORY, private_directory};
+use chrylux_store::{DIRECTORY, private_directory, settings_directory};
 
 const LOCK_FILE: &str = "instance.lock";
 const REQUEST_FILE: &str = "instance.show";
@@ -63,17 +64,22 @@ pub fn start() -> Start {
 }
 
 /// The directory for the two files, which only this user can write to.
+///
+/// A user without a run time directory, as after a login without a
+/// session, has the files next to the settings. That directory is checked
+/// in the same way before it is used.
 fn directory() -> Option<PathBuf> {
     directory_from(cfg!(windows), |name| env::var_os(name).map(PathBuf::from))
+        .or_else(settings_directory)
 }
 
-/// The directory, from what `variable` knows of the environment.
+/// The first choice for the directory, from what `variable` knows of the
+/// environment.
 fn directory_from(windows: bool, variable: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
     let base = if windows {
         variable("LOCALAPPDATA")
     } else {
         // Belongs to the user alone and is gone after the user logs out.
-        // There is no other place that is certain to be private.
         variable("XDG_RUNTIME_DIR")
     };
     // A relative path would depend on where the application was started.
@@ -242,7 +248,7 @@ mod tests {
         });
         assert_eq!(found, Some(absolute("run").join(DIRECTORY)));
 
-        // No other place is used on Linux, the home directory included.
+        // The home directory is not the first choice on Linux.
         let found = directory_from(false, |name| (name == "HOME").then(|| absolute("home")));
         assert_eq!(found, None);
     }

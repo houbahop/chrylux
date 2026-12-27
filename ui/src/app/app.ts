@@ -73,6 +73,13 @@ export class App {
   protected readonly settings = signal<ReadonlyMap<number, ClusterSettings>>(new Map());
   /** The color the user gave each key, by zone. */
   protected readonly keyColors = signal<ReadonlyMap<number, string>>(new Map());
+  /**
+   * What closing the window does, as the core says it in the address of
+   * the page: `quit` where a hidden window could not be brought back,
+   * `tray` where only the tray icon brings it back, and nothing where a
+   * second start of the application does so as well.
+   */
+  protected readonly onClose = new URLSearchParams(globalThis.location.search).get('close');
   /** Whether the device shows the key colors at the moment. */
   protected readonly keysActive = signal(false);
   /** The names of the profiles of the open device. `null` if it has none to offer. */
@@ -354,6 +361,14 @@ export class App {
         this.fail(reason);
       }
     }
+  }
+
+  /**
+   * Ends the application. It does not wait for what is being sent: the
+   * core finishes the command that runs and hands the lighting back.
+   */
+  protected quit(): void {
+    this.lighting.quit().catch((reason: unknown) => this.fail(reason));
   }
 
   protected dismissError(): void {
