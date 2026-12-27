@@ -27,7 +27,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "deb", "appimage"],
+    "targets": ["nsis"],
     "license": "GPL-3.0-or-later",
     "icon": [
       "../../assets/icon/png/chrylux-32.png",

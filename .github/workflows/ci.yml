@@ -60,6 +60,40 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+  package:
+    name: Debian package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install the libraries of the web view and the tools for the checks
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev dpkg-dev desktop-file-utils shellcheck
+      - name: Check the udev rule, the desktop entry and the script
+        run: |
+          udevadm verify packaging/linux/70-chrylux.rules
+          desktop-file-validate packaging/linux/chrylux.desktop
+          shellcheck packaging/linux/build-deb.sh packaging/linux/check-deb.sh
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ui/.nvmrc
+      - name: Install the packages of the user interface
+        working-directory: ui
+        run: npm ci
+      - name: Build the user interface
+        working-directory: ui
+        run: npm run build
+      - name: Build the package
+        run: sh packaging/linux/build-deb.sh
+      # The package holds the files that are expected and no others, and
+      # nothing that runs at installation.
+      - name: Check what the package holds
+        run: sh packaging/linux/check-deb.sh target/package/*.deb
+
   supply-chain:
     name: Dependency audit
     runs-on: ubuntu-latest

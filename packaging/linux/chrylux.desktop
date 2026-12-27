@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Chrylux
+Comment=Lighting control for Logitech RGB devices
+Exec=chrylux
+Icon=chrylux
+Terminal=false
+Categories=Utility;
+StartupWMClass=chrylux

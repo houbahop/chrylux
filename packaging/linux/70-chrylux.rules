@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Chrylux: lets the user who is logged in at the computer talk to the
+# HID++ interface of the supported Logitech devices.
+#
+# Each rule names one product and the one USB interface that carries its
+# HID++ reports. The interfaces for the keys and the pointer of the same
+# device are not named, so this file gives nobody access to what is typed.
+# The access goes to the user at the seat ("uaccess") and to nobody else.
+# The owner, the group and the mode of the device node stay as they are.
+#
+# This file has to sort before 73-seat-late.rules, which applies the tag.
+
+ACTION=="remove", GOTO="chrylux_end"
+SUBSYSTEM!="hidraw", GOTO="chrylux_end"
+
+# LIGHTSPEED receiver of the G915 keyboard, interface 2.
+SUBSYSTEMS=="usb", ATTRS{modalias}=="usb:v046DpC541d*in02", TAG+="uaccess"
+
+LABEL="chrylux_end"
