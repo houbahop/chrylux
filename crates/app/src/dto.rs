@@ -6,7 +6,9 @@
 //! rejects unknown fields, and is turned into a typed value of the lighting
 //! layer before it is used. Nothing here carries bytes for a device.
 
-use chrylux_control::{Capabilities, ControlError, DeviceSummary, Lighting, Shown, State};
+use chrylux_control::{About, Capabilities, ControlError, DeviceSummary, Lighting, Shown, State};
+use chrylux_info::battery::{Battery, Supply};
+use chrylux_info::firmware::{Kind, Part};
 use chrylux_lighting::Rgb;
 use chrylux_lighting::effects::{Cluster, Effect, Location, MAX_PERIOD_MS, MIN_PERIOD_MS};
 use chrylux_store::ProfileError;
@@ -105,7 +107,7 @@ impl From<&Cluster> for ClusterView {
 }
 
 /// What changes while a device is open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateView {
     /// Whether the application is in control of the lighting.
@@ -115,14 +117,109 @@ pub struct StateView {
     pub suspended: bool,
     /// The brightness, if the device has one.
     pub brightness: Option<u16>,
+    /// The name of the profile that the device shows, if it shows one.
+    pub active_profile: Option<String>,
+    /// The name of the profile that was shown or saved last, if the
+    /// device shows other lighting by now and no profile at all.
+    pub changed_profile: Option<String>,
 }
 
-impl From<State> for StateView {
-    fn from(state: State) -> Self {
+/// The profiles of a device that the user interface marks. The names are
+/// the ones the user interface knows already, and nothing else of a
+/// profile leaves the core.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileMarks {
+    /// The profile that the device shows.
+    pub active: Option<String>,
+    /// The profile that was shown or saved last and is no longer shown.
+    pub changed: Option<String>,
+}
+
+impl StateView {
+    /// The view of the state of a device and of the marks of its profiles.
+    pub fn new(state: State, marks: ProfileMarks) -> Self {
         Self {
             host_in_control: state.host_in_control,
             suspended: state.suspended,
             brightness: state.brightness,
+            active_profile: marks.active,
+            changed_profile: marks.changed,
+        }
+    }
+}
+
+/// What a device reports about its battery and its firmware.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AboutView {
+    /// The battery, if the device reports one.
+    pub battery: Option<BatteryView>,
+    /// The parts of the device that have a version.
+    pub firmware: Vec<PartView>,
+}
+
+/// The battery of a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatteryView {
+    /// The voltage in millivolts.
+    pub millivolts: u16,
+    /// Where the device takes its power from: `battery`, `charging`,
+    /// `full`, `notCharging` or `unknown`. The last four mean power from
+    /// outside.
+    pub supply: &'static str,
+}
+
+/// One part of a device and its version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartView {
+    /// What the part is: `application`, `bootloader`, `hardware` or
+    /// `other`.
+    pub kind: &'static str,
+    /// The short name of the firmware, its version and its build as one
+    /// text, such as `MPK 09.04, build 0042`. The name is letters and
+    /// digits only, and the rest is written from numbers.
+    pub version: String,
+    /// Whether this is the firmware the device runs.
+    pub active: bool,
+}
+
+impl From<About> for AboutView {
+    fn from(about: About) -> Self {
+        Self {
+            battery: about.battery.map(BatteryView::from),
+            firmware: about.firmware.iter().map(PartView::from).collect(),
+        }
+    }
+}
+
+impl From<Battery> for BatteryView {
+    fn from(battery: Battery) -> Self {
+        Self {
+            millivolts: battery.millivolts,
+            supply: match battery.supply {
+                Supply::Battery => "battery",
+                Supply::Charging => "charging",
+                Supply::Full => "full",
+                Supply::NotCharging => "notCharging",
+                _ => "unknown",
+            },
+        }
+    }
+}
+
+impl From<&Part> for PartView {
+    fn from(part: &Part) -> Self {
+        Self {
+            kind: match part.kind {
+                Kind::Application => "application",
+                Kind::Bootloader => "bootloader",
+                Kind::Hardware => "hardware",
+                Kind::Other(_) => "other",
+            },
+            version: part.to_string(),
+            active: part.active,
         }
     }
 }
@@ -228,7 +325,7 @@ impl DeviceView {
     /// the lighting it shows and the names of its profiles.
     pub fn new(
         capabilities: &Capabilities,
-        state: State,
+        state: StateView,
         shown: &Lighting,
         profiles: Option<Vec<String>>,
     ) -> Self {
@@ -250,7 +347,7 @@ impl DeviceView {
                 .unwrap_or_default(),
             min_period_ms: MIN_PERIOD_MS,
             max_period_ms: MAX_PERIOD_MS,
-            state: state.into(),
+            state,
             shown: shown.into(),
             profiles,
         }
@@ -393,6 +490,7 @@ impl From<ControlError> for CommandError {
             ControlError::ZoneNamedTwice(_) => "zone_named_twice",
             ControlError::DeviceChanged => "device_changed",
             ControlError::Transport(_) => "transport",
+            ControlError::Info(_) => "device_about",
             _ => "lighting",
         };
         Self {
@@ -453,6 +551,57 @@ mod tests {
 
     fn effect(json: &str) -> Result<EffectSettings, serde_json::Error> {
         serde_json::from_str(json)
+    }
+
+    #[test]
+    fn battery_and_firmware_are_written_as_plain_values() {
+        let about = About {
+            battery: Some(Battery {
+                millivolts: 3785,
+                supply: Supply::Battery,
+            }),
+            firmware: vec![
+                Part {
+                    kind: Kind::Application,
+                    name: "MPK".to_owned(),
+                    number: 0x09,
+                    revision: 0x04,
+                    build: 0x0042,
+                    active: true,
+                },
+                Part {
+                    kind: Kind::Other(5),
+                    name: String::new(),
+                    number: 0,
+                    revision: 0,
+                    build: 0x00A9,
+                    active: false,
+                },
+            ],
+        };
+        assert_eq!(
+            serde_json::to_string(&AboutView::from(about)).unwrap(),
+            concat!(
+                r#"{"battery":{"millivolts":3785,"supply":"battery"},"firmware":["#,
+                r#"{"kind":"application","version":"MPK 09.04, build 0042","active":true},"#,
+                r#"{"kind":"other","version":"build 00a9","active":false}]}"#
+            )
+        );
+        assert_eq!(
+            serde_json::to_string(&AboutView::from(About::default())).unwrap(),
+            r#"{"battery":null,"firmware":[]}"#
+        );
+        let supply = |supply| {
+            BatteryView::from(Battery {
+                millivolts: 4000,
+                supply,
+            })
+            .supply
+        };
+        assert_eq!(supply(Supply::Charging), "charging");
+        assert_eq!(supply(Supply::Full), "full");
+        assert_eq!(supply(Supply::NotCharging), "notCharging");
+        assert_eq!(supply(Supply::Unknown), "unknown");
     }
 
     #[test]
@@ -628,14 +777,28 @@ mod tests {
 
     #[test]
     fn views_use_the_names_the_user_interface_expects() {
-        let state = StateView {
+        let state = State {
             host_in_control: true,
             suspended: false,
             brightness: Some(40),
         };
         assert_eq!(
-            serde_json::to_string(&state).unwrap(),
-            r#"{"hostInControl":true,"suspended":false,"brightness":40}"#
+            serde_json::to_string(&StateView::new(state, ProfileMarks::default())).unwrap(),
+            concat!(
+                r#"{"hostInControl":true,"suspended":false,"brightness":40,"#,
+                r#""activeProfile":null,"changedProfile":null}"#,
+            )
+        );
+        let marks = ProfileMarks {
+            active: Some("Work".to_owned()),
+            changed: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&StateView::new(state, marks)).unwrap(),
+            concat!(
+                r#"{"hostInControl":true,"suspended":false,"brightness":40,"#,
+                r#""activeProfile":"Work","changedProfile":null}"#,
+            )
         );
         let shown = ShownView::from(Shown { took_control: true });
         assert_eq!(

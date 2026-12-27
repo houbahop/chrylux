@@ -274,6 +274,7 @@ dependencies = [
  "chrylux-control",
  "chrylux-device",
  "chrylux-hidpp",
+ "chrylux-info",
  "chrylux-lighting",
  "chrylux-store",
  "chrylux-transport",
@@ -289,6 +290,7 @@ version = "0.1.0"
 dependencies = [
  "chrylux-device",
  "chrylux-hidpp",
+ "chrylux-info",
  "chrylux-lighting",
  "chrylux-transport",
 ]
@@ -307,11 +309,22 @@ name = "chrylux-hidpp"
 version = "0.1.0"
 
 [[package]]
+name = "chrylux-info"
+version = "0.1.0"
+dependencies = [
+ "chrylux-device",
+ "chrylux-hidpp",
+ "chrylux-policy",
+ "chrylux-transport",
+]
+
+[[package]]
 name = "chrylux-light"
 version = "0.1.0"
 dependencies = [
  "chrylux-device",
  "chrylux-hidpp",
+ "chrylux-info",
  "chrylux-lighting",
  "chrylux-policy",
  "chrylux-transport",
@@ -773,9 +786,9 @@ dependencies = [
 
 [[package]]
 name = "field-offset"
-version = "0.3.7"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b0a5cff589680ff103df1735af675a35ebc6c8cf4e380414febcd1d08c7e26a"
+checksum = "ad8997c5852f91b33ca373ba3682ce7bb3f17e42f92b801a138cd9ecec0b596c"
 dependencies = [
  "memoffset",
 ]

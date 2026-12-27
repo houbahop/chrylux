@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 chrylux-control.workspace = true
+chrylux-info.workspace = true
 chrylux-lighting.workspace = true
 chrylux-store.workspace = true
 chrylux-transport.workspace = true

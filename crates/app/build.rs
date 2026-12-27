@@ -13,6 +13,7 @@ const COMMANDS: &[&str] = &[
     "scan_devices",
     "open_device",
     "device_state",
+    "device_about",
     "set_brightness",
     "show_effect",
     "show_key_colors",

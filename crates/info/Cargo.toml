@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "chrylux-info"
+description = "What one HID++ device reports about its battery and its firmware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrylux-device.workspace = true
+chrylux-policy.workspace = true
+chrylux-transport.workspace = true
+
+[dev-dependencies]
+chrylux-hidpp.workspace = true
+
+[lints]
+workspace = true

@@ -2,10 +2,13 @@
 
 //! Lighting of one open device.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
 use chrylux_device::{Device, DeviceError};
+use chrylux_info::InfoError;
+use chrylux_info::battery::{self, Battery};
+use chrylux_info::firmware::{self, Part};
 use chrylux_lighting::brightness::{self, BrightnessRange};
 use chrylux_lighting::effects::{self, Cluster, Control, Effect, Location, PowerState};
 use chrylux_lighting::per_key::{self, Zones};
@@ -29,6 +32,16 @@ const LOOK_AGAIN: Duration = Duration::from_secs(2);
 
 /// How long a transport is left alone after taking events from it failed.
 const LISTEN_AGAIN: Duration = Duration::from_secs(10);
+
+/// What a device reports about itself besides its lighting.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct About {
+    /// The battery, if the device reports one.
+    pub battery: Option<Battery>,
+    /// The parts of the device that have a version, without those the
+    /// device reported nothing about. Empty if the device reports none.
+    pub firmware: Vec<Part>,
+}
 
 /// What a device reported about its lighting when the session was opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,8 +172,16 @@ pub struct Session<T: Transport> {
     reported_name: Option<String>,
     /// What the device was asked to show since the host took control.
     lighting: Lighting,
+    /// Clusters that may show another effect than the one that is kept for
+    /// them: a request for one failed, and the device may show it all the
+    /// same. A cluster leaves when the device confirms an effect for it.
+    unsure: BTreeSet<u8>,
+    /// The same for the colors of single keys. It ends when the device
+    /// confirms an effect for the keys, which takes the place of them.
+    key_colors_unsure: bool,
     /// Whether showing the lighting again was begun and not finished, so
-    /// that the device may show a part of it.
+    /// that the device may show a part of it. Every part of it is unsure
+    /// then, and it is finished as well once the device confirmed each.
     incomplete: bool,
     /// Whether the device sent events that the session did not look at its
     /// state for.
@@ -178,6 +199,9 @@ pub struct Session<T: Transport> {
     /// Whether another device answered in place of the one the session
     /// was opened with. Nothing is sent from then on.
     gone: bool,
+    /// The parts of the device that have a version, once they were read.
+    /// They are read again after the device was out of reach.
+    firmware: Option<Vec<Part>>,
     /// Whether the session was closed. Dropping it sends nothing then.
     closed: bool,
 }
@@ -217,6 +241,8 @@ impl<T: Transport> Session<T> {
             key_colors_shown: false,
             reported_name,
             lighting: Lighting::default(),
+            unsure: BTreeSet::new(),
+            key_colors_unsure: false,
             incomplete: false,
             unseen_events: false,
             looked_at: None,
@@ -224,6 +250,7 @@ impl<T: Transport> Session<T> {
             listen_from: None,
             in_doubt: false,
             gone: false,
+            firmware: None,
             closed: false,
         })
     }
@@ -258,6 +285,38 @@ impl<T: Transport> Session<T> {
             suspended,
             brightness,
         })
+    }
+
+    /// Reads what the device reports about its battery and its firmware.
+    /// Nothing on the device is changed.
+    ///
+    /// The battery is read each time. The firmware is read once and again
+    /// after the device was out of reach, because a device runs the same
+    /// firmware for as long as it stays in reach.
+    ///
+    /// A wireless device stays awake while it is asked, so this is for
+    /// when somebody wants to know, and not for asking again and again.
+    pub fn about(&mut self) -> Result<About, ControlError> {
+        self.verify()?;
+        let battery = match battery::read(&mut self.device) {
+            Ok(battery) => Some(battery),
+            Err(InfoError::Device(DeviceError::FeatureNotSupported(_))) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let firmware = match &self.firmware {
+            Some(parts) => parts.clone(),
+            None => {
+                let parts = match firmware::parts(&mut self.device) {
+                    Ok(parts) => parts,
+                    Err(InfoError::Device(DeviceError::FeatureNotSupported(_))) => Vec::new(),
+                    Err(error) => return Err(error.into()),
+                };
+                let parts: Vec<Part> = parts.into_iter().filter(|part| !part.is_blank()).collect();
+                self.firmware = Some(parts.clone());
+                parts
+            }
+        };
+        Ok(About { battery, firmware })
     }
 
     /// Sets the brightness. A value outside the range of the device is
@@ -298,18 +357,26 @@ impl<T: Transport> Session<T> {
             return Err(ControlError::UnknownCluster(cluster));
         };
         let shown = effects::set_effect(&mut self.device, target, effect);
+        let on_keys = target.location() == Location::Primary;
         // An effect on the keys takes the place of their colors. Not so if
         // the device answered with a refusal, or if the effect was not
         // sent: then the keys are as before. After any other failure the
         // effect may be shown all the same.
-        if target.location() == Location::Primary && !was_refused(&shown) {
+        if on_keys && !was_refused(&shown) {
             self.key_colors_shown = false;
         }
+        if shown.is_err() && !was_refused(&shown) {
+            self.unsure.insert(cluster);
+            self.key_colors_unsure |= on_keys;
+        }
         shown?;
-        if target.location() == Location::Primary {
+        self.unsure.remove(&cluster);
+        if on_keys {
             self.lighting.key_colors.clear();
+            self.key_colors_unsure = false;
         }
         self.lighting.effects.insert(cluster, effect);
+        self.settle();
         Ok(Shown { took_control })
     }
 
@@ -364,16 +431,29 @@ impl<T: Transport> Session<T> {
                 if !was_refused(&shown) {
                     self.key_colors_shown = false;
                 }
+                if shown.is_err() && !was_refused(&shown) {
+                    self.unsure.insert(keys.index());
+                    self.key_colors_unsure = true;
+                }
                 shown?;
                 // The keys are dark now, whatever they showed before, and
                 // that is what there is to show again until they have
                 // colors.
+                self.unsure.remove(&keys.index());
+                self.key_colors_unsure = false;
                 self.lighting.key_colors.clear();
                 self.lighting.effects.insert(keys.index(), dark);
             }
         }
-        per_key::set_colors(&mut self.device, zones, colors)?;
-        per_key::commit(&mut self.device)?;
+        let painted = per_key::set_colors(&mut self.device, zones, colors)
+            .and_then(|()| per_key::commit(&mut self.device));
+        // Colors go to the device in several requests and show with the
+        // last one. After a failure some of them can be there, to show
+        // with the next ones.
+        if painted.is_err() {
+            self.key_colors_unsure = true;
+        }
+        painted?;
         self.key_colors_shown = true;
         // The colors took the place of every effect on the keys. What
         // stays of those is the dark they were given first.
@@ -382,7 +462,23 @@ impl<T: Transport> Session<T> {
             *effect == Effect::Static { color: Rgb::BLACK } || !is_primary(clusters, *index)
         });
         self.lighting.key_colors.extend(colors.iter().copied());
+        self.settle();
         Ok(Shown { took_control })
+    }
+
+    /// Counts the lighting as shown again in full if no part of it is
+    /// unsure any more. Commands can get it there one by one after
+    /// showing it again failed, and there is nothing left to send then.
+    fn settle(&mut self) {
+        let unsure = self
+            .lighting
+            .effects
+            .keys()
+            .any(|cluster| self.unsure.contains(cluster))
+            || (self.key_colors_unsure && !self.lighting.key_colors.is_empty());
+        if !unsure {
+            self.incomplete = false;
+        }
     }
 
     /// Shows `wanted`, as [`Session::show_effect`] and
@@ -441,6 +537,47 @@ impl<T: Transport> Session<T> {
     /// lighting back, and it is empty while the device shows its own.
     pub const fn lighting(&self) -> &Lighting {
         &self.lighting
+    }
+
+    /// Whether the device shows all of `wanted`, so that showing it with
+    /// [`Session::show_lighting`] would change nothing.
+    ///
+    /// That is less than being the same as [`Session::lighting`]: a
+    /// cluster that `wanted` does not name can show anything. The keys
+    /// count as named with an effect for their cluster or with colors,
+    /// and their colors have to be the same then, none included.
+    ///
+    /// An effect that `wanted` has for the keys next to colors for them
+    /// does not count, because it is not shown either: the keys are dark
+    /// below their colors.
+    ///
+    /// Nothing is asked of the device: this is about what it confirmed.
+    /// Lighting that is empty is never shown, and neither is lighting the
+    /// device cannot show. A part that waits to be shown again, or that a
+    /// failed request may have changed, is not shown until the device
+    /// confirms it once more.
+    pub fn shows(&self, wanted: &Lighting) -> bool {
+        if wanted.is_empty() || self.check(wanted).is_err() {
+            return false;
+        }
+        let clusters = &self.capabilities.clusters;
+        let colors_wanted = !wanted.key_colors.is_empty();
+        let effects_shown = wanted
+            .effects
+            .iter()
+            .filter(|(cluster, _)| !(colors_wanted && is_primary(clusters, **cluster)))
+            .all(|(cluster, effect)| {
+                !self.unsure.contains(cluster) && self.lighting.effects.get(cluster) == Some(effect)
+            });
+        let keys_named = colors_wanted
+            || wanted
+                .effects
+                .keys()
+                .any(|cluster| is_primary(clusters, *cluster));
+        let keys_shown = !self.key_colors_unsure
+            && (!colors_wanted || self.key_colors_shown)
+            && wanted.key_colors == self.lighting.key_colors;
+        effects_shown && (!keys_named || keys_shown)
     }
 
     /// The name the device reported, if it reported one. A device without
@@ -599,6 +736,7 @@ impl<T: Transport> Session<T> {
             return Ok(());
         }
         self.device.forget_features();
+        self.firmware = None;
         if self.reported_name.is_some() {
             let reported = reported_name(&mut self.device)?;
             if reported.is_none() || reported != self.reported_name {
@@ -626,6 +764,9 @@ impl<T: Transport> Session<T> {
         match complete {
             Ok(true) => self.incomplete = false,
             Ok(false) | Err(_) => {
+                // The device may show any part of it, or none.
+                self.unsure.extend(wanted.effects.keys().copied());
+                self.key_colors_unsure |= !wanted.key_colors.is_empty();
                 self.lighting = wanted;
                 self.incomplete = true;
             }
@@ -667,6 +808,8 @@ impl<T: Transport> Session<T> {
     /// it back.
     fn forget_lighting(&mut self) {
         self.lighting = Lighting::default();
+        self.unsure.clear();
+        self.key_colors_unsure = false;
         self.incomplete = false;
         self.unseen_events = false;
         self.look_again = None;
@@ -740,6 +883,8 @@ impl<T: Transport> Session<T> {
     fn start_over(&mut self) {
         self.key_colors_shown = false;
         self.lighting = Lighting::default();
+        self.unsure.clear();
+        self.key_colors_unsure = false;
         self.incomplete = false;
     }
 
@@ -966,6 +1111,30 @@ mod tests {
 
     fn open(transport: &mut MockTransport) -> Session<&mut MockTransport> {
         Session::open(Device::new(transport, DEVICE_INDEX, ReportKind::Long)).unwrap()
+    }
+
+    /// A reply after one request stayed without a reply: the next
+    /// software ID is used from then on.
+    fn later(feature_index: u8, function: u8, params: &[u8]) -> Vec<u8> {
+        Frame::request(
+            ReportKind::Long,
+            DEVICE_INDEX,
+            feature_index,
+            function,
+            SOFTWARE_ID + 1,
+            params,
+        )
+        .unwrap()
+        .to_bytes()
+    }
+
+    /// Replies to the look at the device that follows a request without a
+    /// reply: it answers, and it has the name it had.
+    fn queue_same_device_later(transport: &mut MockTransport) {
+        transport.queue_report(later(0, 1, &[4, 2, 1]));
+        transport.queue_report(later(0, 0, &[NAME, 0, 0]));
+        transport.queue_report(later(NAME, 0, &[2]));
+        transport.queue_report(later(NAME, 1, b"Kb"));
     }
 
     /// The requests that set something: effects, control and brightness.
@@ -1950,19 +2119,6 @@ mod tests {
     fn key_colors_that_were_made_dark_are_not_shown_again() {
         let red = Rgb::new(0xFF, 0, 0);
         let blue = Rgb::new(0, 0, 0xFF);
-        // After a request without a reply, the next software ID is used.
-        let later = |feature_index: u8, function: u8, params: &[u8]| {
-            Frame::request(
-                ReportKind::Long,
-                DEVICE_INDEX,
-                feature_index,
-                function,
-                SOFTWARE_ID + 1,
-                params,
-            )
-            .unwrap()
-            .to_bytes()
-        };
 
         let mut transport = MockTransport::new();
         queue_open_with_keys(&mut transport);
@@ -1984,10 +2140,21 @@ mod tests {
         transport.queue_report(later(KEYS, 1, &[]));
         transport.queue_report(later(KEYS, 7, &[]));
 
+        let only =
+            |zone: u8, color: Rgb| Lighting::new(BTreeMap::new(), BTreeMap::from([(zone, color)]));
+
         let mut session = open(&mut transport);
         session.show_key_colors(&[(1, red)]).unwrap();
+        assert!(session.shows(&only(1, red)));
         assert!(session.show_effect(0, RED).is_err());
+        // Red is kept, to be shown again, and it does not count as shown.
+        assert_eq!(session.lighting(), &{
+            let dark = Effect::Static { color: Rgb::BLACK };
+            Lighting::new(BTreeMap::from([(0, dark)]), BTreeMap::from([(1, red)]))
+        });
+        assert!(!session.shows(&only(1, red)));
         session.show_key_colors(&[(2, blue)]).unwrap();
+        assert!(session.shows(&only(2, blue)));
 
         // Red is gone from the keys, and from what is shown again.
         let kept: Vec<(u8, Rgb)> = session
@@ -2178,6 +2345,222 @@ mod tests {
                 static_red_on(1),
             ]
         );
+    }
+
+    #[test]
+    fn device_shows_lighting_that_names_a_part_of_what_it_shows() {
+        let blue = Effect::Static {
+            color: Rgb::new(0, 0, 0xFF),
+        };
+        let wanted = Lighting::new(BTreeMap::from([(0, RED), (1, RED)]), BTreeMap::new());
+
+        let mut transport = MockTransport::new();
+        queue_open_with_logo(&mut transport);
+        queue_first_effect(&mut transport);
+        transport.queue_report(long(EFFECTS, CONTROL, &HOST_HAS_IT));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+
+        let mut session = open(&mut transport);
+        // A device that shows its own lighting shows nothing of the host.
+        assert!(!session.shows(&wanted));
+        assert_eq!(session.show_lighting(&wanted), Ok(true));
+        let before = asked(&session);
+
+        assert!(session.shows(&wanted));
+        for cluster in [0, 1] {
+            let alone = Lighting::new(BTreeMap::from([(cluster, RED)]), BTreeMap::new());
+            assert!(session.shows(&alone));
+            let other = Lighting::new(BTreeMap::from([(cluster, blue)]), BTreeMap::new());
+            assert!(!session.shows(&other));
+        }
+        let unknown = Lighting::new(BTreeMap::from([(0, RED), (2, RED)]), BTreeMap::new());
+        assert!(!session.shows(&unknown));
+        assert!(!session.shows(&Lighting::default()));
+        // Nothing was asked of the device for that.
+        assert_eq!(asked(&session), before);
+        std::mem::forget(session);
+    }
+
+    #[test]
+    fn key_colors_are_part_of_what_the_keys_show() {
+        let red = Rgb::new(0xFF, 0, 0);
+        let blue = Rgb::new(0, 0, 0xFF);
+        let black = Effect::Static { color: Rgb::BLACK };
+        let colors = BTreeMap::from([(1, red), (2, blue)]);
+        let wanted = Lighting::new(BTreeMap::from([(0, black)]), colors.clone());
+
+        let mut transport = MockTransport::new();
+        queue_open_with_keys(&mut transport);
+        queue_first_key_colors(&mut transport);
+
+        let mut session = open(&mut transport);
+        assert_eq!(session.show_lighting(&wanted), Ok(true));
+
+        assert!(session.shows(&wanted));
+        assert!(session.shows(&Lighting::new(BTreeMap::new(), colors)));
+        // One color less is other lighting, and so are dark keys.
+        let fewer = Lighting::new(BTreeMap::new(), BTreeMap::from([(1, red)]));
+        assert!(!session.shows(&fewer));
+        let dark_keys = Lighting::new(BTreeMap::from([(0, black)]), BTreeMap::new());
+        assert!(!session.shows(&dark_keys));
+        std::mem::forget(session);
+    }
+
+    #[test]
+    fn effect_that_wanted_lighting_has_below_key_colors_does_not_count() {
+        let red = Rgb::new(0xFF, 0, 0);
+        let black = Effect::Static { color: Rgb::BLACK };
+        let colors = BTreeMap::from([(1, red)]);
+        // A file can hold an effect for the keys next to colors for them.
+        let wanted = Lighting::new(BTreeMap::from([(0, RED)]), colors.clone());
+
+        let mut transport = MockTransport::new();
+        queue_open_with_keys(&mut transport);
+        queue_first_key_colors(&mut transport);
+
+        let mut session = open(&mut transport);
+        assert_eq!(session.show_lighting(&wanted), Ok(true));
+        // The keys are dark below their colors, and not red.
+        assert_eq!(
+            session.lighting(),
+            &Lighting::new(BTreeMap::from([(0, black)]), colors.clone())
+        );
+        assert!(session.shows(&wanted));
+        // An effect that the device does not have is another matter:
+        // lighting with it cannot be shown at all.
+        let breathe = Effect::Breathe {
+            color: red,
+            period_ms: 1000,
+        };
+        let lacking = Lighting::new(BTreeMap::from([(0, breathe)]), colors);
+        assert!(session.show_lighting(&lacking).is_err());
+        assert!(!session.shows(&lacking));
+        std::mem::forget(session);
+    }
+
+    #[test]
+    fn effect_does_not_count_as_shown_after_a_request_for_another_one_failed() {
+        let blue = Effect::Static {
+            color: Rgb::new(0, 0, 0xFF),
+        };
+        let on = |cluster: u8| Lighting::new(BTreeMap::from([(cluster, RED)]), BTreeMap::new());
+        let on_both = Lighting::new(BTreeMap::from([(0, RED), (1, RED)]), BTreeMap::new());
+
+        let mut transport = MockTransport::new();
+        queue_open_with_logo(&mut transport);
+        queue_first_effect(&mut transport);
+        transport.queue_report(long(EFFECTS, CONTROL, &HOST_HAS_IT));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        // Blue on the logo, and the reply is lost.
+        transport.queue_report(long(EFFECTS, CONTROL, &HOST_HAS_IT));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_read_error(TransportError::Io("lost".to_owned()));
+        // Red on the logo once more.
+        queue_same_device_later(&mut transport);
+        transport.queue_report(later(0, 0, &[EFFECTS, 0, 0]));
+        transport.queue_report(later(EFFECTS, CONTROL, &HOST_HAS_IT));
+        transport.queue_report(later(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(later(EFFECTS, SET_EFFECT, &[]));
+
+        let mut session = open(&mut transport);
+        assert_eq!(session.show_lighting(&on_both), Ok(true));
+        assert!(session.shows(&on_both));
+
+        assert!(session.show_effect(1, blue).is_err());
+        // Red is what is kept for the logo, and the logo may be blue.
+        assert_eq!(session.lighting(), &on_both);
+        assert!(!session.shows(&on(1)));
+        assert!(!session.shows(&on_both));
+        assert!(session.shows(&on(0)));
+
+        session.show_effect(1, RED).unwrap();
+        assert!(session.shows(&on_both));
+        std::mem::forget(session);
+    }
+
+    #[test]
+    fn key_colors_do_not_count_as_shown_after_more_of_them_failed() {
+        let red = Rgb::new(0xFF, 0, 0);
+        let blue = Rgb::new(0, 0, 0xFF);
+        let first = Lighting::new(BTreeMap::new(), BTreeMap::from([(1, red)]));
+
+        let mut transport = MockTransport::new();
+        queue_open_with_keys(&mut transport);
+        queue_first_key_colors(&mut transport);
+        // Blue on another key, and the reply is lost.
+        transport.queue_report(long(EFFECTS, CONTROL, &HOST_HAS_IT));
+        transport.queue_read_error(TransportError::Io("lost".to_owned()));
+        // The first color once more, on keys that are made dark for it.
+        queue_same_device_later(&mut transport);
+        transport.queue_report(later(0, 0, &[EFFECTS, 0, 0]));
+        transport.queue_report(later(EFFECTS, CONTROL, &HOST_HAS_IT));
+        transport.queue_report(later(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(later(0, 0, &[KEYS, 0, 0]));
+        transport.queue_report(later(KEYS, 1, &[]));
+        transport.queue_report(later(KEYS, 7, &[]));
+
+        let mut session = open(&mut transport);
+        session.show_key_colors(&[(1, red)]).unwrap();
+        assert!(session.shows(&first));
+
+        assert!(session.show_key_colors(&[(2, blue)]).is_err());
+        // Blue may be on its key, or come with the next colors.
+        assert!(!session.shows(&first));
+
+        assert_eq!(session.show_lighting(&first), Ok(true));
+        assert!(session.shows(&first));
+        std::mem::forget(session);
+    }
+
+    #[test]
+    fn commands_finish_lighting_that_was_not_shown_again_in_full() {
+        let on = |cluster: u8| Lighting::new(BTreeMap::from([(cluster, RED)]), BTreeMap::new());
+        let on_both = Lighting::new(BTreeMap::from([(0, RED), (1, RED)]), BTreeMap::new());
+        let still_shown = |transport: &mut MockTransport| {
+            transport.queue_report(long(EFFECTS, CONTROL, &HOST_HAS_IT));
+            transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+            transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        };
+
+        let mut transport = MockTransport::new();
+        queue_open_with_logo(&mut transport);
+        queue_first_effect(&mut transport);
+        still_shown(&mut transport);
+        // The device is back and has the lighting, and it has it once
+        // more before the logo gets its effect again.
+        queue_event_and_look(&mut transport, DEVICE_HAS_IT);
+        queue_effect_again(&mut transport);
+        transport.queue_report(long(EFFECTS, CONTROL, &DEVICE_HAS_IT));
+        queue_effect_again(&mut transport);
+        // Both effects by command, with the host in control.
+        still_shown(&mut transport);
+        still_shown(&mut transport);
+        // The next look: the host is in control and the lighting active.
+        queue_look(&mut transport, HOST_HAS_IT);
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+
+        let mut session = open(&mut transport);
+        assert_eq!(session.show_lighting(&on_both), Ok(true));
+        let start = Instant::now();
+        assert_eq!(attend_at(&mut session, start, 0), Ok(true));
+        assert!(session.incomplete);
+        assert!(!session.shows(&on(0)));
+        assert!(!session.shows(&on(1)));
+
+        session.show_effect(0, RED).unwrap();
+        // The keys are confirmed, and the logo still waits.
+        assert!(session.incomplete);
+        assert!(session.shows(&on(0)));
+        assert!(!session.shows(&on_both));
+
+        session.show_effect(1, RED).unwrap();
+        assert!(!session.incomplete);
+        assert!(session.shows(&on_both));
+        // Nothing is left to send at the look that follows.
+        assert_eq!(attend_at(&mut session, start, 2), Ok(false));
+        std::mem::forget(session);
     }
 
     #[test]
@@ -2399,19 +2782,6 @@ mod tests {
     #[test]
     fn close_tries_twice_and_leaves_nothing_for_the_drop() {
         let failed = TransportError::Io("failed".to_owned());
-        // After a request without a reply, the next software ID is used.
-        let later = |feature_index: u8, function: u8, params: &[u8]| {
-            Frame::request(
-                ReportKind::Long,
-                DEVICE_INDEX,
-                feature_index,
-                function,
-                SOFTWARE_ID + 1,
-                params,
-            )
-            .unwrap()
-            .to_bytes()
-        };
 
         let mut transport = MockTransport::new();
         queue_open_with_power(&mut transport);
@@ -3129,5 +3499,179 @@ mod tests {
         drop(session);
 
         assert_eq!(writes(&transport), vec![long(BRIGHTNESS, 2, &[0x00, 0x28])]);
+    }
+
+    const BATTERY: u8 = 0x06;
+    const FIRMWARE: u8 = 0x02;
+
+    /// The reply of a battery at 3785 mV that is not being charged.
+    fn battery_reply() -> Vec<u8> {
+        long(BATTERY, 0, &[0x0E, 0xC9, 0x00])
+    }
+
+    /// Replies to the read of the firmware: a bootloader, a part the
+    /// device says nothing about, and the main firmware.
+    fn queue_firmware(transport: &mut MockTransport) {
+        transport.queue_report(lookup(FIRMWARE));
+        transport.queue_report(long(FIRMWARE, 0, &[3, 0xAA, 0xBB, 0xCC, 0xDD]));
+        transport.queue_report(long(
+            FIRMWARE,
+            1,
+            &[0x01, b'B', b'O', b'T', 0x77, 0x02, 0x00, 0x39, 0x00],
+        ));
+        transport.queue_report(long(FIRMWARE, 1, &[0x08]));
+        transport.queue_report(long(
+            FIRMWARE,
+            1,
+            &[0x00, b'M', b'P', b'K', 0x09, 0x04, 0x00, 0x42, 0x01],
+        ));
+    }
+
+    /// What the device of the two helpers above reports.
+    fn told() -> About {
+        About {
+            battery: Some(Battery {
+                millivolts: 3785,
+                supply: chrylux_info::battery::Supply::Battery,
+            }),
+            firmware: vec![
+                Part {
+                    kind: chrylux_info::firmware::Kind::Bootloader,
+                    name: "BOT".to_owned(),
+                    number: 0x77,
+                    revision: 0x02,
+                    build: 0x0039,
+                    active: false,
+                },
+                Part {
+                    kind: chrylux_info::firmware::Kind::Application,
+                    name: "MPK".to_owned(),
+                    number: 0x09,
+                    revision: 0x04,
+                    build: 0x0042,
+                    active: true,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn battery_is_read_each_time_and_the_firmware_once() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(lookup(BATTERY));
+        transport.queue_report(battery_reply());
+        queue_firmware(&mut transport);
+        // The second time: charging, at a higher voltage.
+        transport.queue_report(long(BATTERY, 0, &[0x10, 0x04, 0x80]));
+
+        let mut session = open(&mut transport);
+        let opened = asked(&session);
+        assert_eq!(session.about(), Ok(told()));
+        // Two lookups, the battery, the count and three parts.
+        assert_eq!(asked(&session), opened + 7);
+
+        let again = session.about().unwrap();
+        assert_eq!(asked(&session), opened + 8);
+        assert_eq!(
+            again.battery,
+            Some(Battery {
+                millivolts: 4100,
+                supply: chrylux_info::battery::Supply::Charging,
+            })
+        );
+        assert_eq!(again.firmware, told().firmware);
+        drop(session);
+
+        // Nothing was set, and nothing was handed back.
+        assert!(writes(&transport).is_empty());
+        assert_eq!(transport.written().len(), 13 + 8);
+    }
+
+    #[test]
+    fn device_without_battery_and_firmware_has_nothing_to_tell() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(lookup(0));
+        transport.queue_report(lookup(0));
+
+        let mut session = open(&mut transport);
+        let opened = asked(&session);
+        assert_eq!(session.about(), Ok(About::default()));
+        // The two lookups and nothing else.
+        assert_eq!(asked(&session), opened + 2);
+    }
+
+    #[test]
+    fn firmware_is_read_again_after_the_device_sent_an_event() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(lookup(BATTERY));
+        transport.queue_report(battery_reply());
+        queue_firmware(&mut transport);
+        // The device was away and is back: it can run another firmware.
+        transport.queue_waiting_report(event());
+        queue_name(&mut transport, b"Kb");
+        transport.queue_report(lookup(BATTERY));
+        transport.queue_report(battery_reply());
+        queue_firmware(&mut transport);
+
+        let mut session = open(&mut transport);
+        assert_eq!(session.about(), Ok(told()));
+        let count = asked(&session);
+        assert_eq!(session.about(), Ok(told()));
+        // The name with its lookup, then everything as the first time.
+        assert_eq!(asked(&session), count + 3 + 7);
+    }
+
+    #[test]
+    fn another_device_is_not_asked_about_itself() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(lookup(BATTERY));
+        transport.queue_report(battery_reply());
+        queue_firmware(&mut transport);
+        transport.queue_waiting_report(event());
+        queue_name(&mut transport, b"Xx");
+
+        let mut session = open(&mut transport);
+        assert_eq!(session.about(), Ok(told()));
+        let count = asked(&session);
+        assert_eq!(session.about(), Err(ControlError::DeviceChanged));
+        assert!(session.is_gone());
+        // The name was asked for and nothing else.
+        assert_eq!(asked(&session), count + 3);
+        assert_eq!(session.about(), Err(ControlError::DeviceChanged));
+        assert_eq!(asked(&session), count + 3);
+    }
+
+    #[test]
+    fn firmware_that_could_not_be_read_is_read_the_next_time() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(lookup(BATTERY));
+        transport.queue_report(battery_reply());
+        transport.queue_report(lookup(FIRMWARE));
+        transport.queue_report(long(FIRMWARE, 0, &[2]));
+        transport.queue_report(busy(FIRMWARE, 1));
+        // The next time.
+        transport.queue_report(battery_reply());
+        transport.queue_report(long(FIRMWARE, 0, &[1]));
+        transport.queue_report(long(
+            FIRMWARE,
+            1,
+            &[0x00, b'M', b'P', b'K', 0x09, 0x04, 0x00, 0x42, 0x01],
+        ));
+
+        let mut session = open(&mut transport);
+        assert!(matches!(
+            session.about(),
+            Err(ControlError::Info(InfoError::Device(DeviceError::Hidpp20(
+                _
+            ))))
+        ));
+        let about = session.about().unwrap();
+        assert_eq!(about.firmware.len(), 1);
+        assert_eq!(about.firmware[0].name, "MPK");
     }
 }

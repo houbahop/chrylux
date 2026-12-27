@@ -37,6 +37,16 @@ export interface DeviceState {
    */
   readonly suspended: boolean;
   readonly brightness: number | null;
+  /**
+   * The name of the profile that the device shows, if it shows one:
+   * showing that profile would change nothing.
+   */
+  readonly activeProfile: string | null;
+  /**
+   * The name of the profile that was shown or saved last, if the device
+   * shows other lighting by now and no profile at all.
+   */
+  readonly changedProfile: string | null;
 }
 
 /** An open device: what it can do, the state it is in and what it shows. */
@@ -59,6 +69,29 @@ export interface Device {
    * device that reports no name: the core keeps nothing for it.
    */
   readonly profiles: readonly string[] | null;
+}
+
+/** What a device reports about its battery. */
+export interface Battery {
+  readonly millivolts: number;
+  /** Where the device takes its power from. All but `battery` mean power from outside. */
+  readonly supply: 'battery' | 'charging' | 'full' | 'notCharging' | 'unknown';
+}
+
+/** One part of a device and its version. */
+export interface FirmwarePart {
+  readonly kind: 'application' | 'bootloader' | 'hardware' | 'other';
+  /** The name, the version and the build, such as `MPK 09.04, build 0042`. */
+  readonly version: string;
+  /** Whether this is the firmware the device runs. */
+  readonly active: boolean;
+}
+
+/** What a device reports about its battery and its firmware. */
+export interface DeviceAbout {
+  /** `null` for a device that reports no battery. */
+  readonly battery: Battery | null;
+  readonly firmware: readonly FirmwarePart[];
 }
 
 /** An effect with its settings, as the application core expects it. */
@@ -122,8 +155,9 @@ export function toCommandError(reason: unknown): CommandError {
 }
 
 /**
- * The eleven commands of the application core: ten for the lighting and
- * one that ends the application.
+ * The twelve commands of the application core: ten for the lighting, one
+ * that reads the battery and the firmware of a device and one that ends
+ * the application.
  *
  * This is everything the user interface can ask for. Each call is checked
  * again in the core, which never takes bytes or device paths from here.
@@ -143,6 +177,11 @@ export class Lighting {
   /** Reads the state of the open device. */
   state(): Promise<DeviceState> {
     return invoke<DeviceState>('device_state');
+  }
+
+  /** Reads what the open device reports about its battery and its firmware. */
+  about(): Promise<DeviceAbout> {
+    return invoke<DeviceAbout>('device_about');
   }
 
   /** Sets the brightness of the open device. */

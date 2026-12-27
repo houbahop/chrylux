@@ -72,22 +72,24 @@ pub struct AllowedFeature {
 
 /// The complete allowlist.
 ///
-/// Discovery and battery features only read. The lighting features change
-/// lighting and nothing else, and only the functions Chrylux uses are open:
-/// the ones that read, set the brightness, set an effect, hand lighting
-/// control to the host and back, make the device show the lighting again
-/// after it stopped on its own, and set key colors. The remaining functions
-/// of these features, such as those that change the lighting stored in the
-/// device, stay refused. Onboard profiles (`0x8100`) are deliberately absent:
+/// The discovery features only read. Of the firmware feature, the two
+/// functions that read how many parts a device has and the version of each
+/// are open, and the one that reads its serial number is not. Of the
+/// battery feature, the function that reads the voltage is open.
+///
+/// The lighting features change lighting and nothing else, and only the
+/// functions Chrylux uses are open: the ones that read, set the brightness,
+/// set an effect, hand lighting control to the host and back, make the
+/// device show the lighting again after it stopped on its own, and set key
+/// colors. The remaining functions of these features, such as those that
+/// change the lighting stored in the device, stay refused. Onboard profiles (`0x8100`) are deliberately absent:
 /// that feature can also write stored macros.
 pub const ALLOWED_FEATURES: &[AllowedFeature] = &[
     allow(0x0000, "root"),
     allow(0x0001, "feature set"),
-    allow(0x0003, "device firmware version"),
+    allow_functions(0x0003, "device firmware version", &[0, 1]),
     allow(0x0005, "device name"),
-    allow(0x1000, "battery status"),
-    allow(0x1001, "battery voltage"),
-    allow(0x1004, "unified battery"),
+    allow_functions(0x1001, "battery voltage", &[0]),
     allow_functions(0x8040, "brightness control", &[0, 1, 2]),
     allow_functions(0x8071, "RGB effects", &[0, 1, 5, 8]),
     allow_functions(0x8081, "per-key lighting", &[0, 1, 6, 7]),
@@ -233,7 +235,9 @@ mod tests {
 
     #[test]
     fn unknown_features_are_denied() {
-        for feature in [0x0002, 0x4522, 0x8010, 0x8020, 0x8070, 0x8080, 0xFFFF] {
+        for feature in [
+            0x0002, 0x1000, 0x1004, 0x4522, 0x8010, 0x8020, 0x8070, 0x8080, 0xFFFF,
+        ] {
             assert_eq!(denied(feature), DenyReason::NotAllowlisted);
         }
     }
@@ -274,8 +278,10 @@ mod tests {
     }
 
     #[test]
-    fn lighting_features_allow_only_the_functions_in_use() {
-        let open: [(u16, &[u8]); 3] = [
+    fn features_allow_only_the_functions_in_use() {
+        let open: [(u16, &[u8]); 5] = [
+            (0x0003, &[0, 1]),
+            (0x1001, &[0]),
             (0x8040, &[0, 1, 2]),
             (0x8071, &[0, 1, 5, 8]),
             (0x8081, &[0, 1, 6, 7]),

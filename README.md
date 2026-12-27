@@ -17,7 +17,8 @@ This repository contains the protocol foundation, the lighting functions, two co
 - `crates/transport`: device I/O through `hidapi`, with a scripted mock for tests
 - `crates/device`: HID++ 2.0 requests to one device, each checked against the allowlist
 - `crates/lighting`: brightness, effects and per-key colors, with every value checked against what the device reports
-- `crates/control`: the commands a user interface may use: scan, open a device, effects, brightness, hand back
+- `crates/info`: what a device reports about its battery and its firmware, read only
+- `crates/control`: the commands a user interface may use: scan, open a device, effects, brightness, hand back, battery and firmware
 - `crates/store`: the file that keeps the lighting chosen for each device and the profiles of each device, as plain data in a fixed form with size limits
 - `crates/app`: the desktop application, a Tauri window around `crates/control`
 - `ui`: the user interface of the application, written with Angular and Tailwind CSS
@@ -36,7 +37,7 @@ cd ..
 cargo run -p chrylux-app
 ```
 
-The application finds the connected devices with lighting and opens the first one. For each cluster of the device, such as the keys and the logo, it offers the effects off, static, breathe and cycle with a color and a speed, and it sets the brightness. Where the device reports how many levels of brightness it has, the slider stops at these levels. The first effect puts the application in control of the lighting. Effects are sent with the request not to store them in the device.
+The application finds the connected devices with lighting and opens the first one. For each cluster of the device, such as the keys and the logo, it offers the effects off, static, breathe and cycle with a color and a speed, and it sets the brightness. Where the device reports a few levels of brightness, the window has a button for each, and a slider otherwise. The first effect puts the application in control of the lighting. Effects are sent with the request not to store them in the device.
 
 A wireless keyboard that is left alone goes to sleep and wakes up with its own lighting. The application shows its lighting again when the keyboard reports that something changed, as it does when it wakes up, also while the window is closed. If a keyboard takes its lighting back without reporting it, the window says so when it is looked at again, and the next effect or key color takes the lighting once more.
 
@@ -44,7 +45,13 @@ The application keeps what was chosen for a device, the effect of each cluster a
 
 What a device shows can be kept as a profile under a name, and a profile can be shown again and deleted. A device can have 16 profiles. A profile holds the effects and the colors of the keys, not the brightness, and it belongs to the devices that report the same name. Showing a profile gives each cluster of the profile its effect, and the colors it has for keys take the place of the ones the keys show. A cluster that the profile does not name keeps what it shows. So do the keys, colors of single keys included, if the profile has neither an effect nor colors for them. Profiles are in the same file.
 
-For a keyboard with a color per key, the application shows a picture of the keyboard. A click gives a key the chosen color, and "Color all keys" gives it to every key. These colors take the place of the effect on the keys. The picture comes in the ANSI and the ISO shape and takes its labels from the layout the user types with, where the web view knows it. It shows a full-size keyboard with G keys, and a key whose light the device does not report cannot be chosen. On a G915 with the ISO shape, every key of the picture lit the key it shows.
+The window marks the profile that the device shows as active. A profile is active while the device shows all of what the profile holds, so that showing it would change nothing. After a change of the lighting, the profile that was shown or saved last reads "Changed since" until a profile is active again. Which profile was shown last is not kept: after a start, the profile is active that holds what the device shows again.
+
+For a keyboard with a color per key, the application shows a picture of the keyboard. Keys show one effect on all of them or a color each, never both, so the card of the keys has a side for each, "Effect" and "Key colors". The side that the keys show is marked, and the picture shows it. Looking at the other side changes nothing on the device. On the side of the key colors, a click gives a key the chosen color, and "Color all keys" gives it to every key. These colors take the place of the effect on the keys, and an effect takes the place of the colors. The picture comes in the ANSI and the ISO shape and takes its labels from the layout the user types with, where the web view knows it. It shows a full-size keyboard with G keys, and a key whose light the device does not report cannot be chosen. On a G915 with the ISO shape, every key of the picture lit the key it shows.
+
+The window uses the width it has: the profiles and what the device reports about itself are next to the lighting, and below each other in a narrow window. The window is dark, and it asks the system for a dark frame as well, whatever the system is set to.
+
+Under "Battery and firmware" the window shows the voltage of the battery of the device, whether the battery is being charged, and the versions of its firmware. A device of this kind reports the voltage and not how full its battery is, and Chrylux shows what the device reports. This is read when the device is opened and with "Read again", not on a timer, because a wireless device stays awake while it is asked. Nothing of it is kept, and the serial number of a device is not read.
 
 Closing the window does not end the application. It keeps running behind its icon in the system tray, and the lighting stays as it was set. A click on the icon brings the window back, and so does starting Chrylux again: the application runs once per user. "Hand back to the device" in the window puts the device back in control, and so does quitting, with "Quit Chrylux" in the window or in the menu of the icon.
 
@@ -77,7 +84,7 @@ cargo run -p chrylux-light -- brightness 50
 
 Apart from `release`, each command works on the first connected device that has the features it needs.
 
-`info` only reads. It prints the lighting control state, the brightness and its range, the clusters with their effects, and the zones that can have their own color.
+`info` only reads. It prints the lighting control state, the brightness and its range, the clusters with their effects, and the zones that can have their own color. It also prints the voltage of the battery, whether the battery is being charged, and the versions of the firmware. It does not read serial numbers.
 
 `static`, `breathe`, `cycle`, `off` and `keys` put the host in control of the lighting, show what was asked for, wait (10 seconds unless `--seconds` says otherwise) and then put the device back into the control state it was in before. Effects are sent with the request not to store them in the device. If the tool is stopped while it waits, the device stays under host control. `release` hands the lighting back then, on every connected device with lighting effects.
 
@@ -109,9 +116,9 @@ On Linux, Chrylux has been run without a device only, in a container with a virt
 Software that can write to a keyboard can also be abused to attack it, so Chrylux follows a few fixed rules:
 
 - Only typed, validated commands reach the device layer. There is no interface for raw HID data.
-- Requests are checked against a default-deny allowlist of features and functions. Firmware update, receiver pairing and host switching are refused in code, and so are the functions that change the lighting stored in the device.
+- Requests are checked against a default-deny allowlist of features and functions. Firmware update, receiver pairing and host switching are refused in code, and so are the functions that change the lighting stored in the device and the one that reads the serial number of a device.
 - No macros, key remapping or "run a program" actions.
-- The window of the application can call ten lighting commands and one that ends the application, and nothing else. It has no access to files, other programs or the network, and it cannot load pages from outside the application.
+- The window of the application can call ten lighting commands, one that reads the battery and the firmware of a device and one that ends the application, and nothing else. It has no access to files, other programs or the network, and it cannot load pages from outside the application.
 - No network access, no background service, no administrator rights.
 - Everything a device sends back is treated as untrusted input.
 

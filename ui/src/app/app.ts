@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
-import { ClusterCard, ClusterSettings, effectOf, settingsOf } from './cluster-card';
-import { KeyColors } from './key-colors';
+import { ClusterCard } from './cluster-card';
+import { ClusterSettings, effectOf, settingsOf } from './effect-controls';
+import { KeysCard } from './keys-card';
 import {
+  Battery,
   Cluster,
   Device,
+  DeviceAbout,
   DeviceEntry,
   DeviceState,
+  FirmwarePart,
   Lighting,
   ShownLighting,
   toCommandError,
@@ -18,6 +22,9 @@ const GONE: ReadonlySet<string> = new Set(['device_changed', 'no_device_open']);
 
 /** The error for a device that the last scan no longer vouches for. */
 const UNKNOWN_DEVICE = 'unknown_device';
+
+/** The most brightness levels that are offered as a button each. */
+const MOST_STEPS = 8;
 
 /** Where the application is in finding a device. */
 type Phase = 'scanning' | 'opening' | 'empty' | 'ready';
@@ -41,6 +48,7 @@ const CONTROL = 'control';
 const BRIGHTNESS = 'brightness';
 const KEYS = 'keys';
 const SHOW_PROFILE = 'show profile';
+const ABOUT = 'about';
 const saveOf = (profile: string) => `save profile ${profile}`;
 const deleteOf = (profile: string) => `delete profile ${profile}`;
 const effectOn = (cluster: number) => `effect ${cluster}`;
@@ -50,7 +58,7 @@ const DEFAULT_PERIOD_MS = 5000;
 
 @Component({
   selector: 'app-root',
-  imports: [ClusterCard, KeyColors],
+  imports: [ClusterCard, KeysCard],
   templateUrl: './app.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: {
@@ -80,6 +88,12 @@ export class App {
    * second start of the application does so as well.
    */
   protected readonly onClose = new URLSearchParams(globalThis.location.search).get('close');
+  /** What the device reported about its battery and its firmware. */
+  protected readonly about = signal<DeviceAbout | null>(null);
+  /** The time of day at which that was read. */
+  protected readonly aboutReadAt = signal('');
+  /** Why the last read of it failed, if it did. */
+  protected readonly aboutFailure = signal<string | null>(null);
   /** Whether the device shows the key colors at the moment. */
   protected readonly keysActive = signal(false);
   /** The names of the profiles of the open device. `null` if it has none to offer. */
@@ -112,14 +126,30 @@ export class App {
   protected readonly hostInControl = computed(() => this.state()?.hostInControl ?? false);
   protected readonly suspended = computed(() => this.state()?.suspended ?? false);
 
-  /** The index of the cluster that holds the keys, if the device has one. */
-  protected readonly keysCluster = computed(
-    () => this.device()?.clusters.find((cluster) => cluster.location === 'primary')?.index ?? null,
+  /** The profile that the device shows, and the one that it showed until a change. */
+  protected readonly activeProfile = computed(() => this.state()?.activeProfile ?? null);
+  protected readonly changedProfile = computed(() => this.state()?.changedProfile ?? null);
+
+  /** The cluster that holds the keys, if the device has one. */
+  protected readonly keys = computed(
+    () => this.device()?.clusters.find((cluster) => cluster.location === 'primary') ?? null,
   );
 
-  /** The clusters of the open device, the keys first. */
+  /** The index of the cluster that holds the keys, if the device has one. */
+  protected readonly keysCluster = computed(() => this.keys()?.index ?? null);
+
+  /** Whether the keys take a color each, and so get the picture of the keyboard. */
+  protected readonly keysPictured = computed(() => (this.device()?.keyZones.length ?? 0) > 0);
+
+  /**
+   * The clusters that get a card of their own, the keys first. The keys
+   * are not among them if the picture of the keyboard has their effect.
+   */
   protected readonly clusters = computed(() => {
-    const clusters = [...(this.device()?.clusters ?? [])];
+    const pictured = this.keysPictured();
+    const clusters = (this.device()?.clusters ?? []).filter(
+      (cluster) => !pictured || cluster.location !== 'primary',
+    );
     const rank = (location: Cluster['location']) => (location === 'primary' ? 0 : 1);
     return clusters.sort((a, b) => rank(a.location) - rank(b.location) || a.index - b.index);
   });
@@ -141,6 +171,18 @@ export class App {
       ? { min: 0, max: levels.length - 1 }
       : { min: range?.min ?? 0, max: range?.max ?? 0 };
   });
+
+  /**
+   * The brightness levels that are offered as a button each. Empty if the
+   * device reports none or too many of them: the slider is shown then.
+   */
+  protected readonly steps = computed(() => {
+    const levels = this.levels();
+    return levels.length <= MOST_STEPS ? levels : [];
+  });
+
+  /** The level that is nearest to the brightness the device has. */
+  protected readonly step = computed(() => this.levels()[this.sliderPlace()] ?? null);
 
   /** Where the slider stands for the brightness the device has. */
   protected readonly sliderPlace = computed(() => {
@@ -180,6 +222,7 @@ export class App {
       },
     });
     this.phase.set(this.device() === null ? 'empty' : 'ready');
+    this.readAboutOfOpened();
   }
 
   /** Opens another device of the last scan. */
@@ -212,6 +255,7 @@ export class App {
       },
     });
     this.phase.set(this.device() === null ? 'empty' : 'ready');
+    this.readAboutOfOpened();
   }
 
   protected setBrightness(slider: HTMLInputElement): void {
@@ -227,6 +271,25 @@ export class App {
       // value, the state is the same as before and would not move it back.
       settled: () => {
         slider.value = String(this.sliderPlace());
+      },
+    });
+  }
+
+  /** Sets the brightness to one of the levels of the device. */
+  protected chooseBrightness(value: number): void {
+    const state = this.state();
+    if (state === null) {
+      return;
+    }
+    // The button is marked at once. The state that is read after sending
+    // says what the device made of it. If the device refuses, the mark
+    // goes back first, because that state may not be read either.
+    const before = state.brightness;
+    this.state.set({ ...state, brightness: value });
+    void this.ask(BRIGHTNESS, {
+      send: () => this.lighting.setBrightness(value),
+      undo: () => {
+        this.state.update((now) => (now === null ? now : { ...now, brightness: before }));
       },
     });
   }
@@ -266,6 +329,14 @@ export class App {
       // this was chosen: key colors or a new start may have come between.
       undo: () => this.keep(cluster, this.confirmed.get(cluster) ?? { ...chosen, kind: null }),
     });
+  }
+
+  /** Keeps what the user chose for the keys as a whole and shows it on the device. */
+  protected applyToKeys(chosen: ClusterSettings): void {
+    const keys = this.keysCluster();
+    if (keys !== null) {
+      this.apply(keys, chosen);
+    }
   }
 
   /** Keeps the colors the user gave the keys and shows them on the device. */
@@ -340,6 +411,65 @@ export class App {
   }
 
   /**
+   * Reads the battery and the firmware of the device. This is done when a
+   * device is opened and when the user asks, and not on a timer: a
+   * wireless device stays awake while it is asked.
+   *
+   * A failure is shown next to what was read before and not as an error
+   * of the window, unless the device is no longer the open one.
+   */
+  protected readAbout(): void {
+    void this.ask(ABOUT, {
+      send: async () => {
+        try {
+          const about = await this.lighting.about();
+          this.about.set(about);
+          this.aboutReadAt.set(
+            new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          );
+          this.aboutFailure.set(null);
+        } catch (reason) {
+          const { code, message } = toCommandError(reason);
+          if (GONE.has(code)) {
+            throw reason;
+          }
+          this.aboutFailure.set(message);
+        }
+      },
+    });
+  }
+
+  /** Reads the battery and the firmware once a device was opened. */
+  private readAboutOfOpened(): void {
+    if (this.device() !== null) {
+      this.readAbout();
+    }
+  }
+
+  /** A battery as text, such as `3.79 V, on battery`. */
+  protected batteryText({ millivolts, supply }: Battery): string {
+    const supplies: Record<Battery['supply'], string> = {
+      battery: 'on battery',
+      charging: 'charging',
+      full: 'full, on power from outside',
+      notCharging: 'on power from outside, not charging',
+      unknown: 'on power from outside',
+    };
+    return `${(millivolts / 1000).toFixed(2)} V, ${supplies[supply] ?? supplies.unknown}`;
+  }
+
+  /** What a part of a device is, as the label of its line. */
+  protected partLabel(kind: FirmwarePart['kind']): string {
+    const labels: Record<FirmwarePart['kind'], string> = {
+      application: 'Firmware',
+      bootloader: 'Bootloader',
+      hardware: 'Hardware',
+      other: 'Other part',
+    };
+    return labels[kind] ?? labels.other;
+  }
+
+  /**
    * Reads the state of the device again. The device can change it on its
    * own, for example when it was switched off and on.
    */
@@ -398,6 +528,9 @@ export class App {
     this.opened = { device, id };
     this.device.set(device);
     this.setState(device.state);
+    // What was read belongs to the device that was open before.
+    this.about.set(null);
+    this.aboutFailure.set(null);
   }
 
   /**

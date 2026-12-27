@@ -1,0 +1,71 @@
+<div class="flex flex-wrap items-center gap-x-6 gap-y-4">
+  <div
+    class="inline-flex rounded-xl border border-ink-700 bg-ink-950 p-1"
+    role="group"
+    [attr.aria-label]="name() + ' effect'"
+  >
+    @for (option of options(); track option.kind) {
+      <button
+        type="button"
+        class="rounded-lg px-4 py-1.5 text-sm font-medium transition-colors"
+        [class.bg-sun-400]="settings().kind === option.kind"
+        [class.text-ink-950]="settings().kind === option.kind"
+        [class.text-ink-200]="settings().kind !== option.kind"
+        [class.hover:bg-ink-700]="settings().kind !== option.kind"
+        [attr.aria-pressed]="settings().kind === option.kind"
+        (click)="choose(option.kind)"
+      >
+        {{ option.label }}
+      </button>
+    }
+  </div>
+
+  @if (hasColor()) {
+    <div class="flex flex-wrap items-center gap-3">
+      <input
+        #picker
+        type="color"
+        class="h-9 w-12 rounded-lg"
+        [attr.aria-label]="name() + ' color'"
+        [value]="settings().color"
+        (input)="chooseColor(picker.value)"
+      />
+      <span class="font-mono text-xs text-ink-400">{{ settings().color }}</span>
+      <div class="flex flex-wrap gap-2">
+        @for (preset of presets; track preset.color) {
+          <button
+            type="button"
+            class="h-7 w-7 rounded-full border-2 transition-transform hover:scale-110"
+            [class.border-ink-50]="settings().color === preset.color"
+            [class.border-ink-600]="settings().color !== preset.color"
+            [style.background-color]="preset.color"
+            [attr.aria-label]="preset.name"
+            [attr.title]="preset.name"
+            [attr.aria-pressed]="settings().color === preset.color"
+            (click)="chooseColor(preset.color)"
+          ></button>
+        }
+      </div>
+    </div>
+  }
+
+  @if (hasPeriod()) {
+    <div class="flex min-w-0 items-center gap-3">
+      <span class="text-sm text-ink-400">Speed</span>
+      <input
+        #period
+        type="range"
+        class="w-48 max-w-full min-w-0"
+        step="500"
+        [attr.aria-label]="name() + ' length of one run in milliseconds'"
+        [min]="minPeriodMs()"
+        [max]="maxPeriodMs()"
+        [value]="settings().periodMs"
+        (change)="choosePeriod(period.value)"
+      />
+      <span class="text-sm whitespace-nowrap text-ink-200 tabular-nums">
+        {{ periodSeconds() }} s per run
+      </span>
+    </div>
+  }
+</div>

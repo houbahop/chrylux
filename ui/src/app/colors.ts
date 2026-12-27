@@ -21,6 +21,33 @@ export const PRESETS: readonly Preset[] = [
 /** The color of a light that is switched off. */
 export const OFF = '#000000';
 
+/** The color of a key in a picture of keys that show nothing of the application. */
+export const UNLIT = '#1a1e28';
+
+/**
+ * A color of the rainbow as `#rrggbb`. `place` says how far along the
+ * rainbow it is, from 0 to 1.
+ */
+export function rainbow(place: number): string {
+  const sixth = Math.min(Math.max(place, 0), 1) * 6;
+  const rise = sixth % 1;
+  const fall = 1 - rise;
+  const sixths: readonly (readonly number[])[] = [
+    [1, rise, 0],
+    [fall, 1, 0],
+    [0, 1, rise],
+    [0, fall, 1],
+    [rise, 0, 1],
+    [1, 0, fall],
+  ];
+  const shares = sixths[Math.floor(sixth) % 6] ?? [1, 0, 0];
+  const hex = (share: number) =>
+    Math.round(share * 255)
+      .toString(16)
+      .padStart(2, '0');
+  return `#${shares.map(hex).join('')}`;
+}
+
 /** What a color is called: the name of its preset, or the color itself. */
 export function colorName(color: string): string {
   if (color === OFF) {

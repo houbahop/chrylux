@@ -12,6 +12,8 @@
 //! - The session shows an effect, sets the brightness and hands the
 //!   lighting back to the device. It also tells what it shows as a
 //!   [`Lighting`], and shows one that was kept from an earlier session.
+//! - The session reads what the device reports about its battery and its
+//!   firmware, as an [`About`].
 //!
 //! Every value is checked against what the device reported when the session
 //! was opened, and every request still passes the allowlist in the device
@@ -29,6 +31,7 @@
 
 use std::fmt;
 
+use chrylux_info::InfoError;
 use chrylux_lighting::LightingError;
 use chrylux_transport::TransportError;
 
@@ -36,7 +39,7 @@ mod controller;
 mod session;
 
 pub use controller::{Controller, DeviceId, DeviceSummary};
-pub use session::{Capabilities, Lighting, Session, Shown, State};
+pub use session::{About, Capabilities, Lighting, Session, Shown, State};
 
 /// Why a command did not produce a result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +50,9 @@ pub enum ControlError {
     /// A lighting request failed. The inner error says whether anything
     /// was sent.
     Lighting(LightingError),
+    /// Reading the battery or the firmware of the device failed. Nothing
+    /// on the device was changed.
+    Info(InfoError),
     /// The ID does not name a device of the last scan. Nothing was sent.
     UnknownDevice,
     /// The device was there during the scan and can no longer be opened.
@@ -73,6 +79,7 @@ impl fmt::Display for ControlError {
         match self {
             Self::Transport(error) => write!(f, "{error}"),
             Self::Lighting(error) => write!(f, "{error}"),
+            Self::Info(error) => write!(f, "{error}"),
             Self::UnknownDevice => f.write_str("this device is not in the list of the last scan"),
             Self::DeviceGone => f.write_str("the device can no longer be opened"),
             Self::NoDeviceOpen => f.write_str("no device is open"),
@@ -97,6 +104,12 @@ impl From<TransportError> for ControlError {
 impl From<LightingError> for ControlError {
     fn from(error: LightingError) -> Self {
         Self::Lighting(error)
+    }
+}
+
+impl From<InfoError> for ControlError {
+    fn from(error: InfoError) -> Self {
+        Self::Info(error)
     }
 }
 

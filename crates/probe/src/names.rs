@@ -23,6 +23,8 @@ const OTHER_FEATURES: &[(u16, &str)] = &[
     (0x00C2, "DFU control (signed)"),
     (0x00C3, "DFU control"),
     (0x00D0, "DFU"),
+    (0x1000, "battery status"),
+    (0x1004, "unified battery"),
     (0x1010, "charging control"),
     (0x1300, "LED control"),
     (0x1802, "device reset"),
