@@ -14,6 +14,9 @@
 
 set -eu
 
+# The modes of the directories in the package do not depend on who builds it.
+umask 022
+
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$root"
 

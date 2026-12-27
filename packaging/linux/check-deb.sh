@@ -55,8 +55,11 @@ directories=$(echo "$files" | awk '{
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 printf '%s\n%s\n' "$files" "$directories" | LC_ALL=C sort -u > "$work/expected"
+# The size and the time of an entry are taken out of its line, and the
+# path stays whole, also one with blanks in it.
 dpkg-deb --fsys-tarfile "$package" | tar --numeric-owner -t -v |
-    awk '{ print $1, $2, $6 }' | LC_ALL=C sort > "$work/found"
+    sed -E 's/^([^ ]+) +([^ ]+) +[^ ]+ +[^ ]+ +[^ ]+ /\1 \2 /' |
+    LC_ALL=C sort > "$work/found"
 if ! diff "$work/expected" "$work/found" > "$work/difference"; then
     echo "check-deb: the package differs from what is expected:" >&2
     echo "  (<: expected and not found, >: found and not expected)" >&2
