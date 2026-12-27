@@ -440,10 +440,9 @@ fn show_kept_profile<T: Transport>(
     }
     let failure = match shown {
         Ok(true) => None,
-        Ok(false) => {
-            eprintln!("chrylux: the device took the lighting back while a profile was shown");
-            None
-        }
+        // The device took the lighting back in between. It shows what was
+        // sent after that, and the session holds no more than that.
+        Ok(false) => Some(CommandError::profile_in_part()),
         Err(error) => Some(CommandError::from(error)),
     };
     Ok(ProfileShownView {
@@ -621,6 +620,39 @@ mod tests {
         assert_eq!(profile.shown, LightingView::from(&keys));
         assert_eq!(session.lighting(), &keys);
         assert_eq!(kept.of("Kb"), Some(&keys));
+        std::mem::forget(session);
+    }
+
+    #[test]
+    fn profile_is_reported_as_shown_in_part_when_the_device_took_the_lighting_back() {
+        let now = Instant::now();
+        let mut kept = Kept::load(None);
+        kept.save_profile("Kb", "Work", &on_both(RED), now).unwrap();
+
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]));
+        transport.queue_report(reply(EFFECTS, SET_EFFECT, &[]));
+        // The device has the lighting again, and the host takes it once
+        // more: the effect on the keys is gone.
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]));
+        transport.queue_report(reply(EFFECTS, SET_EFFECT, &[]));
+        let mut session = open(&mut transport);
+
+        let profile = show_kept_profile(&mut session, &mut kept, "Work", now).unwrap();
+        let logo = Lighting::new(
+            BTreeMap::from([(1, Effect::Static { color: RED })]),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            profile.failure.map(|failure| failure.code),
+            Some("profile_shown_in_part")
+        );
+        assert_eq!(profile.shown, LightingView::from(&logo));
+        assert_eq!(kept.of("Kb"), Some(&logo));
         std::mem::forget(session);
     }
 

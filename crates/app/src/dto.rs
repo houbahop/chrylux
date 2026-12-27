@@ -364,7 +364,8 @@ fn parse_color(text: &str) -> Result<Rgb, CommandError> {
 pub struct ProfileShownView {
     /// What the device shows for the application afterwards. Without a
     /// failure that is the profile, next to what the profile does not
-    /// name. After a failure it is as much as the device confirmed.
+    /// name. After a failure it is as much as the device confirmed and
+    /// still shows.
     pub shown: LightingView,
     /// Why the device does not show all of the profile, if it does not.
     pub failure: Option<CommandError>,
@@ -423,6 +424,16 @@ impl CommandError {
         Self {
             code: "unknown_profile",
             message: "the device has no profile of this name".to_owned(),
+        }
+    }
+
+    /// The error for a profile of which the device shows a part: it took
+    /// the lighting back while the profile was shown, and what was sent
+    /// before that is gone.
+    pub fn profile_in_part() -> Self {
+        Self {
+            code: "profile_shown_in_part",
+            message: "the device took the lighting back and shows a part of the profile".to_owned(),
         }
     }
 
@@ -530,6 +541,10 @@ mod tests {
         );
         assert_eq!(CommandError::unknown_profile().code, "unknown_profile");
         assert_eq!(CommandError::no_profiles().code, "no_profiles");
+        assert_eq!(
+            CommandError::profile_in_part().code,
+            "profile_shown_in_part"
+        );
     }
 
     #[test]
