@@ -122,6 +122,9 @@ fn main() -> ExitCode {
             let page = page(app.state::<tray::Tray>().on_close(), second_start_returns);
             WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App(page.into()))
                 .title("Chrylux")
+                // The window is dark whatever the system is set to, so its
+                // frame is asked to be dark as well.
+                .theme(Some(tauri::Theme::Dark))
                 .inner_size(1180.0, 720.0)
                 .min_inner_size(640.0, 480.0)
                 .on_navigation(is_app_url)
