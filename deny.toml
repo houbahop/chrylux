@@ -24,6 +24,13 @@ allow = [
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
 
+# The fuzzer is a tool for tests in a workspace of its own, `fuzz`, and no
+# part of the application. It carries libFuzzer, which is under the NCSA
+# license, a permissive one.
+[[licenses.exceptions]]
+allow = ["NCSA"]
+crate = "libfuzzer-sys"
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

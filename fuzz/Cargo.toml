@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Fuzz targets for what Chrylux reads from a device and from its file.
+# They are a workspace of their own: they need a nightly toolchain and
+# compile libFuzzer, which is C++, and neither is part of the application.
+
+[package]
+name = "chrylux-fuzz"
+description = "Fuzz targets for the parsers of Chrylux"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+chrylux-control = { path = "../crates/control" }
+chrylux-device = { path = "../crates/device" }
+chrylux-hidpp = { path = "../crates/hidpp" }
+chrylux-lighting = { path = "../crates/lighting" }
+chrylux-policy = { path = "../crates/policy" }
+chrylux-store = { path = "../crates/store" }
+chrylux-transport = { path = "../crates/transport" }
+libfuzzer-sys = "0.4"
+
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "saved_lighting"
+path = "fuzz_targets/saved_lighting.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "device"
+path = "fuzz_targets/device.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session"
+path = "fuzz_targets/session.rs"
+test = false
+doc = false
+bench = false

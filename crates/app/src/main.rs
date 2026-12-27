@@ -31,6 +31,10 @@
 //! again when the device is opened, see [`kept`]. So are the profiles of a
 //! device. The user interface names a profile and nothing else of that
 //! file: the lighting in it is what a device confirmed.
+//!
+//! A release build has no developer tools, and it shows its window only
+//! in an environment that does not switch on the debugging interface of
+//! the web view, see [`environment`].
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![cfg_attr(
@@ -45,6 +49,7 @@
 
 mod commands;
 mod dto;
+mod environment;
 mod instance;
 mod kept;
 mod tray;
@@ -60,7 +65,21 @@ use instance::Start;
 const MAIN_WINDOW: &str = "main";
 
 fn main() -> ExitCode {
-    // Before anything else: a second start must not open a device.
+    // First of all: the process that shows the window is one that the
+    // environment has no say in.
+    match environment::start() {
+        environment::Start::Here => {}
+        environment::Start::Elsewhere => return ExitCode::SUCCESS,
+        environment::Start::Failed(reason) => {
+            eprintln!(
+                "chrylux: not started, because variables for the web view are set \
+                 and a start without them failed: {reason}"
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+
+    // Before the device thread: a second start must not open a device.
     let instance = match instance::start() {
         Start::First(instance) => Some(instance),
         Start::AlreadyRunning(asked) => {
