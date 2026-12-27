@@ -109,7 +109,7 @@ impl Kept {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -118,17 +118,17 @@ mod tests {
     use chrylux_lighting::effects::Effect;
 
     /// A directory for one test, removed when the test ends.
-    struct TestDirectory(PathBuf);
+    pub(crate) struct TestDirectory(PathBuf);
 
     impl TestDirectory {
-        fn new(test: &str) -> Self {
+        pub(crate) fn new(test: &str) -> Self {
             let name = format!("chrylux-kept-{}-{test}", std::process::id());
             let path = std::env::temp_dir().join(name);
             let _ = std::fs::remove_dir_all(&path);
             Self(path)
         }
 
-        fn file(&self) -> LightingFile {
+        pub(crate) fn file(&self) -> LightingFile {
             LightingFile::in_directory(self.0.clone())
         }
     }
@@ -139,14 +139,14 @@ mod tests {
         }
     }
 
-    fn lighting(color: Rgb) -> Lighting {
+    pub(crate) fn lighting(color: Rgb) -> Lighting {
         Lighting::new(
             BTreeMap::from([(0, Effect::Static { color })]),
             BTreeMap::new(),
         )
     }
 
-    const RED: Rgb = Rgb::new(0xFF, 0, 0);
+    pub(crate) const RED: Rgb = Rgb::new(0xFF, 0, 0);
     const BLUE: Rgb = Rgb::new(0, 0, 0xFF);
 
     #[test]

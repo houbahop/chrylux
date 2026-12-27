@@ -367,6 +367,7 @@ pub async fn hand_back(state: State<'_, AppState>) -> Result<(), CommandError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kept::tests::{RED, TestDirectory, lighting};
 
     #[test]
     fn worker_with_something_to_do_does_not_wait_for_work_without_end() {
@@ -382,6 +383,67 @@ mod tests {
         drop(jobs);
         assert!(next_job(&inbox, short).is_none());
         assert!(next_job(&inbox, None).is_none());
+    }
+
+    #[test]
+    fn worker_writes_what_is_kept_while_no_command_comes() {
+        let directory = TestDirectory::new("worker-idle");
+        let state = AppState::start_with(Some(directory.file())).unwrap();
+
+        let mut noted = state
+            .submit(|core| {
+                core.kept.note(Some("Kb"), &lighting(RED), Instant::now());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(noted.blocking_recv(), Some(Ok(())));
+
+        // No further command is sent. The worker wakes up for the file.
+        let patience = Instant::now() + Duration::from_secs(30);
+        while !directory.file().path().exists() {
+            assert!(Instant::now() < patience, "the file was not written");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let read = Kept::load(Some(directory.file()));
+        assert_eq!(read.of("Kb"), Some(&lighting(RED)));
+
+        // And it waits for commands without end again afterwards.
+        let mut asked = state
+            .submit(|core| Ok(core.wait(Instant::now()).is_none()))
+            .unwrap();
+        assert_eq!(asked.blocking_recv(), Some(Ok(true)));
+        state.shut_down();
+    }
+
+    #[test]
+    fn ending_writes_what_is_kept_without_waiting_for_its_moment() {
+        let directory = TestDirectory::new("worker-end");
+        let state = AppState::start_with(Some(directory.file())).unwrap();
+
+        // The change is made when the application is already ending, so
+        // its moment has not come when the worker stops.
+        let (release, gate) = mpsc::channel::<()>();
+        let (started, running) = mpsc::channel::<()>();
+        let mut noted = state
+            .submit(move |core| {
+                let _ = started.send(());
+                let _ = gate.recv();
+                core.kept.note(Some("Kb"), &lighting(RED), Instant::now());
+                Ok(core
+                    .kept
+                    .due_in(Instant::now())
+                    .is_some_and(|due| !due.is_zero()))
+            })
+            .unwrap();
+        running.recv().unwrap();
+        let thread = state.begin_shut_down().unwrap();
+        release.send(()).unwrap();
+        thread.join().unwrap();
+
+        // It was not due, and it is in the file.
+        assert_eq!(noted.blocking_recv(), Some(Ok(true)));
+        let read = Kept::load(Some(directory.file()));
+        assert_eq!(read.of("Kb"), Some(&lighting(RED)));
     }
 
     #[test]
