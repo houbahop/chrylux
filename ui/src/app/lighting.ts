@@ -86,6 +86,17 @@ export interface ShownLighting {
   readonly keyColors: readonly KeyColor[];
 }
 
+/** What came of showing a profile. */
+export interface ProfileShown {
+  /**
+   * What the device shows for the application afterwards. After a failure
+   * that is as much of the profile as the device confirmed.
+   */
+  readonly shown: ShownLighting;
+  /** Why the device does not show all of the profile, if it does not. */
+  readonly failure: CommandError | null;
+}
+
 /** What showing an effect did besides the effect itself. */
 export interface EffectShown {
   /**
@@ -161,9 +172,12 @@ export class Lighting {
     return invoke<string[]>('save_profile', { name });
   }
 
-  /** Shows a profile of the open device. Returns what the device shows then. */
-  showProfile(name: string): Promise<ShownLighting> {
-    return invoke<ShownLighting>('show_profile', { name });
+  /**
+   * Shows a profile of the open device. Returns what the device shows
+   * then, also if it could not show all of the profile.
+   */
+  showProfile(name: string): Promise<ProfileShown> {
+    return invoke<ProfileShown>('show_profile', { name });
   }
 
   /** Gives up a profile of the open device. Returns the names of its profiles. */

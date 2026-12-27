@@ -358,6 +358,18 @@ fn parse_color(text: &str) -> Result<Rgb, CommandError> {
     })
 }
 
+/// What came of showing a profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileShownView {
+    /// What the device shows for the application afterwards. Without a
+    /// failure that is the profile, next to what the profile does not
+    /// name. After a failure it is as much as the device confirmed.
+    pub shown: LightingView,
+    /// Why the device does not show all of the profile, if it does not.
+    pub failure: Option<CommandError>,
+}
+
 /// Why a command failed, for the user interface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommandError {
@@ -426,6 +438,7 @@ impl CommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn effect(json: &str) -> Result<EffectSettings, serde_json::Error> {
         serde_json::from_str(json)
@@ -625,6 +638,30 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&entry).unwrap(),
             r#"{"id":7,"name":"Kb"}"#
+        );
+
+        let lighting = Lighting::new(
+            BTreeMap::from([(1, Effect::Off)]),
+            BTreeMap::from([(4, Rgb::new(0xFF, 0, 0))]),
+        );
+        let mut profile = ProfileShownView {
+            shown: LightingView::from(&lighting),
+            failure: None,
+        };
+        let shown = concat!(
+            r#"{"effects":[{"cluster":1,"effect":{"kind":"off"}}],"#,
+            r##""keyColors":[{"zone":4,"color":"#ff0000"}]}"##,
+        );
+        assert_eq!(
+            serde_json::to_string(&profile).unwrap(),
+            format!(r#"{{"shown":{shown},"failure":null}}"#)
+        );
+        profile.failure = Some(CommandError::unknown_profile());
+        assert_eq!(
+            serde_json::to_string(&profile).unwrap(),
+            format!(
+                r#"{{"shown":{shown},"failure":{{"code":"unknown_profile","message":"the device has no profile of this name"}}}}"#
+            )
         );
     }
 }

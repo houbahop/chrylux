@@ -312,9 +312,13 @@ export class App {
     void this.ask(SHOW_PROFILE, {
       send: async () => {
         const device = this.device();
-        const shown = await this.lighting.showProfile(name);
+        const { shown, failure } = await this.lighting.showProfile(name);
         if (device !== null) {
           this.adopt(shown, device);
+        }
+        if (failure !== null) {
+          // The controls show what the device confirmed, next to the reason.
+          throw failure;
         }
       },
     });

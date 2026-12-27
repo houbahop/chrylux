@@ -393,8 +393,9 @@ impl<T: Transport> Session<T> {
     /// Key colors of `wanted` take the place of the ones the keys show:
     /// the keys are made dark first, so that a key without a color in
     /// `wanted` has none afterwards. A cluster that `wanted` does not name
-    /// keeps what it shows. So do the keys if a part of `wanted` fails
-    /// before their turn.
+    /// keeps what it shows. So do the keys, with their colors, if `wanted`
+    /// has neither an effect nor colors for them, or if a part of `wanted`
+    /// fails before their turn.
     ///
     /// The lighting can come from a file, so all of it is checked against
     /// what the device reported before anything is sent: if the device
@@ -2065,6 +2066,38 @@ mod tests {
             page[1] = number;
             transport.queue_report(long(KEYS, 0, &page));
         }
+    }
+
+    #[test]
+    fn key_colors_stay_when_kept_lighting_has_nothing_for_the_keys() {
+        let red = Rgb::new(0xFF, 0, 0);
+        let logo_alone = Lighting::new(BTreeMap::from([(1, RED)]), BTreeMap::new());
+
+        let mut transport = MockTransport::new();
+        queue_open_with_logo_and_keys(&mut transport);
+        // Red on one key.
+        queue_take(&mut transport);
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(long(KEYS, 1, &[]));
+        transport.queue_report(long(KEYS, 7, &[]));
+        // The effect on the logo.
+        transport.queue_report(long(EFFECTS, CONTROL, &HOST_HAS_IT));
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+
+        let mut session = open(&mut transport);
+        session.show_key_colors(&[(1, red)]).unwrap();
+        assert_eq!(session.show_lighting(&logo_alone), Ok(true));
+        // The keys are not named, so nothing is sent for them.
+        assert!(session.key_colors_shown);
+        assert_eq!(session.lighting().key_colors(), &BTreeMap::from([(1, red)]));
+        assert_eq!(session.lighting().effects().get(&1), Some(&RED));
+        std::mem::forget(session);
+        let sent = writes(&transport);
+        assert_eq!(sent.last(), Some(&static_red_on(1)));
+        assert_eq!(sent.iter().filter(|request| **request == dark()).count(), 1);
+        assert_eq!(sent.len(), 5);
     }
 
     #[test]

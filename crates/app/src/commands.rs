@@ -34,8 +34,8 @@ use tauri::State;
 use tauri::async_runtime::Receiver;
 
 use crate::dto::{
-    CommandError, DeviceEntry, DeviceView, EffectSettings, KeyColorInput, LightingView, ShownView,
-    StateView, key_colors,
+    CommandError, DeviceEntry, DeviceView, EffectSettings, KeyColorInput, LightingView,
+    ProfileShownView, ShownView, StateView, key_colors,
 };
 use crate::kept::Kept;
 
@@ -395,11 +395,14 @@ pub async fn save_profile(
 
 /// Shows the profile `name` of the open device and returns what the
 /// device shows then. That is also what is kept as chosen for the device.
+///
+/// A failure after the profile was looked up is part of what is returned,
+/// next to what the device shows in spite of it.
 #[tauri::command]
 pub async fn show_profile(
     state: State<'_, AppState>,
     name: String,
-) -> Result<LightingView, CommandError> {
+) -> Result<ProfileShownView, CommandError> {
     state
         .run(move |core| {
             let session = core.controller.session()?;
@@ -412,13 +415,15 @@ pub async fn show_profile(
 /// device shows then as what the user chose for it.
 ///
 /// That is kept also if the profile could be shown in part only: the part
-/// that the device confirmed is what it shows from then on.
+/// that the device confirmed is what it shows from then on. The failure
+/// is returned together with it, so that the user interface can follow
+/// what the device shows.
 fn show_kept_profile<T: Transport>(
     session: &mut Session<T>,
     kept: &mut Kept,
     name: &str,
     now: Instant,
-) -> Result<LightingView, CommandError> {
+) -> Result<ProfileShownView, CommandError> {
     let device = session
         .reported_name()
         .ok_or_else(CommandError::no_profiles)?
@@ -433,10 +438,18 @@ fn show_kept_profile<T: Transport>(
     if !session.lighting().is_empty() {
         kept.note(Some(&device), session.lighting(), now);
     }
-    if !shown? {
-        eprintln!("chrylux: the device took the lighting back while a profile was shown");
-    }
-    Ok(LightingView::from(session.lighting()))
+    let failure = match shown {
+        Ok(true) => None,
+        Ok(false) => {
+            eprintln!("chrylux: the device took the lighting back while a profile was shown");
+            None
+        }
+        Err(error) => Some(CommandError::from(error)),
+    };
+    Ok(ProfileShownView {
+        shown: LightingView::from(session.lighting()),
+        failure,
+    })
 }
 
 /// Gives up the profile `name` of the open device. Returns the names of
@@ -574,8 +587,9 @@ mod tests {
         assert_eq!(unknown.code, "unknown_profile");
         assert_eq!(kept.of("Kb"), None);
 
-        let shown = show_kept_profile(&mut session, &mut kept, "Work", now).unwrap();
-        assert_eq!(shown.effects.len(), 2);
+        let profile = show_kept_profile(&mut session, &mut kept, "Work", now).unwrap();
+        assert_eq!(profile.failure, None);
+        assert_eq!(profile.shown, LightingView::from(&on_both(RED)));
         assert_eq!(kept.of("Kb"), Some(&on_both(RED)));
         std::mem::forget(session);
     }
@@ -596,12 +610,15 @@ mod tests {
         transport.queue_report(refusal());
         let mut session = open(&mut transport);
 
-        assert!(show_kept_profile(&mut session, &mut kept, "Work", now).is_err());
+        let profile = show_kept_profile(&mut session, &mut kept, "Work", now).unwrap();
         // The keys show the profile, and that is what is shown again.
         let keys = Lighting::new(
             BTreeMap::from([(0, Effect::Static { color: RED })]),
             BTreeMap::new(),
         );
+        // The failure comes with what the device shows in spite of it.
+        assert!(profile.failure.is_some());
+        assert_eq!(profile.shown, LightingView::from(&keys));
         assert_eq!(session.lighting(), &keys);
         assert_eq!(kept.of("Kb"), Some(&keys));
         std::mem::forget(session);
@@ -621,7 +638,9 @@ mod tests {
         transport.queue_report(refusal());
         let mut session = open(&mut transport);
 
-        assert!(show_kept_profile(&mut session, &mut kept, "Work", now).is_err());
+        let profile = show_kept_profile(&mut session, &mut kept, "Work", now).unwrap();
+        assert!(profile.failure.is_some());
+        assert!(profile.shown.effects.is_empty());
         assert!(session.lighting().is_empty());
         assert_eq!(kept.of("Kb"), Some(&lighting(RED)));
         std::mem::forget(session);
