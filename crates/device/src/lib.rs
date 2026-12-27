@@ -345,6 +345,9 @@ pub struct Device<T> {
     indexes: BTreeMap<FeatureId, u8>,
     /// Events the device sent since they were last asked for.
     events: usize,
+    /// Whether a request failed, since this was last asked, in a way after
+    /// which another device can answer.
+    out_of_reach: bool,
 }
 
 impl<T: Transport> Device<T> {
@@ -360,6 +363,7 @@ impl<T: Transport> Device<T> {
             in_step_at: Some(0),
             indexes: BTreeMap::new(),
             events: 0,
+            out_of_reach: false,
         }
     }
 
@@ -428,6 +432,23 @@ impl<T: Transport> Device<T> {
     /// have taken its place, and that device assigns its own indexes.
     pub fn forget_features(&mut self) {
         self.indexes.clear();
+    }
+
+    /// Whether a request failed, since this was last asked, in a way after
+    /// which another device can answer at the same address: without a
+    /// reply, with a HID++ 1.0 error, or with a read that failed before
+    /// the request was sent. The handle has forgotten the feature indexes
+    /// each time. Whoever knows the device by more than its address has
+    /// reason to look at it again.
+    pub fn take_out_of_reach(&mut self) -> bool {
+        std::mem::take(&mut self.out_of_reach)
+    }
+
+    /// Notes that the device that answers next can be another one, and
+    /// forgets the feature indexes, which that device assigns on its own.
+    fn note_out_of_reach(&mut self) {
+        self.indexes.clear();
+        self.out_of_reach = true;
     }
 
     /// Counts `frame` if it is an event of this device: a report with a
@@ -617,7 +638,7 @@ impl<T: Transport> Device<T> {
     fn mark_unanswered(&mut self, software_id: u8) {
         self.in_step_at = None;
         self.software_ids.retire(software_id);
-        self.indexes.clear();
+        self.note_out_of_reach();
     }
 
     /// Writes one request and waits for the reply that belongs to it.
@@ -652,7 +673,7 @@ impl<T: Transport> Device<T> {
             // A transport that failed can come back with another device,
             // which assigns its own feature indexes.
             Err(error) => {
-                self.indexes.clear();
+                self.note_out_of_reach();
                 return Err(error);
             }
         }
@@ -702,7 +723,7 @@ impl<T: Transport> Device<T> {
                     // reach the device, or from a device without features.
                     // The device that answers next may be another one, so
                     // the indexes learned so far are forgotten.
-                    self.indexes.clear();
+                    self.note_out_of_reach();
                     return Err(DeviceError::Hidpp10(code));
                 }
                 None if belongs(&frame) => return Ok(frame),
@@ -1388,6 +1409,46 @@ mod tests {
             .map(|request| request[2])
             .collect();
         assert_eq!(asked, [0x00, 0x05, 0x00, 0x07]);
+    }
+
+    #[test]
+    fn requests_that_leave_the_device_in_doubt_are_reported_once() {
+        // Without a reply.
+        let mut transport = MockTransport::new();
+        let mut silent = device(&mut transport);
+        assert!(!silent.take_out_of_reach());
+        assert_eq!(silent.protocol_version(), Err(DeviceError::Timeout));
+        assert!(silent.take_out_of_reach());
+        assert!(!silent.take_out_of_reach());
+
+        // With a HID++ 1.0 error.
+        let mut transport = MockTransport::new();
+        transport.queue_report([
+            0x10,
+            DEVICE_INDEX,
+            0x8F,
+            0x00,
+            0x10 | SOFTWARE_ID,
+            0x09,
+            0x00,
+        ]);
+        let mut unreachable = device(&mut transport);
+        assert_eq!(unreachable.protocol_version(), Err(DeviceError::Hidpp10(9)));
+        assert!(unreachable.take_out_of_reach());
+
+        // With a read that failed before the request was sent.
+        let mut transport = MockTransport::new();
+        transport.queue_waiting_read_error(TransportError::Io("failed".to_owned()));
+        let mut failing = device(&mut transport);
+        assert!(failing.protocol_version().is_err());
+        assert!(failing.take_out_of_reach());
+
+        // Not with a refusal of the device itself, or with an answer.
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+        let mut answering = device(&mut transport);
+        answering.protocol_version().unwrap();
+        assert!(!answering.take_out_of_reach());
     }
 
     #[test]

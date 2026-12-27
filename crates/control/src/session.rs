@@ -485,6 +485,12 @@ impl<T: Transport> Session<T> {
                 return Err(error.into());
             }
         }
+        // A request that failed says as much as an event: the device was
+        // out of reach, and no event has to follow when another one
+        // answers.
+        if self.device.take_out_of_reach() {
+            self.in_doubt = true;
+        }
         if !self.in_doubt {
             return Ok(());
         }
@@ -1709,8 +1715,12 @@ mod tests {
         // not known.
         transport.queue_report(long(EFFECTS, CONTROL, &HOST_HAS_IT));
         transport.queue_read_error(TransportError::Io("lost".to_owned()));
-        // Blue on another key. The keys are made dark first.
+        // Blue on another key. After the request without a reply the name
+        // is compared, and the keys are made dark first.
         transport.queue_report(later(0, 1, &[4, 2, 1]));
+        transport.queue_report(later(0, 0, &[NAME, 0, 0]));
+        transport.queue_report(later(NAME, 0, &[2]));
+        transport.queue_report(later(NAME, 1, b"Kb"));
         transport.queue_report(later(0, 0, &[EFFECTS, 0, 0]));
         transport.queue_report(later(EFFECTS, CONTROL, &HOST_HAS_IT));
         transport.queue_report(later(EFFECTS, SET_EFFECT, &[]));
@@ -2172,6 +2182,41 @@ mod tests {
         assert_eq!(attend_at(&mut session, start, 10), Ok(false));
         assert_eq!(asked(&session), count + 6);
         std::mem::forget(session);
+    }
+
+    #[test]
+    fn command_after_a_request_that_failed_compares_the_name() {
+        // What a receiver answers for a device it cannot reach.
+        let unreachable = vec![
+            0x10,
+            DEVICE_INDEX,
+            0x8F,
+            EFFECTS,
+            (CONTROL << 4) | SOFTWARE_ID,
+            0x09,
+            0x00,
+        ];
+
+        let mut transport = MockTransport::new();
+        queue_open_with_power(&mut transport);
+        queue_first_effect(&mut transport);
+        transport.queue_report(unreachable);
+        // Another device answers afterwards, and it sent no event.
+        queue_name(&mut transport, b"Xy");
+
+        let mut session = open(&mut transport);
+        session.show_effect(0, RED).unwrap();
+        assert!(session.show_effect(0, RED).is_err());
+        assert!(!session.is_gone());
+
+        assert_eq!(session.set_brightness(50), Err(ControlError::DeviceChanged));
+        assert!(session.is_gone());
+        drop(session);
+
+        assert_eq!(
+            writes(&transport),
+            vec![long(EFFECTS, CONTROL, &TAKEN), static_red()]
+        );
     }
 
     #[test]
