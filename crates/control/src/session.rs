@@ -619,7 +619,7 @@ impl<T: Transport> Session<T> {
             // The request that follows can put the host in control also if
             // its reply is lost and the way back fails as well.
             self.start_over();
-            Self::take_control(&mut self.device, &mut self.before, saved)?;
+            self.take_control(saved)?;
         }
         let woke = self.capabilities.power && effects::ensure_active(&mut self.device)?;
         if woke {
@@ -657,22 +657,30 @@ impl<T: Transport> Session<T> {
     /// request is lost, the device can be under host control all the same,
     /// and the saved state is what lets a later handback put that right.
     /// It is written back at once, and it stays saved if that fails too.
-    fn take_control(
-        device: &mut Device<T>,
-        before: &mut Option<Control>,
-        saved: Control,
-    ) -> Result<(), LightingError> {
-        *before = Some(saved);
-        let Err(taking) = effects::set_control(device, Control::HOST) else {
+    ///
+    /// The request can have failed because the device is out of reach, and
+    /// another one can answer by now. The way back is therefore a write
+    /// like any other: the device is made sure of first. If that cannot be
+    /// done, the state stays saved, and if another device answers, the
+    /// error is [`ControlError::DeviceChanged`] and nothing is written.
+    fn take_control(&mut self, saved: Control) -> Result<(), ControlError> {
+        self.before = Some(saved);
+        let Err(taking) = effects::set_control(&mut self.device, Control::HOST) else {
             return Ok(());
         };
-        Err(match Self::restore(device, before) {
+        let restoring = match self.verify() {
+            Ok(()) => Self::restore(&mut self.device, &mut self.before),
+            Err(ControlError::Lighting(unsure)) => Err(unsure),
+            Err(other) => return Err(other),
+        };
+        Err(match restoring {
             Ok(()) => taking,
             Err(restoring) => LightingError::ControlNotRestored {
                 taking: Box::new(taking),
                 restoring: Box::new(restoring),
             },
-        })
+        }
+        .into())
     }
 
     /// Writes the saved control state back and forgets it. It stays saved
@@ -2489,6 +2497,78 @@ mod tests {
         ));
         assert!(!session.wants_attention());
         std::mem::forget(session);
+    }
+
+    /// What a receiver answers for a device it cannot reach, to the request
+    /// for a function of a feature.
+    fn unreachable(feature_index: u8, function: u8) -> Vec<u8> {
+        vec![
+            0x10,
+            DEVICE_INDEX,
+            0x8F,
+            feature_index,
+            (function << 4) | SOFTWARE_ID,
+            0x09,
+            0x00,
+        ]
+    }
+
+    #[test]
+    fn way_back_from_a_failed_take_does_not_go_to_another_device() {
+        let mut transport = MockTransport::new();
+        queue_open_with_power(&mut transport);
+        // The device is asked for control and is out of reach by then.
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(unreachable(EFFECTS, CONTROL));
+        // Another device answers when the state is to be written back.
+        queue_name(&mut transport, b"Xy");
+
+        let mut session = open(&mut transport);
+        assert_eq!(
+            session.show_effect(0, RED),
+            Err(ControlError::DeviceChanged)
+        );
+        assert!(session.is_gone());
+        drop(session);
+
+        // The request for control is the only one that set anything.
+        assert_eq!(writes(&transport), vec![long(EFFECTS, CONTROL, &TAKEN)]);
+    }
+
+    #[test]
+    fn way_back_from_a_failed_take_waits_for_a_device_that_can_be_told() {
+        let handback = long(EFFECTS, CONTROL, &[0x01, 0x02, 0x06]);
+
+        let mut transport = MockTransport::new();
+        queue_open_with_power(&mut transport);
+        // The device is asked for control and is out of reach, also for
+        // its name.
+        transport.queue_report(long(EFFECTS, CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(unreachable(EFFECTS, CONTROL));
+        transport.queue_report(lookup(NAME));
+        transport.queue_report(unreachable(NAME, 0));
+        // Later it answers, and the state is written back.
+        queue_name(&mut transport, b"Kb");
+        transport.queue_report(lookup(EFFECTS));
+        transport.queue_report(handback.clone());
+
+        let mut session = open(&mut transport);
+        assert!(matches!(
+            session.show_effect(0, RED),
+            Err(ControlError::Lighting(
+                LightingError::ControlNotRestored { .. }
+            ))
+        ));
+        assert!(!session.is_gone());
+        assert_eq!(writes(session.device.transport()).len(), 1);
+
+        assert_eq!(session.hand_back(), Ok(()));
+        drop(session);
+
+        assert_eq!(
+            writes(&transport),
+            vec![long(EFFECTS, CONTROL, &TAKEN), handback]
+        );
     }
 
     #[test]
