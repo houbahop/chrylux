@@ -4,12 +4,13 @@
 # Builds the Debian package of Chrylux.
 #
 # The package holds the application, its entry for the desktop, its icons
-# and the udev rule, all of them from this repository, and nothing else.
+# and the udev rule, all of them from this repository, the licenses of what
+# is compiled into the application, and nothing else.
 # The libraries it depends on are worked out from the binary.
 #
 # Run it on the kind of system the package is for, after the user interface
-# was built (see the README). It needs the Rust toolchain, binutils and
-# dpkg-dev.
+# was built (see the README). It needs the Rust toolchain, binutils,
+# dpkg-dev and cargo-about.
 # The package is written to target/package.
 
 set -eu
@@ -46,6 +47,28 @@ install -D -m 0644 packaging/linux/chrylux.desktop \
 install -D -m 0644 packaging/linux/70-chrylux.rules \
     "$stage/usr/lib/udev/rules.d/70-chrylux.rules"
 install -D -m 0644 packaging/linux/copyright "$stage/usr/share/doc/chrylux/copyright"
+
+# The licenses of the crates in the binary, for this system only, and
+# after them the licenses of the packages in the user interface, which
+# its build wrote.
+if [ ! -f ui/dist/3rdpartylicenses.txt ]; then
+    echo "build-deb: the build of the user interface wrote no licenses" >&2
+    exit 1
+fi
+target=$(rustc -vV | sed -n 's/^host: //p')
+if [ -z "$target" ]; then
+    echo "build-deb: rustc did not name the system it builds for" >&2
+    exit 1
+fi
+notices=$stage/usr/share/doc/chrylux/THIRD-PARTY-LICENSES.txt
+cargo about generate --locked --fail --target "$target" -m crates/app/Cargo.toml \
+    -o "$notices" packaging/third-party-licenses.hbs
+rule='=============================================================================='
+{
+    printf '\n%s\nPackages in the user interface\n%s\n\n' "$rule" "$rule"
+    tr -d '\r' < ui/dist/3rdpartylicenses.txt
+} >> "$notices"
+chmod 0644 "$notices"
 (cd assets/icon/hicolor && find . -type f) | LC_ALL=C sort | while IFS= read -r icon; do
     install -D -m 0644 "assets/icon/hicolor/$icon" "$stage/usr/share/icons/hicolor/$icon"
 done
