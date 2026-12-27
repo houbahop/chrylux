@@ -98,7 +98,7 @@ sudo apt install ./target/package/chrylux_0.1.0_amd64.deb
 
 The rule applies to a device when it is connected, so a receiver that was plugged in before has to be plugged in again. Without the package, the rule can be copied to `/etc/udev/rules.d/` by hand.
 
-`packaging/linux/check-deb.sh` checks a package: that it holds the expected files and no others, each owned by root and with the expected mode, and no script. CI builds the package and runs that check.
+`packaging/linux/check-deb.sh` checks a package: that it holds every file and directory this repository puts into it and no other, each owned by root and with the mode it is meant to have, and no script. CI builds the package and runs that check.
 
 On Linux, Chrylux has been run without a device only, in a container with a virtual display and Debian 13: the package was built, installed and removed, the window came up, a scan found nothing, and a second start left the first one running. The rule passed the syntax check of `udevadm` and has not been used with a device.
 

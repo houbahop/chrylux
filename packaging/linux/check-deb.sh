@@ -1,9 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Checks what a Debian package of Chrylux holds: the files that are
-# expected and no others, none of them writable by others or run with the
-# rights of its owner, and nothing that runs at installation or removal.
+# Checks what a Debian package of Chrylux holds: every file and directory
+# that this repository puts into it and no other, each owned by root and
+# with the mode it is meant to have, and nothing that runs at installation
+# or removal.
+#
+# The icons are the ones in assets/icon/hicolor, so the script is run from
+# a copy of the repository.
 #
 # Usage: check-deb.sh PACKAGE
 
@@ -14,6 +18,7 @@ if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
     exit 2
 fi
 package=$1
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 failed=0
 
 dpkg-deb --info "$package"
@@ -26,27 +31,36 @@ if [ "$control" != "./control " ]; then
     failed=1
 fi
 
-expected='^\./usr/(bin/chrylux|lib/udev/rules\.d/70-chrylux\.rules|share/applications/chrylux\.desktop|share/doc/chrylux/copyright|share/icons/hicolor/[0-9a-z]+/apps/chrylux(-symbolic)?\.(png|svg))$'
-unexpected=$(dpkg-deb --fsys-tarfile "$package" | tar -t | grep -v '/$' | grep -v -E "$expected" || true)
-if [ -n "$unexpected" ]; then
-    echo "check-deb: files that are not expected:" >&2
-    echo "$unexpected" >&2
-    failed=1
-fi
-for needed in ./usr/bin/chrylux ./usr/lib/udev/rules.d/70-chrylux.rules \
-    ./usr/share/applications/chrylux.desktop; do
-    if ! dpkg-deb --fsys-tarfile "$package" | tar -t | grep -q -x -F "$needed"; then
-        echo "check-deb: missing: $needed" >&2
-        failed=1
-    fi
-done
+# Each entry as its type and mode, the numbers of its owner and group, and
+# its path. The binary alone can be run.
+files=$(
+    echo "-rwxr-xr-x 0/0 ./usr/bin/chrylux"
+    echo "-rw-r--r-- 0/0 ./usr/lib/udev/rules.d/70-chrylux.rules"
+    echo "-rw-r--r-- 0/0 ./usr/share/applications/chrylux.desktop"
+    echo "-rw-r--r-- 0/0 ./usr/share/doc/chrylux/copyright"
+    (cd "$root/assets/icon/hicolor" && find . -type f) |
+        sed 's|^\./|-rw-r--r-- 0/0 ./usr/share/icons/hicolor/|'
+)
+# The directories above these files, and no others.
+directories=$(echo "$files" | awk '{
+    count = split($3, part, "/")
+    path = "."
+    print "drwxr-xr-x 0/0 ./"
+    for (i = 2; i < count; i++) {
+        path = path "/" part[i]
+        print "drwxr-xr-x 0/0 " path "/"
+    }
+}')
 
-# Owned by root, and the binary alone can be run.
-wrong=$(dpkg-deb --fsys-tarfile "$package" | tar -t -v | grep -v '/$' |
-    grep -v -E '^(-rwxr-xr-x root/root .* \./usr/bin/chrylux|-rw-r--r-- root/root )' || true)
-if [ -n "$wrong" ]; then
-    echo "check-deb: files with an owner or a mode that is not expected:" >&2
-    echo "$wrong" >&2
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+printf '%s\n%s\n' "$files" "$directories" | LC_ALL=C sort -u > "$work/expected"
+dpkg-deb --fsys-tarfile "$package" | tar --numeric-owner -t -v |
+    awk '{ print $1, $2, $6 }' | LC_ALL=C sort > "$work/found"
+if ! diff "$work/expected" "$work/found" > "$work/difference"; then
+    echo "check-deb: the package differs from what is expected:" >&2
+    echo "  (<: expected and not found, >: found and not expected)" >&2
+    cat "$work/difference" >&2
     failed=1
 fi
 
