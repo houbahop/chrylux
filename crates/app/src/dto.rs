@@ -9,6 +9,7 @@
 use chrylux_control::{Capabilities, ControlError, DeviceSummary, Lighting, Shown, State};
 use chrylux_lighting::Rgb;
 use chrylux_lighting::effects::{Cluster, Effect, Location, MAX_PERIOD_MS, MIN_PERIOD_MS};
+use chrylux_store::ProfileError;
 use serde::{Deserialize, Serialize};
 
 /// One device with lighting that a scan found.
@@ -165,6 +166,9 @@ pub struct DeviceView {
     /// What the device shows of the application: nothing, or what was kept
     /// for it and is shown again.
     pub shown: LightingView,
+    /// The names of the profiles of the device. `None` for a device that
+    /// reports no name: nothing is kept for it.
+    pub profiles: Option<Vec<String>>,
 }
 
 /// The effect one cluster shows.
@@ -220,9 +224,14 @@ impl From<&Lighting> for LightingView {
 }
 
 impl DeviceView {
-    /// The view of a device from what it reported, the state it is in and
-    /// the lighting it shows.
-    pub fn new(capabilities: &Capabilities, state: State, shown: &Lighting) -> Self {
+    /// The view of a device from what it reported, the state it is in,
+    /// the lighting it shows and the names of its profiles.
+    pub fn new(
+        capabilities: &Capabilities,
+        state: State,
+        shown: &Lighting,
+        profiles: Option<Vec<String>>,
+    ) -> Self {
         Self {
             name: capabilities.name().to_owned(),
             brightness: capabilities.brightness().map(|range| BrightnessView {
@@ -243,6 +252,7 @@ impl DeviceView {
             max_period_ms: MAX_PERIOD_MS,
             state: state.into(),
             shown: shown.into(),
+            profiles,
         }
     }
 }
@@ -348,6 +358,19 @@ fn parse_color(text: &str) -> Result<Rgb, CommandError> {
     })
 }
 
+/// What came of showing a profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileShownView {
+    /// What the device shows for the application afterwards. Without a
+    /// failure that is the profile, next to what the profile does not
+    /// name. After a failure it is as much as the device confirmed and
+    /// still shows.
+    pub shown: LightingView,
+    /// Why the device does not show all of the profile, if it does not.
+    pub failure: Option<CommandError>,
+}
+
 /// Why a command failed, for the user interface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CommandError {
@@ -379,9 +402,54 @@ impl From<ControlError> for CommandError {
     }
 }
 
+impl From<ProfileError> for CommandError {
+    fn from(error: ProfileError) -> Self {
+        let code = match error {
+            ProfileError::Name => "invalid_profile_name",
+            ProfileError::NoLighting => "no_lighting_to_keep",
+            ProfileError::TooManyProfiles => "too_many_profiles",
+            ProfileError::TooManyDevices => "too_many_devices",
+            _ => "profile_not_kept",
+        };
+        Self {
+            code,
+            message: error.to_string(),
+        }
+    }
+}
+
+impl CommandError {
+    /// The error for a profile that the open device does not have.
+    pub fn unknown_profile() -> Self {
+        Self {
+            code: "unknown_profile",
+            message: "the device has no profile of this name".to_owned(),
+        }
+    }
+
+    /// The error for a profile of which the device shows a part: it took
+    /// the lighting back while the profile was shown, and what was sent
+    /// before that is gone.
+    pub fn profile_in_part() -> Self {
+        Self {
+            code: "profile_shown_in_part",
+            message: "the device took the lighting back and shows a part of the profile".to_owned(),
+        }
+    }
+
+    /// The error for profiles on a device that reports no name.
+    pub fn no_profiles() -> Self {
+        Self {
+            code: "no_profiles",
+            message: "a device that reports no name has no profiles".to_owned(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn effect(json: &str) -> Result<EffectSettings, serde_json::Error> {
         serde_json::from_str(json)
@@ -462,6 +530,20 @@ mod tests {
         assert_eq!(
             CommandError::from(ControlError::NoDeviceOpen).code,
             "no_device_open"
+        );
+
+        let error = CommandError::from(ProfileError::TooManyProfiles);
+        assert_eq!(error.code, "too_many_profiles");
+        assert_eq!(error.message, "a device can have 16 profiles");
+        assert_eq!(
+            CommandError::from(ProfileError::Name).code,
+            "invalid_profile_name"
+        );
+        assert_eq!(CommandError::unknown_profile().code, "unknown_profile");
+        assert_eq!(CommandError::no_profiles().code, "no_profiles");
+        assert_eq!(
+            CommandError::profile_in_part().code,
+            "profile_shown_in_part"
         );
     }
 
@@ -571,6 +653,30 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&entry).unwrap(),
             r#"{"id":7,"name":"Kb"}"#
+        );
+
+        let lighting = Lighting::new(
+            BTreeMap::from([(1, Effect::Off)]),
+            BTreeMap::from([(4, Rgb::new(0xFF, 0, 0))]),
+        );
+        let mut profile = ProfileShownView {
+            shown: LightingView::from(&lighting),
+            failure: None,
+        };
+        let shown = concat!(
+            r#"{"effects":[{"cluster":1,"effect":{"kind":"off"}}],"#,
+            r##""keyColors":[{"zone":4,"color":"#ff0000"}]}"##,
+        );
+        assert_eq!(
+            serde_json::to_string(&profile).unwrap(),
+            format!(r#"{{"shown":{shown},"failure":null}}"#)
+        );
+        profile.failure = Some(CommandError::unknown_profile());
+        assert_eq!(
+            serde_json::to_string(&profile).unwrap(),
+            format!(
+                r#"{{"shown":{shown},"failure":{{"code":"unknown_profile","message":"the device has no profile of this name"}}}}"#
+            )
         );
     }
 }

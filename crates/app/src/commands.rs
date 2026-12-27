@@ -27,14 +27,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use chrylux_control::{ControlError, Controller, DeviceId};
+use chrylux_control::{Controller, DeviceId, Session};
 use chrylux_store::LightingFile;
+use chrylux_transport::Transport;
 use tauri::State;
 use tauri::async_runtime::Receiver;
 
 use crate::dto::{
-    CommandError, DeviceEntry, DeviceView, EffectSettings, KeyColorInput, ShownView, StateView,
-    key_colors,
+    CommandError, DeviceEntry, DeviceView, EffectSettings, KeyColorInput, LightingView,
+    ProfileShownView, ShownView, StateView, key_colors,
 };
 use crate::kept::Kept;
 
@@ -168,11 +169,11 @@ impl AppState {
     async fn run<R, W>(&self, work: W) -> Result<R, CommandError>
     where
         R: Send + 'static,
-        W: FnOnce(&mut Core) -> Result<R, ControlError> + Send + 'static,
+        W: FnOnce(&mut Core) -> Result<R, CommandError> + Send + 'static,
     {
         let mut result = self.submit(work)?;
         match result.recv().await {
-            Some(result) => result.map_err(CommandError::from),
+            Some(result) => result,
             // The work was dropped before it started.
             None => Err(stopped()),
         }
@@ -182,10 +183,10 @@ impl AppState {
     ///
     /// The result arrives through what is returned. Nothing arrives if the
     /// work is dropped because the application ends.
-    fn submit<R, W>(&self, work: W) -> Result<Receiver<Result<R, ControlError>>, CommandError>
+    fn submit<R, W>(&self, work: W) -> Result<Receiver<Result<R, CommandError>>, CommandError>
     where
         R: Send + 'static,
-        W: FnOnce(&mut Core) -> Result<R, ControlError> + Send + 'static,
+        W: FnOnce(&mut Core) -> Result<R, CommandError> + Send + 'static,
     {
         let (reply, result) = tauri::async_runtime::channel(1);
         let job: Job = Box::new(move |core| {
@@ -289,10 +290,12 @@ pub async fn open_device(state: State<'_, AppState>, id: u32) -> Result<DeviceVi
                 }
             }
             let current = session.state()?;
+            let profiles = session.reported_name().map(|name| core.kept.profiles(name));
             Ok(DeviceView::new(
                 session.capabilities(),
                 current,
                 session.lighting(),
+                profiles,
             ))
         })
         .await
@@ -310,7 +313,7 @@ pub async fn device_state(state: State<'_, AppState>) -> Result<StateView, Comma
 #[tauri::command]
 pub async fn set_brightness(state: State<'_, AppState>, value: u16) -> Result<(), CommandError> {
     state
-        .run(move |core| core.controller.session()?.set_brightness(value))
+        .run(move |core| Ok(core.controller.session()?.set_brightness(value)?))
         .await
 }
 
@@ -364,10 +367,120 @@ pub async fn hand_back(state: State<'_, AppState>) -> Result<(), CommandError> {
         .await
 }
 
+/// Keeps what the open device shows as a profile of that device, under
+/// `name` and in place of a profile of that name. Returns the names of the
+/// profiles the device has then.
+///
+/// The lighting of the profile is what the device confirmed and not
+/// something the user interface sends.
+#[tauri::command]
+pub async fn save_profile(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<Vec<String>, CommandError> {
+    state
+        .run(move |core| {
+            let session = core.controller.session()?;
+            // A device that took its lighting back shows nothing to keep.
+            session.state()?;
+            let device = session
+                .reported_name()
+                .ok_or_else(CommandError::no_profiles)?;
+            core.kept
+                .save_profile(device, &name, session.lighting(), Instant::now())?;
+            Ok(core.kept.profiles(device))
+        })
+        .await
+}
+
+/// Shows the profile `name` of the open device and returns what the
+/// device shows then. That is also what is kept as chosen for the device.
+///
+/// A failure after the profile was looked up is part of what is returned,
+/// next to what the device shows in spite of it.
+#[tauri::command]
+pub async fn show_profile(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<ProfileShownView, CommandError> {
+    state
+        .run(move |core| {
+            let session = core.controller.session()?;
+            show_kept_profile(session, &mut core.kept, &name, Instant::now())
+        })
+        .await
+}
+
+/// Shows the profile `name` of the device of `session`, and keeps what the
+/// device shows then as what the user chose for it.
+///
+/// That is kept also if the profile could be shown in part only: the part
+/// that the device confirmed is what it shows from then on. The failure
+/// is returned together with it, so that the user interface can follow
+/// what the device shows.
+fn show_kept_profile<T: Transport>(
+    session: &mut Session<T>,
+    kept: &mut Kept,
+    name: &str,
+    now: Instant,
+) -> Result<ProfileShownView, CommandError> {
+    let device = session
+        .reported_name()
+        .ok_or_else(CommandError::no_profiles)?
+        .to_owned();
+    let profile = kept
+        .profile(&device, name)
+        .ok_or_else(CommandError::unknown_profile)?
+        .clone();
+    let shown = session.show_lighting(&profile);
+    // A session without lighting has nothing of the profile to keep: it
+    // showed none of it, or it no longer answers for what the device shows.
+    if !session.lighting().is_empty() {
+        kept.note(Some(&device), session.lighting(), now);
+    }
+    let failure = match shown {
+        Ok(true) => None,
+        // The device took the lighting back in between. It shows what was
+        // sent after that, and the session holds no more than that.
+        Ok(false) => Some(CommandError::profile_in_part()),
+        Err(error) => Some(CommandError::from(error)),
+    };
+    Ok(ProfileShownView {
+        shown: LightingView::from(session.lighting()),
+        failure,
+    })
+}
+
+/// Gives up the profile `name` of the open device. Returns the names of
+/// the profiles the device has then.
+#[tauri::command]
+pub async fn delete_profile(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<Vec<String>, CommandError> {
+    state
+        .run(move |core| {
+            let session = core.controller.session()?;
+            let device = session
+                .reported_name()
+                .ok_or_else(CommandError::no_profiles)?;
+            core.kept.delete_profile(device, &name, Instant::now());
+            Ok(core.kept.profiles(device))
+        })
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::kept::tests::{RED, TestDirectory, lighting};
+    use chrylux_control::Lighting;
+    use chrylux_device::{Device, SOFTWARE_ID};
+    use chrylux_hidpp::{Frame, ReportKind};
+    use chrylux_lighting::Rgb;
+    use chrylux_lighting::effects::Effect;
+    use chrylux_transport::mock::MockTransport;
+    use std::collections::BTreeMap;
 
     #[test]
     fn worker_with_something_to_do_does_not_wait_for_work_without_end() {
@@ -383,6 +496,186 @@ mod tests {
         drop(jobs);
         assert!(next_job(&inbox, short).is_none());
         assert!(next_job(&inbox, None).is_none());
+    }
+
+    const DEVICE_INDEX: u8 = 0x01;
+    const NAME: u8 = 0x03;
+    const EFFECTS: u8 = 0x0A;
+    const SET_EFFECT: u8 = 1;
+    const CONTROL: u8 = 5;
+
+    fn reply(feature_index: u8, function: u8, params: &[u8]) -> Vec<u8> {
+        Frame::request(
+            ReportKind::Long,
+            DEVICE_INDEX,
+            feature_index,
+            function,
+            SOFTWARE_ID,
+            params,
+        )
+        .unwrap()
+        .to_bytes()
+    }
+
+    /// The reply of the root feature that places a feature at `index`.
+    fn lookup(index: u8) -> Vec<u8> {
+        reply(0, 0, &[index, 0, 0])
+    }
+
+    /// The reply of a device that refuses to show an effect: it is busy.
+    fn refusal() -> Vec<u8> {
+        let mut refusal = vec![
+            0x11,
+            DEVICE_INDEX,
+            0xFF,
+            EFFECTS,
+            (SET_EFFECT << 4) | SOFTWARE_ID,
+            8,
+        ];
+        refusal.resize(20, 0);
+        refusal
+    }
+
+    /// Replies for opening a device named "Kb" with a cluster for the keys
+    /// and one for the logo, each with the effects off and static. It has
+    /// no brightness, no power state of its lighting and no key colors.
+    fn queue_open(transport: &mut MockTransport) {
+        transport.queue_report(lookup(NAME));
+        transport.queue_report(reply(NAME, 0, &[2]));
+        transport.queue_report(reply(NAME, 1, b"Kb"));
+        transport.queue_report(lookup(0));
+        transport.queue_report(lookup(EFFECTS));
+        transport.queue_report(reply(EFFECTS, 0, &[0xFF, 0x00, 0x02]));
+        for (cluster, location) in [(0, 0x01), (1, 0x02)] {
+            transport.queue_report(reply(EFFECTS, 0, &[cluster, 0x00, 0x00, location, 0x02]));
+            transport.queue_report(reply(EFFECTS, 0, &[cluster, 0x00, 0x00, 0x00]));
+            transport.queue_report(reply(EFFECTS, 0, &[cluster, 0x01, 0x00, 0x01]));
+        }
+        let mut no_power = vec![0x11, DEVICE_INDEX, 0xFF, EFFECTS, (8 << 4) | SOFTWARE_ID, 7];
+        no_power.resize(20, 0);
+        transport.queue_report(no_power);
+        transport.queue_report(lookup(0));
+    }
+
+    fn open(transport: &mut MockTransport) -> Session<&mut MockTransport> {
+        Session::open(Device::new(transport, DEVICE_INDEX, ReportKind::Long)).unwrap()
+    }
+
+    fn on_both(color: Rgb) -> Lighting {
+        let effect = Effect::Static { color };
+        Lighting::new(BTreeMap::from([(0, effect), (1, effect)]), BTreeMap::new())
+    }
+
+    #[test]
+    fn shown_profile_is_kept_as_what_the_user_chose() {
+        let now = Instant::now();
+        let mut kept = Kept::load(None);
+        kept.save_profile("Kb", "Work", &on_both(RED), now).unwrap();
+
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        // The device has the lighting, and the host takes it.
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]));
+        transport.queue_report(reply(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
+        transport.queue_report(reply(EFFECTS, SET_EFFECT, &[]));
+        let mut session = open(&mut transport);
+
+        let unknown = show_kept_profile(&mut session, &mut kept, "Game", now).unwrap_err();
+        assert_eq!(unknown.code, "unknown_profile");
+        assert_eq!(kept.of("Kb"), None);
+
+        let profile = show_kept_profile(&mut session, &mut kept, "Work", now).unwrap();
+        assert_eq!(profile.failure, None);
+        assert_eq!(profile.shown, LightingView::from(&on_both(RED)));
+        assert_eq!(kept.of("Kb"), Some(&on_both(RED)));
+        std::mem::forget(session);
+    }
+
+    #[test]
+    fn part_of_a_profile_that_the_device_showed_is_kept_when_the_rest_fails() {
+        let now = Instant::now();
+        let mut kept = Kept::load(None);
+        kept.save_profile("Kb", "Work", &on_both(RED), now).unwrap();
+
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]));
+        transport.queue_report(reply(EFFECTS, SET_EFFECT, &[]));
+        // The effect on the logo is refused.
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
+        transport.queue_report(refusal());
+        let mut session = open(&mut transport);
+
+        let profile = show_kept_profile(&mut session, &mut kept, "Work", now).unwrap();
+        // The keys show the profile, and that is what is shown again.
+        let keys = Lighting::new(
+            BTreeMap::from([(0, Effect::Static { color: RED })]),
+            BTreeMap::new(),
+        );
+        // The failure comes with what the device shows in spite of it.
+        assert!(profile.failure.is_some());
+        assert_eq!(profile.shown, LightingView::from(&keys));
+        assert_eq!(session.lighting(), &keys);
+        assert_eq!(kept.of("Kb"), Some(&keys));
+        std::mem::forget(session);
+    }
+
+    #[test]
+    fn profile_is_reported_as_shown_in_part_when_the_device_took_the_lighting_back() {
+        let now = Instant::now();
+        let mut kept = Kept::load(None);
+        kept.save_profile("Kb", "Work", &on_both(RED), now).unwrap();
+
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]));
+        transport.queue_report(reply(EFFECTS, SET_EFFECT, &[]));
+        // The device has the lighting again, and the host takes it once
+        // more: the effect on the keys is gone.
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]));
+        transport.queue_report(reply(EFFECTS, SET_EFFECT, &[]));
+        let mut session = open(&mut transport);
+
+        let profile = show_kept_profile(&mut session, &mut kept, "Work", now).unwrap();
+        let logo = Lighting::new(
+            BTreeMap::from([(1, Effect::Static { color: RED })]),
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            profile.failure.map(|failure| failure.code),
+            Some("profile_shown_in_part")
+        );
+        assert_eq!(profile.shown, LightingView::from(&logo));
+        assert_eq!(kept.of("Kb"), Some(&logo));
+        std::mem::forget(session);
+    }
+
+    #[test]
+    fn profile_of_which_nothing_was_shown_leaves_what_is_kept() {
+        let now = Instant::now();
+        let mut kept = Kept::load(None);
+        kept.save_profile("Kb", "Work", &on_both(RED), now).unwrap();
+        kept.note(Some("Kb"), &lighting(RED), now);
+
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x01, 0x03, 0x04]));
+        transport.queue_report(refusal());
+        let mut session = open(&mut transport);
+
+        let profile = show_kept_profile(&mut session, &mut kept, "Work", now).unwrap();
+        assert!(profile.failure.is_some());
+        assert!(profile.shown.effects.is_empty());
+        assert!(session.lighting().is_empty());
+        assert_eq!(kept.of("Kb"), Some(&lighting(RED)));
+        std::mem::forget(session);
     }
 
     #[test]

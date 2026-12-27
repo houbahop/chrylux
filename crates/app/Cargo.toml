@@ -18,6 +18,7 @@ path = "src/main.rs"
 chrylux-control.workspace = true
 chrylux-lighting.workspace = true
 chrylux-store.workspace = true
+chrylux-transport.workspace = true
 serde = { workspace = true, features = ["derive"] }
 # Without the default features: no asset compression, no changes to the
 # permissions at run time and no D-Bus. "custom-protocol" makes every build
@@ -35,6 +36,8 @@ tauri = { workspace = true, features = [
 tauri-build.workspace = true
 
 [dev-dependencies]
+chrylux-device.workspace = true
+chrylux-hidpp.workspace = true
 serde_json.workspace = true
 
 [lints]

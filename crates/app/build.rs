@@ -17,6 +17,9 @@ const COMMANDS: &[&str] = &[
     "show_effect",
     "show_key_colors",
     "hand_back",
+    "save_profile",
+    "show_profile",
+    "delete_profile",
 ];
 
 fn main() {

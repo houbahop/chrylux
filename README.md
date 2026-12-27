@@ -18,7 +18,7 @@ This repository contains the protocol foundation, the lighting functions, two co
 - `crates/device`: HID++ 2.0 requests to one device, each checked against the allowlist
 - `crates/lighting`: brightness, effects and per-key colors, with every value checked against what the device reports
 - `crates/control`: the commands a user interface may use: scan, open a device, effects, brightness, hand back
-- `crates/store`: the file that keeps the lighting chosen for each device, as plain data in a fixed form with size limits
+- `crates/store`: the file that keeps the lighting chosen for each device and the profiles of each device, as plain data in a fixed form with size limits
 - `crates/app`: the desktop application, a Tauri window around `crates/control`
 - `ui`: the user interface of the application, written with Angular and Tailwind CSS
 - `crates/probe`: a command line tool that lists the HID++ features of connected devices
@@ -40,6 +40,8 @@ The application finds the connected devices with lighting and opens the first on
 A wireless keyboard that is left alone goes to sleep and wakes up with its own lighting. The application shows its lighting again when the keyboard reports that something changed, as it does when it wakes up, also while the window is closed. If a keyboard takes its lighting back without reporting it, the window says so when it is looked at again, and the next effect or key color takes the lighting once more.
 
 The application keeps what was chosen for a device, the effect of each cluster and the colors of the keys, and the device shows it again when the application opens it: when Chrylux is started and after "Scan again". Opening such a device puts the application in control of its lighting. "Hand back to the device" ends that, and nothing is shown again on the device until the next choice. Quitting Chrylux does not end it. The brightness is not kept, because it is a setting of the device itself. What is kept goes by the name a device reports, so two devices of the same model share it. It is in the file `lighting.json`, in `%LOCALAPPDATA%\io.github.houbahop.chrylux` on Windows and in `io.github.houbahop.chrylux` below the configuration directory of the user on Linux. Removing the file removes what is kept.
+
+What a device shows can be kept as a profile under a name, and a profile can be shown again and deleted. A device can have 16 profiles. A profile holds the effects and the colors of the keys, not the brightness, and it belongs to the devices that report the same name. Showing a profile gives each cluster of the profile its effect, and the colors it has for keys take the place of the ones the keys show. A cluster that the profile does not name keeps what it shows. So do the keys, colors of single keys included, if the profile has neither an effect nor colors for them. Profiles are in the same file.
 
 For a keyboard with a color per key, the application shows a picture of the keyboard. A click gives a key the chosen color, and "Color all keys" gives it to every key. These colors take the place of the effect on the keys. The picture comes in the ANSI and the ISO shape and takes its labels from the layout the user types with, where the web view knows it. It shows a full-size keyboard with G keys, and a key whose light the device does not report cannot be chosen. On a G915 with the ISO shape, every key of the picture lit the key it shows.
 
@@ -89,7 +91,7 @@ Software that can write to a keyboard can also be abused to attack it, so Chrylu
 - Only typed, validated commands reach the device layer. There is no interface for raw HID data.
 - Requests are checked against a default-deny allowlist of features and functions. Firmware update, receiver pairing and host switching are refused in code, and so are the functions that change the lighting stored in the device.
 - No macros, key remapping or "run a program" actions.
-- The window of the application can call seven lighting commands and nothing else. It has no access to files, other programs or the network, and it cannot load pages from outside the application.
+- The window of the application can call ten lighting commands and nothing else. It has no access to files, other programs or the network, and it cannot load pages from outside the application.
 - No network access, no background service, no administrator rights.
 - Everything a device sends back is treated as untrusted input.
 

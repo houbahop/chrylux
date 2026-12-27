@@ -4,8 +4,9 @@
 //!
 //! That is one file with the lighting the user chose for each device, so
 //! that a device can show it again when the application is started the
-//! next time. The file holds data and nothing that is run: names of
-//! devices, effects, periods and colors.
+//! next time, and with the profiles of each device: lighting the user gave
+//! a name to show it again later. The file holds data and nothing that is
+//! run: names of devices and profiles, effects, periods and colors.
 //!
 //! The file is not trusted when it is read, because every program of the
 //! user can write to it:
@@ -41,4 +42,6 @@ mod format;
 
 pub use directory::{DIRECTORY, private_directory, settings_directory};
 pub use file::{LightingFile, LoadError};
-pub use format::{FormatError, MAX_DEVICES, MAX_FILE_BYTES, SavedLighting};
+pub use format::{
+    FormatError, MAX_DEVICES, MAX_FILE_BYTES, MAX_PROFILES, ProfileError, SavedLighting,
+};

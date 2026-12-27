@@ -4,7 +4,7 @@
 //!
 //! The window shows a user interface that is compiled into the binary. The
 //! user interface is the least trusted part of the application, so it gets
-//! exactly seven commands, all of them about lighting, and no other way to
+//! exactly ten commands, all of them about lighting, and no other way to
 //! reach the device, the file system, the network or other programs:
 //!
 //! - The commands are declared in `build.rs`, and the single capability in
@@ -25,8 +25,9 @@
 //! brings the window of the running application back and opens no device.
 //!
 //! What the user chose for a device is kept in a file of the user and shown
-//! again when the device is opened, see [`kept`]. The user interface has no
-//! command for that file: its content follows from the lighting commands.
+//! again when the device is opened, see [`kept`]. So are the profiles of a
+//! device. The user interface names a profile and nothing else of that
+//! file: the lighting in it is what a device confirmed.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![cfg_attr(
@@ -96,6 +97,9 @@ fn main() -> ExitCode {
             commands::show_effect,
             commands::show_key_colors,
             commands::hand_back,
+            commands::save_profile,
+            commands::show_profile,
+            commands::delete_profile,
         ])
         .setup(|app| {
             WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))

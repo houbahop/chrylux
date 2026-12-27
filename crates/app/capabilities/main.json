@@ -11,6 +11,9 @@
     "allow-set-brightness",
     "allow-show-effect",
     "allow-show-key-colors",
-    "allow-hand-back"
+    "allow-hand-back",
+    "allow-save-profile",
+    "allow-show-profile",
+    "allow-delete-profile"
   ]
 }
