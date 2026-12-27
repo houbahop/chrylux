@@ -13,7 +13,7 @@ use std::fmt;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use chrylux_device::{DEFAULT_TIMEOUT, Device, DeviceError};
+use chrylux_device::{DEFAULT_TIMEOUT, Device, DeviceError, SoftwareIds};
 #[cfg(test)]
 use chrylux_hidpp::Frame;
 use chrylux_hidpp::{DEVICE_INDEX_DIRECT, ReportKind};
@@ -230,8 +230,9 @@ fn on_devices(
                 continue;
             }
             for index in DEVICE_INDEXES {
-                let mut scan =
-                    Device::new(&mut transport, index, ReportKind::Long).with_timeout(SCAN_TIMEOUT);
+                let mut scan = Device::new(&mut transport, index, ReportKind::Long)
+                    .with_timeout(SCAN_TIMEOUT)
+                    .with_software_ids(&SoftwareIds::of_this_process());
                 if scan.protocol_version().is_err() || !has_features(&mut scan, needs) {
                     continue;
                 }

@@ -3,9 +3,9 @@
 //! Finding devices and holding the session with one of them.
 
 use std::marker::PhantomData;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use chrylux_device::{Device, DeviceError};
+use chrylux_device::{Device, DeviceError, SoftwareIds};
 use chrylux_hidpp::{DEVICE_INDEX_DIRECT, ReportKind};
 use chrylux_lighting::{brightness, effects};
 use chrylux_transport::Transport;
@@ -63,19 +63,33 @@ struct Found {
 /// that started it ends. A controller that moved between threads would
 /// therefore see reads fail for no reason of the device. An application
 /// gives the controller a thread of its own and sends the work there.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Controller {
     found: Vec<Found>,
     next_id: u32,
     open: Option<(DeviceId, Session<HidTransport>)>,
+    /// The software IDs of the requests of every scan and session.
+    software_ids: SoftwareIds,
     /// Keeps the controller from being sent to another thread.
     one_thread: PhantomData<*const ()>,
+}
+
+impl Default for Controller {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Controller {
     /// A controller without devices. Nothing is opened until the first scan.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            found: Vec::new(),
+            next_id: 0,
+            open: None,
+            software_ids: SoftwareIds::of_this_process(),
+            one_thread: PhantomData,
+        }
     }
 
     /// Looks for connected devices with lighting.
@@ -85,9 +99,9 @@ impl Controller {
     /// meet a session that waits for replies of its own. The IDs of earlier
     /// scans stop being valid.
     pub fn scan(&mut self) -> Result<Vec<DeviceSummary>, ControlError> {
-        // Dropping the session hands the lighting back. A device that no
-        // longer answers must not keep the scan from running.
-        self.open = None;
+        // A device that no longer answers must not keep the scan from
+        // running.
+        let _ = self.close();
         self.found.clear();
 
         let enumerator = HidEnumerator::new()?;
@@ -124,7 +138,7 @@ impl Controller {
             return;
         }
 
-        for (device_index, name) in lighting_devices(&mut transport) {
+        for (device_index, name) in lighting_devices(&mut transport, &self.software_ids) {
             self.add(name, interface, device_index);
         }
     }
@@ -144,17 +158,32 @@ impl Controller {
     ///
     /// An open session is closed first, which hands the lighting back to
     /// its device. Opening only reads from the new device.
+    ///
+    /// If the open session finds another device in place of its own while
+    /// it is closed, the ID of its device stops being valid, also for this
+    /// call.
     pub fn open(&mut self, id: DeviceId) -> Result<&mut Session<HidTransport>, ControlError> {
-        let Some(found) = self.found.iter().find(|found| found.id == id) else {
+        // An ID that is not valid leaves the open session as it is.
+        if !self.found.iter().any(|found| found.id == id) {
             return Err(ControlError::UnknownDevice);
+        }
+        // The ID is looked up again afterwards: closing can end its
+        // validity. That handing back failed says nothing about the device
+        // to open.
+        let _ = self.close();
+        // An ID that was valid a moment ago and is not any more: it was
+        // the one of the session that was just closed, and another device
+        // answers in its place. No session is open now.
+        let Some(found) = self.found.iter().find(|found| found.id == id) else {
+            return Err(ControlError::DeviceChanged);
         };
-        self.open = None;
 
         let enumerator = HidEnumerator::new()?;
         let Some(transport) = enumerator.open(&found.interface)? else {
             return Err(ControlError::DeviceGone);
         };
-        let device = Device::new(transport, found.device_index, ReportKind::Long);
+        let device = Device::new(transport, found.device_index, ReportKind::Long)
+            .with_software_ids(&self.software_ids);
         let session = Session::open(device)?;
         let (_, session) = self.open.insert((id, session));
         Ok(session)
@@ -166,10 +195,44 @@ impl Controller {
     }
 
     /// The open session.
+    ///
+    /// A session that found another device in place of its own is closed,
+    /// and its device is taken off the list of the last scan.
     pub fn session(&mut self) -> Result<&mut Session<HidTransport>, ControlError> {
+        self.close_if_gone();
         match self.open.as_mut() {
             Some((_, session)) => Ok(session),
             None => Err(ControlError::NoDeviceOpen),
+        }
+    }
+
+    /// Whether the open session has something to show again, so that
+    /// calling [`Controller::attend`] from time to time is of use.
+    pub fn wants_attention(&self) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|(_, session)| session.wants_attention())
+    }
+
+    /// Shows the lighting of the open session again if its device took it
+    /// back and said that something changed. Returns whether it was shown
+    /// again. `now` is the clock. See [`Session::attend`].
+    pub fn attend(&mut self, now: impl Fn() -> Instant) -> Result<bool, ControlError> {
+        let shown = match self.open.as_mut() {
+            Some((_, session)) => session.attend(now),
+            None => Ok(false),
+        };
+        self.close_if_gone();
+        shown
+    }
+
+    /// Closes a session that found another device in place of its own.
+    ///
+    /// The ID of the device stops being valid, so that nothing reaches
+    /// what answers there now until a scan has looked at it.
+    fn close_if_gone(&mut self) {
+        if let Some((id, _)) = self.open.take_if(|(_, session)| session.is_gone()) {
+            self.found.retain(|found| found.id != id);
         }
     }
 
@@ -177,12 +240,19 @@ impl Controller {
     /// the session.
     ///
     /// The session is closed also if handing back fails, and the error is
-    /// returned.
+    /// returned. If the session finds another device in place of its own,
+    /// the ID of its device stops being valid.
     pub fn close(&mut self) -> Result<(), ControlError> {
-        match self.open.take() {
-            Some((_, mut session)) => session.hand_back(),
-            None => Ok(()),
+        let Some((id, mut session)) = self.open.take() else {
+            return Ok(());
+        };
+        // The last time anything is sent, so that what the session knows
+        // about its device afterwards is final.
+        let handed_back = session.close();
+        if session.is_gone() {
+            self.found.retain(|found| found.id != id);
         }
+        handed_back
     }
 }
 
@@ -204,23 +274,24 @@ enum Probe {
 /// with a HID++ 1.0 error and has its devices in the slots. The slots are
 /// also looked at if nothing usable comes from the direct index, because a
 /// receiver that stays silent there can still pass on what its devices say.
-fn lighting_devices<T: Transport>(transport: &mut T) -> Vec<(u8, String)> {
-    match probe(transport, DEVICE_INDEX_DIRECT) {
+fn lighting_devices<T: Transport>(transport: &mut T, ids: &SoftwareIds) -> Vec<(u8, String)> {
+    match probe(transport, DEVICE_INDEX_DIRECT, ids) {
         Probe::Lighting(name) => return vec![(DEVICE_INDEX_DIRECT, name)],
         Probe::NoLighting => return Vec::new(),
         Probe::Hidpp10 | Probe::Silent => {}
     }
     RECEIVER_SLOTS
-        .filter_map(|device_index| match probe(transport, device_index) {
+        .filter_map(|device_index| match probe(transport, device_index, ids) {
             Probe::Lighting(name) => Some((device_index, name)),
             _ => None,
         })
         .collect()
 }
 
-fn probe<T: Transport>(transport: &mut T, device_index: u8) -> Probe {
-    let mut device =
-        Device::new(transport, device_index, ReportKind::Long).with_timeout(SCAN_TIMEOUT);
+fn probe<T: Transport>(transport: &mut T, device_index: u8, ids: &SoftwareIds) -> Probe {
+    let mut device = Device::new(transport, device_index, ReportKind::Long)
+        .with_timeout(SCAN_TIMEOUT)
+        .with_software_ids(ids);
     match device.protocol_version() {
         Ok(_) => {}
         Err(DeviceError::Hidpp10(_)) => return Probe::Hidpp10,
@@ -249,26 +320,30 @@ mod tests {
     const EFFECTS: u8 = 0x0A;
     const NAME: u8 = 0x03;
 
-    fn reply(device_index: u8, feature_index: u8, function: u8, params: &[u8]) -> Vec<u8> {
-        Frame::request(
-            ReportKind::Long,
-            device_index,
-            feature_index,
-            function,
-            SOFTWARE_ID,
-            params,
-        )
-        .unwrap()
-        .to_bytes()
+    /// What a keyboard with effects and the name "Kb" answers to a probe
+    /// that comes after `unanswered` requests without a reply.
+    fn queue_keyboard(transport: &mut MockTransport, device_index: u8, unanswered: u8) {
+        let software_id = SOFTWARE_ID + unanswered;
+        let mut queue = |feature_index: u8, function: u8, params: &[u8]| {
+            let reply = Frame::request(
+                ReportKind::Long,
+                device_index,
+                feature_index,
+                function,
+                software_id,
+                params,
+            );
+            transport.queue_report(reply.unwrap().to_bytes());
+        };
+        queue(0, 1, &[4, 2, unanswered + 1]);
+        queue(0, 0, &[EFFECTS]);
+        queue(0, 0, &[NAME]);
+        queue(NAME, 0, &[2]);
+        queue(NAME, 1, b"Kb");
     }
 
-    /// What a keyboard with effects and the name "Kb" answers to a probe.
-    fn queue_keyboard(transport: &mut MockTransport, device_index: u8) {
-        transport.queue_report(reply(device_index, 0, 1, &[4, 2, 1]));
-        transport.queue_report(reply(device_index, 0, 0, &[EFFECTS]));
-        transport.queue_report(reply(device_index, 0, 0, &[NAME]));
-        transport.queue_report(reply(device_index, NAME, 0, &[2]));
-        transport.queue_report(reply(device_index, NAME, 1, b"Kb"));
+    fn software_ids() -> SoftwareIds {
+        SoftwareIds::starting_at(SOFTWARE_ID)
     }
 
     fn queue_no_answer(transport: &mut MockTransport) {
@@ -278,10 +353,10 @@ mod tests {
     #[test]
     fn device_at_the_direct_index_ends_the_search() {
         let mut transport = MockTransport::new();
-        queue_keyboard(&mut transport, DEVICE_INDEX_DIRECT);
+        queue_keyboard(&mut transport, DEVICE_INDEX_DIRECT, 0);
 
         assert_eq!(
-            lighting_devices(&mut transport),
+            lighting_devices(&mut transport, &software_ids()),
             vec![(DEVICE_INDEX_DIRECT, "Kb".to_owned())]
         );
         assert_eq!(transport.written().len(), 5);
@@ -292,12 +367,31 @@ mod tests {
         let mut transport = MockTransport::new();
         queue_no_answer(&mut transport);
         queue_no_answer(&mut transport); // slot 1
-        queue_keyboard(&mut transport, 2);
+        // Each request without an answer moved the software ID on by one,
+        // and so did the byte the next ping carries.
+        queue_keyboard(&mut transport, 2, 2);
         for _ in 3..=6 {
             queue_no_answer(&mut transport);
         }
 
-        assert_eq!(lighting_devices(&mut transport), vec![(2, "Kb".to_owned())]);
+        let ids = software_ids();
+        assert_eq!(
+            lighting_devices(&mut transport, &ids),
+            vec![(2, "Kb".to_owned())]
+        );
+
+        // A handle that is opened next starts with an ID that none of the
+        // unanswered requests carried.
+        let used: Vec<u8> = transport
+            .written()
+            .iter()
+            .map(|request| request[3] & 0x0F)
+            .collect();
+        let mut next = MockTransport::new();
+        let mut device = Device::new(&mut next, 1, ReportKind::Long).with_software_ids(&ids);
+        assert!(device.protocol_version().is_err());
+        let first = next.written()[0][3] & 0x0F;
+        assert!(!used.contains(&first), "{first:#04x} in {used:02x?}");
     }
 
     #[test]
@@ -313,6 +407,8 @@ mod tests {
             controller.session().map(|_| ()),
             Err(ControlError::NoDeviceOpen)
         );
+        assert!(!controller.wants_attention());
+        assert_eq!(controller.attend(Instant::now), Ok(false));
         assert_eq!(controller.close(), Ok(()));
     }
 }

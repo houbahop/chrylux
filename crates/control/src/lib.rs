@@ -62,6 +62,9 @@ pub enum ControlError {
     NoKeyColors,
     /// A zone was given more than one color. Nothing was sent.
     ZoneNamedTwice(u8),
+    /// Another device answers where the open one was. Nothing was shown on
+    /// it.
+    DeviceChanged,
 }
 
 impl fmt::Display for ControlError {
@@ -77,6 +80,7 @@ impl fmt::Display for ControlError {
             Self::UnknownCluster(index) => write!(f, "the device has no cluster {index}"),
             Self::NoKeyColors => f.write_str("the device has no key colors that can be set"),
             Self::ZoneNamedTwice(zone) => write!(f, "zone {zone} is named more than once"),
+            Self::DeviceChanged => f.write_str("another device answers in place of the open one"),
         }
     }
 }

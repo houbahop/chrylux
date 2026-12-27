@@ -18,7 +18,11 @@
 )]
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrylux_hidpp::{ErrorReply, Frame, FrameError, Hidpp20Error, ReportKind};
@@ -26,7 +30,8 @@ use chrylux_policy::{DenyReason, FeatureId, Verdict, evaluate};
 use chrylux_transport::{Transport, TransportError};
 
 /// Software ID a device handle puts into its requests to recognize its own
-/// replies, until a request stays without a reply.
+/// replies, until a request stays without a reply, unless it was given
+/// [`SoftwareIds`] to take its IDs from.
 pub const SOFTWARE_ID: u8 = 0x0D;
 
 /// Lowest software ID a device handle uses. 0 marks events, and 1 is the ID
@@ -45,6 +50,134 @@ const fn next_software_id(current: u8) -> u8 {
         current + 1
     }
 }
+
+/// The software IDs that the device handles of one program take turns with.
+///
+/// Every program that has a device open sees all of its replies, and knows
+/// its own by the software ID alone. A program therefore starts with an ID
+/// picked by chance, so that two programs seldom use the same one, and all
+/// of its handles share the IDs: after a request stayed without a reply, no
+/// handle uses the ID of that request until the thirteen other IDs had
+/// their turn. A handle picks the ID when it sends a request, so a late
+/// reply to another handle is not taken for its own, whichever of the two
+/// was made first.
+///
+/// With enough unanswered requests an ID is in use again while a reply
+/// with it can still be on its way. The handles therefore also share how
+/// many requests stayed without a reply. A handle sends nothing but a ping
+/// until the device has echoed one of its pings since the last of those
+/// requests, whichever handle sent it, and a handle that was given shared
+/// IDs starts like that. The byte a ping carries is shared too, so that
+/// the echo of one handle's ping is not the echo of another's.
+///
+/// Handles that share IDs also take turns: from a request, and a ping
+/// that has to go before it, to its reply or its timeout, no other handle
+/// sends one. Two threads that ask the same of one device at the same
+/// time would otherwise not know their replies apart.
+///
+/// Clones share the same IDs.
+#[derive(Debug, Clone)]
+pub struct SoftwareIds {
+    shared: Arc<Shared>,
+}
+
+#[derive(Debug)]
+struct Shared {
+    /// The ID of the next request.
+    current: AtomicU8,
+    /// The byte the last ping carried.
+    ping: AtomicU8,
+    /// How many requests stayed without a reply.
+    unanswered: AtomicU32,
+    /// Held by the handle that is between a request and its reply.
+    turn: Mutex<()>,
+}
+
+impl SoftwareIds {
+    /// IDs that start at `first`, for requests that must look the same in
+    /// every run. A value that is not a usable software ID counts as the
+    /// lowest usable one.
+    pub fn starting_at(first: u8) -> Self {
+        let first = if (FIRST_SOFTWARE_ID..=LAST_SOFTWARE_ID).contains(&first) {
+            first
+        } else {
+            FIRST_SOFTWARE_ID
+        };
+        Self {
+            shared: Arc::new(Shared {
+                current: AtomicU8::new(first),
+                ping: AtomicU8::new(0),
+                unanswered: AtomicU32::new(0),
+                turn: Mutex::new(()),
+            }),
+        }
+    }
+
+    /// The IDs of this process. They start at an ID picked by chance when
+    /// they are asked for the first time.
+    pub fn of_this_process() -> Self {
+        static IDS: OnceLock<SoftwareIds> = OnceLock::new();
+        IDS.get_or_init(|| Self::starting_at(software_id_by_chance()))
+            .clone()
+    }
+
+    /// The ID of the next request.
+    fn current(&self) -> u8 {
+        self.shared.current.load(Ordering::Relaxed)
+    }
+
+    /// The byte for the next ping, which differs from the one before.
+    fn next_ping(&self) -> u8 {
+        self.shared
+            .ping
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    /// Waits until no other handle is between a request and its reply.
+    /// The turn ends when the result is dropped.
+    fn turn(&self) -> MutexGuard<'_, ()> {
+        // The lock guards nothing that a thread could leave half done.
+        self.shared
+            .turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many requests stayed without a reply so far.
+    fn unanswered(&self) -> u32 {
+        self.shared.unanswered.load(Ordering::Relaxed)
+    }
+
+    /// Notes that a request with `used` stayed without a reply, and moves
+    /// on to the next ID, unless that was done since `used` was picked.
+    fn retire(&self, used: u8) {
+        self.shared.unanswered.fetch_add(1, Ordering::Relaxed);
+        self.shared
+            .current
+            .update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                if current == used {
+                    next_software_id(current)
+                } else {
+                    current
+                }
+            });
+    }
+}
+
+/// A usable software ID, picked by chance.
+///
+/// The chance comes from the keys the standard library draws for its hash
+/// maps, which the operating system seeds.
+fn software_id_by_chance() -> u8 {
+    let count = u64::from(LAST_SOFTWARE_ID - FIRST_SOFTWARE_ID) + 1;
+    let chance = RandomState::new().build_hasher().finish() % count;
+    u8::try_from(chance).map_or(FIRST_SOFTWARE_ID, |offset| FIRST_SOFTWARE_ID + offset)
+}
+
+/// How many waiting reports are taken from a transport in one go. A device
+/// that never stops sending cannot keep a program busy with more.
+const WAITING_REPORTS: usize = 64;
 
 /// First value of the sub ID byte that is not a feature index. The values
 /// from here on are HID++ 1.0 sub IDs, among them the register accesses, and
@@ -145,6 +278,9 @@ pub enum DeviceError {
     Hidpp10(u8),
     /// The reply did not have the expected content.
     MalformedReply,
+    /// More reports waited than are read before a request, so that a
+    /// reply from before could not be ruled out. Nothing was sent.
+    TooManyReports,
 }
 
 impl fmt::Display for DeviceError {
@@ -169,6 +305,9 @@ impl fmt::Display for DeviceError {
                 write!(f, "device refused the request: HID++ 1.0 error {code:#04x}")
             }
             Self::MalformedReply => f.write_str("device sent an unexpected reply"),
+            Self::TooManyReports => {
+                f.write_str("more reports of the device wait than can be read at once")
+            }
         }
     }
 }
@@ -194,13 +333,21 @@ pub struct Device<T> {
     device_index: u8,
     kind: ReportKind,
     timeout: Duration,
-    /// Software ID of the next request.
-    software_id: u8,
-    ping_data: u8,
-    /// A request went out and its reply was not seen. It may still arrive.
-    unanswered: bool,
+    /// Where the software ID of each request comes from.
+    software_ids: SoftwareIds,
+    /// How many requests of the handles with the same software IDs had
+    /// stayed without a reply when the device last echoed a ping of this
+    /// handle. `None` before the first such ping. With more of them by
+    /// now, a reply may still arrive that is not meant for the request of
+    /// the moment.
+    in_step_at: Option<u32>,
     /// Feature index per feature ID, as resolved through the root feature.
     indexes: BTreeMap<FeatureId, u8>,
+    /// Events the device sent since they were last asked for.
+    events: usize,
+    /// Whether a request failed, since this was last asked, in a way after
+    /// which another device can answer.
+    out_of_reach: bool,
 }
 
 impl<T: Transport> Device<T> {
@@ -211,16 +358,30 @@ impl<T: Transport> Device<T> {
             device_index,
             kind,
             timeout: DEFAULT_TIMEOUT,
-            software_id: SOFTWARE_ID,
-            ping_data: 0,
-            unanswered: false,
+            software_ids: SoftwareIds::starting_at(SOFTWARE_ID),
+            // The IDs are its own so far, and no request is out.
+            in_step_at: Some(0),
             indexes: BTreeMap::new(),
+            events: 0,
+            out_of_reach: false,
         }
     }
 
     /// Sets how long the device gets to answer one request.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Takes the software IDs of the requests from `ids`, which the handle
+    /// shares with every other handle that was given the same ones.
+    ///
+    /// A reply to one of those handles can still be on its way. The handle
+    /// therefore starts like one with an unanswered request: it pings the
+    /// device before its first request, unless that is a ping itself.
+    pub fn with_software_ids(mut self, ids: &SoftwareIds) -> Self {
+        self.software_ids = ids.clone();
+        self.in_step_at = None;
         self
     }
 
@@ -232,6 +393,73 @@ impl<T: Transport> Device<T> {
     /// The transport, for inspection.
     pub const fn transport(&self) -> &T {
         &self.transport
+    }
+
+    /// Takes the reports that wait in the transport, without waiting for
+    /// more, and returns how many events the device sent since this was
+    /// last asked. Events that arrived while a request waited for its reply
+    /// count as well.
+    ///
+    /// An event is a report a device sends without being asked, for example
+    /// when it is in reach again. Nothing is written.
+    ///
+    /// No more reports are read in one call than a fixed number. If more
+    /// wait, that counts as one event, because an event can be among them.
+    pub fn take_events(&mut self) -> Result<usize, DeviceError> {
+        self.skip_waiting()?;
+        Ok(std::mem::take(&mut self.events))
+    }
+
+    /// Reads the reports that wait in the transport, without waiting for
+    /// more, and counts the events among them. Returns whether none is
+    /// left: not if more waited than are read in one go.
+    fn skip_waiting(&mut self) -> Result<bool, DeviceError> {
+        for _ in 0..WAITING_REPORTS {
+            let Some(bytes) = self.transport.read_report(Duration::ZERO)? else {
+                return Ok(true);
+            };
+            if let Ok(frame) = Frame::parse(&bytes) {
+                self.note_event(&frame);
+            }
+        }
+        // What was not read can be an event.
+        self.events = self.events.saturating_add(1);
+        Ok(false)
+    }
+
+    /// Forgets the feature indexes learned so far, so that they are looked
+    /// up again. For a device that was out of reach: another device can
+    /// have taken its place, and that device assigns its own indexes.
+    pub fn forget_features(&mut self) {
+        self.indexes.clear();
+    }
+
+    /// Whether a request failed, since this was last asked, in a way after
+    /// which another device can answer at the same address: without a
+    /// reply, with a HID++ 1.0 error, or with a read that failed before
+    /// the request was sent. The handle has forgotten the feature indexes
+    /// each time. Whoever knows the device by more than its address has
+    /// reason to look at it again.
+    pub fn take_out_of_reach(&mut self) -> bool {
+        std::mem::take(&mut self.out_of_reach)
+    }
+
+    /// Notes that the device that answers next can be another one, and
+    /// forgets the feature indexes, which that device assigns on its own.
+    fn note_out_of_reach(&mut self) {
+        self.indexes.clear();
+        self.out_of_reach = true;
+    }
+
+    /// Counts `frame` if it is an event of this device: a report with a
+    /// feature index and without the software ID of a request.
+    fn note_event(&mut self, frame: &Frame) {
+        if frame.device_index() == self.device_index
+            && frame.sub_id() < FIRST_RESERVED_SUB_ID
+            && frame.software_id() == 0
+        {
+            self.events = self.events.saturating_add(1);
+        }
     }
 
     /// Sends one request and returns the device's reply.
@@ -265,8 +493,11 @@ impl<T: Transport> Device<T> {
 
     /// Asks the device for its HID++ protocol version.
     pub fn protocol_version(&mut self) -> Result<ProtocolVersion, DeviceError> {
-        let reply = self.ping()?;
-        match reply.params() {
+        let ids = self.software_ids.clone();
+        let turn = ids.turn();
+        let reply = self.ping();
+        drop(turn);
+        match reply?.params() {
             [major, minor, ..] => Ok(ProtocolVersion {
                 major: *major,
                 minor: *minor,
@@ -366,19 +597,21 @@ impl<T: Transport> Device<T> {
     /// dropped, so the handle is in step with the device again.
     fn ping(&mut self) -> Result<Frame, DeviceError> {
         check(ROOT, ROOT_PING)?;
-        self.ping_data = self.ping_data.wrapping_add(1);
-        let ping_data = self.ping_data;
+        let unanswered = self.software_ids.unanswered();
+        let ping_data = self.software_ids.next_ping();
         let reply = self.round_trip(0, ROOT_PING, &[0, 0, ping_data], |reply| {
             reply.params().get(2) == Some(&ping_data)
         })?;
-        self.unanswered = false;
+        self.in_step_at = Some(unanswered);
         Ok(reply)
     }
 
     /// Sends one request and returns its reply.
     ///
-    /// If an earlier request stayed without a reply, the device is pinged
-    /// first. Nothing else is sent until a ping was answered.
+    /// If a request stayed without a reply since the device last echoed a
+    /// ping of this handle, the device is pinged first. That holds for the
+    /// requests of every handle with the same software IDs. Nothing else
+    /// is sent until a ping was answered.
     fn exchange(
         &mut self,
         feature_index: u8,
@@ -386,7 +619,11 @@ impl<T: Transport> Device<T> {
         params: &[u8],
         belongs: impl Fn(&Frame) -> bool,
     ) -> Result<Frame, DeviceError> {
-        if self.unanswered {
+        // One turn for the ping and the request: no other handle with the
+        // same software IDs sends anything in between.
+        let ids = self.software_ids.clone();
+        let _turn = ids.turn();
+        if self.in_step_at != Some(self.software_ids.unanswered()) {
             self.ping()?;
         }
         self.round_trip(feature_index, function, params, belongs)
@@ -398,17 +635,18 @@ impl<T: Transport> Device<T> {
     /// device is out of reach, another device can take its place, for
     /// example by being paired to the same receiver slot, and that device
     /// assigns its own indexes.
-    fn mark_unanswered(&mut self) {
-        self.unanswered = true;
-        self.software_id = next_software_id(self.software_id);
-        self.indexes.clear();
+    fn mark_unanswered(&mut self, software_id: u8) {
+        self.in_step_at = None;
+        self.software_ids.retire(software_id);
+        self.note_out_of_reach();
     }
 
     /// Writes one request and waits for the reply that belongs to it.
     ///
-    /// Reports that do not parse, events, replies meant for other software on
-    /// the same device, and replies that `belongs` turns down are skipped
-    /// until the timeout runs out.
+    /// Reports that wait before the request is written are read and left
+    /// aside first. After that, reports that do not parse, events, replies
+    /// meant for other software on the same device, and replies that
+    /// `belongs` turns down are skipped until the timeout runs out.
     ///
     /// After a timeout, a failed read or a failed write the reply may still
     /// arrive: a write can go out although the transport reported a failure.
@@ -422,16 +660,35 @@ impl<T: Transport> Device<T> {
         params: &[u8],
         belongs: impl Fn(&Frame) -> bool,
     ) -> Result<Frame, DeviceError> {
+        // A reply that waits already was written before this request. It
+        // is the reply to another request, also if it looks like the one
+        // to this: another handle of the program can have asked the same
+        // with the same software ID. Nothing was sent so far, so a read
+        // that fails leaves no request without its reply.
+        match self.skip_waiting() {
+            Ok(true) => {}
+            // Some still wait, and a reply to this request can be among
+            // them. The next request reads on.
+            Ok(false) => return Err(DeviceError::TooManyReports),
+            // A transport that failed can come back with another device,
+            // which assigns its own feature indexes.
+            Err(error) => {
+                self.note_out_of_reach();
+                return Err(error);
+            }
+        }
+
+        let software_id = self.software_ids.current();
         let request = Frame::request(
             self.kind,
             self.device_index,
             feature_index,
             function,
-            self.software_id,
+            software_id,
             params,
         )?;
         if let Err(error) = self.transport.write_report(&request.to_bytes()) {
-            self.mark_unanswered();
+            self.mark_unanswered(software_id);
             return Err(error.into());
         }
 
@@ -446,7 +703,7 @@ impl<T: Transport> Device<T> {
             let bytes = match report {
                 Ok(Some(bytes)) => bytes,
                 unanswered => {
-                    self.mark_unanswered();
+                    self.mark_unanswered(software_id);
                     return Err(unanswered
                         .err()
                         .map_or(DeviceError::Timeout, DeviceError::Transport));
@@ -456,6 +713,7 @@ impl<T: Transport> Device<T> {
                 continue;
             };
             if !frame.is_reply_to(&request) {
+                self.note_event(&frame);
                 continue;
             }
             match frame.error() {
@@ -465,7 +723,7 @@ impl<T: Transport> Device<T> {
                     // reach the device, or from a device without features.
                     // The device that answers next may be another one, so
                     // the indexes learned so far are forgotten.
-                    self.indexes.clear();
+                    self.note_out_of_reach();
                     return Err(DeviceError::Hidpp10(code));
                 }
                 None if belongs(&frame) => return Ok(frame),
@@ -621,7 +879,7 @@ mod tests {
                 Err(DeviceError::Timeout)
             );
         }
-        assert_eq!(device.software_id, SOFTWARE_ID);
+        assert_eq!(device.software_ids.current(), SOFTWARE_ID);
 
         // The reply to the lookup arrives now, with a software ID that is in use again.
         let transport = &mut *device.transport;
@@ -788,7 +1046,7 @@ mod tests {
         let mut seen = Vec::new();
         for _ in 0..14 {
             assert_eq!(device.protocol_version(), Err(DeviceError::Timeout));
-            seen.push(device.software_id);
+            seen.push(device.software_ids.current());
         }
 
         let mut distinct = seen.clone();
@@ -809,6 +1067,454 @@ mod tests {
     }
 
     #[test]
+    fn handle_does_not_start_with_the_id_another_one_left_unanswered() {
+        let ids = SoftwareIds::starting_at(SOFTWARE_ID);
+        let next_id = next_software_id(SOFTWARE_ID);
+
+        let mut transport = MockTransport::new();
+        let mut first = device(&mut transport).with_software_ids(&ids);
+        assert_eq!(first.protocol_version(), Err(DeviceError::Timeout));
+
+        // The reply to the first handle comes late, to a handle that asks
+        // the same. It is not the reply to that request.
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+        transport.queue_report(reply_to(next_id, 0, ROOT_PING, &[2, 0, 2]));
+        let mut second = device(&mut transport).with_software_ids(&ids);
+        assert_eq!(
+            second.protocol_version(),
+            Ok(ProtocolVersion { major: 2, minor: 0 })
+        );
+
+        let used: Vec<u8> = transport
+            .written()
+            .iter()
+            .map(|request| request[3] & 0x0F)
+            .collect();
+        assert_eq!(used, [SOFTWARE_ID, next_id]);
+    }
+
+    #[test]
+    fn handle_made_before_another_one_timed_out_does_not_use_its_id() {
+        let ids = SoftwareIds::starting_at(SOFTWARE_ID);
+        let next_id = next_software_id(SOFTWARE_ID);
+        let mut one = MockTransport::new();
+        let mut other = MockTransport::new();
+        // The late reply to the first handle, then the reply to the second.
+        other.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+        other.queue_report(reply_to(next_id, 0, ROOT_PING, &[2, 0, 2]));
+
+        // Both handles are there before either sends a request.
+        let mut first = device(&mut one).with_software_ids(&ids);
+        let mut second = device(&mut other).with_software_ids(&ids);
+        assert_eq!(first.protocol_version(), Err(DeviceError::Timeout));
+        assert_eq!(
+            second.protocol_version(),
+            Ok(ProtocolVersion { major: 2, minor: 0 })
+        );
+
+        assert_eq!(one.written()[0][3] & 0x0F, SOFTWARE_ID);
+        assert_eq!(other.written()[0][3] & 0x0F, next_id);
+    }
+
+    #[test]
+    fn handle_with_shared_ids_pings_before_its_first_request() {
+        let ids = SoftwareIds::starting_at(SOFTWARE_ID);
+        let mut transport = MockTransport::new();
+        // An earlier handle pinged once.
+        let mut earlier = device(&mut transport).with_software_ids(&ids);
+        earlier
+            .transport
+            .queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+        earlier.protocol_version().unwrap();
+
+        // The echo of that ping is not the echo of the next handle's ping.
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 2]));
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x05, 0, 0]));
+        transport.queue_report(reply(0x05, 0, &[1]));
+        let mut next = device(&mut transport).with_software_ids(&ids);
+        next.call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[]).unwrap();
+
+        let sent: Vec<(u8, u8)> = transport.written()[1..]
+            .iter()
+            .map(|request| (request[2], request[3] >> 4))
+            .collect();
+        assert_eq!(sent, [(0, ROOT_PING), (0, ROOT_GET_FEATURE), (0x05, 0)]);
+        assert_eq!(transport.written()[1][6], 2);
+    }
+
+    #[test]
+    fn handle_pings_after_a_request_of_another_one_stayed_unanswered() {
+        let ids = SoftwareIds::starting_at(SOFTWARE_ID);
+        let next_id = next_software_id(SOFTWARE_ID);
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x05, 0, 0]));
+        transport.queue_report(reply(0x05, 0, &[1]));
+        // After the other handle's request: a ping, then the request.
+        transport.queue_report(reply_to(next_id, 0, ROOT_PING, &[4, 2, 3]));
+        transport.queue_report(reply_to(next_id, 0x05, 0, &[1]));
+        // Nothing stayed unanswered since: no ping.
+        transport.queue_report(reply_to(next_id, 0x05, 0, &[1]));
+        let mut device = device(&mut transport).with_software_ids(&ids);
+        device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+
+        let mut other = MockTransport::new();
+        let mut silent = Device::new(&mut other, 2, ReportKind::Long).with_software_ids(&ids);
+        assert_eq!(silent.protocol_version(), Err(DeviceError::Timeout));
+
+        device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+        device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+
+        let sent: Vec<(u8, u8, u8)> = transport
+            .written()
+            .iter()
+            .map(|request| (request[2], request[3] >> 4, request[3] & 0x0F))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (0, ROOT_PING, SOFTWARE_ID),
+                (0, ROOT_GET_FEATURE, SOFTWARE_ID),
+                (0x05, 0, SOFTWARE_ID),
+                (0, ROOT_PING, next_id),
+                (0x05, 0, next_id),
+                (0x05, 0, next_id),
+            ]
+        );
+    }
+
+    #[test]
+    fn handle_waits_for_its_turn_while_another_one_is_between_request_and_reply() {
+        let ids = SoftwareIds::starting_at(SOFTWARE_ID);
+        let asked = std::sync::atomic::AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let turn = ids.turn();
+            scope.spawn(|| {
+                let mut transport = MockTransport::new();
+                transport.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+                let mut device = device(&mut transport).with_software_ids(&ids);
+                device.protocol_version().unwrap();
+                asked.store(true, Ordering::SeqCst);
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!asked.load(Ordering::SeqCst));
+            drop(turn);
+        });
+        assert!(asked.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn handles_take_turns_with_the_ids_they_share() {
+        let ids = SoftwareIds::starting_at(SOFTWARE_ID);
+        let mut one = MockTransport::new();
+        let mut other = MockTransport::new();
+        let mut first = device(&mut one).with_software_ids(&ids);
+        let mut second = device(&mut other).with_software_ids(&ids);
+
+        for _ in 0..7 {
+            assert_eq!(first.protocol_version(), Err(DeviceError::Timeout));
+            assert_eq!(second.protocol_version(), Err(DeviceError::Timeout));
+        }
+
+        // Every request carried the ID after the one of the request before
+        // it, whichever handle sent it.
+        let sent = |transport: &MockTransport| -> Vec<u8> {
+            transport
+                .written()
+                .iter()
+                .map(|request| request[3] & 0x0F)
+                .collect()
+        };
+        let mut expected = SOFTWARE_ID;
+        for (by_first, by_second) in sent(&one).into_iter().zip(sent(&other)) {
+            assert_eq!(by_first, expected);
+            expected = next_software_id(expected);
+            assert_eq!(by_second, expected);
+            expected = next_software_id(expected);
+        }
+        assert_eq!(sent(&one).len(), 7);
+        assert_eq!(expected, SOFTWARE_ID);
+    }
+
+    #[test]
+    fn software_ids_of_the_process_are_usable_and_shared() {
+        let ids = SoftwareIds::of_this_process();
+        let first = ids.current();
+        assert!((0x02..=0x0F).contains(&first));
+
+        ids.retire(first);
+        let second = SoftwareIds::of_this_process().current();
+        assert_eq!(second, next_software_id(first));
+        // An ID that is no longer in use is not retired once more.
+        ids.retire(first);
+        assert_eq!(ids.current(), second);
+
+        for _ in 0..1000 {
+            assert!((0x02..=0x0F).contains(&software_id_by_chance()));
+        }
+    }
+
+    #[test]
+    fn software_ids_start_at_a_usable_id() {
+        for unusable in [0x00, 0x01, 0x10, 0xFF] {
+            assert_eq!(SoftwareIds::starting_at(unusable).current(), 0x02);
+        }
+        let ids = SoftwareIds::starting_at(0x0F);
+        ids.retire(0x0F);
+        assert_eq!(ids.current(), 0x02);
+    }
+
+    /// A report the device sends without being asked.
+    fn event(device_index: u8, feature_index: u8) -> Vec<u8> {
+        let mut event = vec![0x11, device_index, feature_index, 0x00, 0x01, 0x01, 0x01];
+        event.resize(20, 0);
+        event
+    }
+
+    #[test]
+    fn events_are_counted_also_between_replies_and_nothing_is_written() {
+        let mut transport = MockTransport::new();
+        // One event arrives before the reply to a request.
+        transport.queue_report(event(DEVICE_INDEX, 0x04));
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+        // Two wait afterwards, among reports that are no events of this
+        // device: the reply to other software, an event of another device,
+        // a notification of the receiver and a report that does not parse.
+        transport.queue_waiting_report(event(DEVICE_INDEX, 0x0A));
+        transport.queue_waiting_report(reply_to(0x03, 0x0A, 5, &[0, 3, 4]));
+        transport.queue_waiting_report(event(0x02, 0x04));
+        transport.queue_waiting_report([0x10, DEVICE_INDEX, 0x41, 0x11, 0xA1, 0x7C, 0x40]);
+        transport.queue_waiting_report([0x11, DEVICE_INDEX, 0x04]);
+        transport.queue_waiting_report(event(DEVICE_INDEX, 0x04));
+        // What is not there yet is left for later.
+        transport.queue_report(event(DEVICE_INDEX, 0x04));
+
+        let mut device = device(&mut transport);
+        device.protocol_version().unwrap();
+        assert_eq!(device.take_events(), Ok(3));
+        assert_eq!(device.take_events(), Ok(0));
+        assert_eq!(device.transport().written().len(), 1);
+    }
+
+    #[test]
+    fn reports_without_end_do_not_keep_taking_events_busy() {
+        let mut transport = MockTransport::new();
+        for _ in 0..WAITING_REPORTS + 5 {
+            transport.queue_waiting_report(event(DEVICE_INDEX, 0x04));
+        }
+
+        // More waited than were read, which counts as one event more.
+        let mut device = device(&mut transport);
+        assert_eq!(device.take_events(), Ok(WAITING_REPORTS + 1));
+        assert_eq!(device.take_events(), Ok(5));
+    }
+
+    #[test]
+    fn reports_that_wait_without_end_count_as_an_event() {
+        let mut transport = MockTransport::new();
+        // Replies to other software, and an event behind them.
+        for _ in 0..WAITING_REPORTS {
+            transport.queue_waiting_report(reply_to(0x03, 0x0A, 5, &[0, 3, 4]));
+        }
+        transport.queue_waiting_report(event(DEVICE_INDEX, 0x04));
+
+        let mut device = device(&mut transport);
+        assert_eq!(device.take_events(), Ok(1));
+        assert_eq!(device.take_events(), Ok(1));
+        assert_eq!(device.take_events(), Ok(0));
+    }
+
+    #[test]
+    fn reply_that_waits_before_a_request_is_not_its_answer() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x05, 0, 0]));
+        transport.queue_report(reply(0x05, 0, &[1]));
+        // Another handle asked the same with the same software ID, and
+        // its reply waits here as well. An event waits with it.
+        transport.queue_waiting_report(reply(0x05, 0, &[9]));
+        transport.queue_waiting_report(event(DEVICE_INDEX, 0x04));
+        transport.queue_report(reply(0x05, 0, &[2]));
+
+        let mut device = device(&mut transport);
+        let count = |device: &mut Device<&mut MockTransport>| {
+            device
+                .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+                .unwrap()
+                .params()[0]
+        };
+        assert_eq!(count(&mut device), 1);
+        assert_eq!(count(&mut device), 2);
+        assert_eq!(device.take_events(), Ok(1));
+    }
+
+    #[test]
+    fn request_is_not_sent_while_reports_still_wait() {
+        let mut transport = MockTransport::new();
+        // Replies to other software, and one behind them that looks like
+        // the reply to the request.
+        for _ in 0..WAITING_REPORTS {
+            transport.queue_waiting_report(reply_to(0x03, 0x0A, 5, &[0, 3, 4]));
+        }
+        transport.queue_waiting_report(reply(0, ROOT_PING, &[9, 9, 2]));
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 2]));
+
+        let mut device = device(&mut transport);
+        assert_eq!(device.protocol_version(), Err(DeviceError::TooManyReports));
+        assert!(device.transport().written().is_empty());
+        // The next request reads the rest, and is sent.
+        assert_eq!(
+            device.protocol_version(),
+            Ok(ProtocolVersion { major: 4, minor: 2 })
+        );
+        assert_eq!(device.transport().written().len(), 1);
+        // That more waited than were read counted as an event.
+        assert_eq!(device.take_events(), Ok(1));
+    }
+
+    #[test]
+    fn read_that_fails_before_a_request_forgets_the_feature_indexes() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x05, 0, 0]));
+        transport.queue_report(reply(0x05, 0, &[1]));
+        transport.queue_waiting_read_error(TransportError::Io("failed".to_owned()));
+        // Afterwards the feature is at another index.
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x07, 0, 0]));
+        transport.queue_report(reply(0x07, 0, &[1]));
+
+        let mut device = device(&mut transport);
+        device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+        assert!(
+            device
+                .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+                .is_err()
+        );
+        device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+
+        let asked: Vec<u8> = device
+            .transport()
+            .written()
+            .iter()
+            .map(|request| request[2])
+            .collect();
+        assert_eq!(asked, [0x00, 0x05, 0x00, 0x07]);
+    }
+
+    #[test]
+    fn requests_that_leave_the_device_in_doubt_are_reported_once() {
+        // Without a reply.
+        let mut transport = MockTransport::new();
+        let mut silent = device(&mut transport);
+        assert!(!silent.take_out_of_reach());
+        assert_eq!(silent.protocol_version(), Err(DeviceError::Timeout));
+        assert!(silent.take_out_of_reach());
+        assert!(!silent.take_out_of_reach());
+
+        // With a HID++ 1.0 error.
+        let mut transport = MockTransport::new();
+        transport.queue_report([
+            0x10,
+            DEVICE_INDEX,
+            0x8F,
+            0x00,
+            0x10 | SOFTWARE_ID,
+            0x09,
+            0x00,
+        ]);
+        let mut unreachable = device(&mut transport);
+        assert_eq!(unreachable.protocol_version(), Err(DeviceError::Hidpp10(9)));
+        assert!(unreachable.take_out_of_reach());
+
+        // With a read that failed before the request was sent.
+        let mut transport = MockTransport::new();
+        transport.queue_waiting_read_error(TransportError::Io("failed".to_owned()));
+        let mut failing = device(&mut transport);
+        assert!(failing.protocol_version().is_err());
+        assert!(failing.take_out_of_reach());
+
+        // Not with a refusal of the device itself, or with an answer.
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+        let mut answering = device(&mut transport);
+        answering.protocol_version().unwrap();
+        assert!(!answering.take_out_of_reach());
+    }
+
+    #[test]
+    fn read_that_fails_before_a_request_sends_nothing() {
+        let mut transport = MockTransport::new();
+        transport.queue_waiting_read_error(TransportError::Io("failed".to_owned()));
+        // The second ping carries the next byte.
+        transport.queue_report(reply(0, ROOT_PING, &[4, 2, 2]));
+
+        let mut device = device(&mut transport);
+        assert_eq!(
+            device.protocol_version(),
+            Err(DeviceError::Transport(TransportError::Io(
+                "failed".to_owned()
+            )))
+        );
+        assert!(device.transport().written().is_empty());
+        // No request is out, so the next one goes on as if nothing was.
+        assert_eq!(
+            device.protocol_version(),
+            Ok(ProtocolVersion { major: 4, minor: 2 })
+        );
+        assert_eq!(device.transport().written().len(), 1);
+    }
+
+    #[test]
+    fn failed_read_keeps_the_events_counted_so_far() {
+        let mut transport = MockTransport::new();
+        transport.queue_waiting_report(event(DEVICE_INDEX, 0x04));
+        transport.queue_waiting_read_error(TransportError::Disconnected);
+
+        let mut device = device(&mut transport);
+        assert_eq!(
+            device.take_events(),
+            Err(DeviceError::Transport(TransportError::Disconnected))
+        );
+        assert_eq!(device.take_events(), Ok(1));
+    }
+
+    #[test]
+    fn forgotten_features_are_looked_up_again() {
+        let mut transport = MockTransport::new();
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x05, 0, 0]));
+        transport.queue_report(reply(0x05, 0, &[1]));
+        transport.queue_report(reply(0, ROOT_GET_FEATURE, &[0x06, 0, 0]));
+        transport.queue_report(reply(0x06, 0, &[1]));
+
+        let mut device = device(&mut transport);
+        device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+        device.forget_features();
+        device
+            .call(FEATURE_SET, FEATURE_SET_GET_COUNT, &[])
+            .unwrap();
+
+        let indexes: Vec<u8> = device
+            .transport()
+            .written()
+            .iter()
+            .map(|request| request[2])
+            .collect();
+        assert_eq!(indexes, [0x00, 0x05, 0x00, 0x06]);
+    }
+
+    #[test]
     fn software_id_stays_the_same_without_a_timeout() {
         let mut transport = MockTransport::new();
         transport.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
@@ -818,7 +1524,7 @@ mod tests {
         device.protocol_version().unwrap();
         device.protocol_version().unwrap();
 
-        assert_eq!(device.software_id, SOFTWARE_ID);
+        assert_eq!(device.software_ids.current(), SOFTWARE_ID);
     }
 
     #[test]

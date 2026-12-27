@@ -5,6 +5,12 @@ import { ClusterCard, ClusterSettings, effectOf } from './cluster-card';
 import { KeyColors } from './key-colors';
 import { Cluster, Device, DeviceEntry, DeviceState, Lighting, toCommandError } from './lighting';
 
+/** The errors that say that no device is open any more. */
+const GONE: ReadonlySet<string> = new Set(['device_changed', 'no_device_open']);
+
+/** The error for a device that the last scan no longer vouches for. */
+const UNKNOWN_DEVICE = 'unknown_device';
+
 /** Where the application is in finding a device. */
 type Phase = 'scanning' | 'opening' | 'empty' | 'ready';
 
@@ -46,6 +52,11 @@ export class App {
   protected readonly phase = signal<Phase>('scanning');
   protected readonly devices = signal<readonly DeviceEntry[]>([]);
   protected readonly selectedId = signal<number | null>(null);
+  /**
+   * The device the application core has open, as far as the window knows.
+   * The window can show none of it while another device is being opened.
+   */
+  private opened: { readonly device: Device; readonly id: number } | null = null;
   protected readonly device = signal<Device | null>(null);
   protected readonly state = signal<DeviceState | null>(null);
   protected readonly settings = signal<ReadonlyMap<number, ClusterSettings>>(new Map());
@@ -128,6 +139,8 @@ export class App {
   /** Looks for devices and opens the first one. */
   protected async scan(): Promise<void> {
     this.phase.set('scanning');
+    // A scan closes the device that is open.
+    this.opened = null;
     this.device.set(null);
     this.state.set(null);
     // What still waits was meant for the device that was open until now.
@@ -160,7 +173,22 @@ export class App {
     this.state.set(null);
     this.selectedId.set(id);
     this.wishes.clear();
-    await this.ask(DEVICE, { send: () => this.openDevice(id) });
+    await this.ask(DEVICE, {
+      send: async () => {
+        try {
+          await this.openDevice(id);
+        } catch (reason) {
+          if (toCommandError(reason).code === UNKNOWN_DEVICE) {
+            // The entry is of no use, and the device that was open before
+            // still is: its controls come back.
+            this.devices.set(this.devices().filter((entry) => entry.id !== id));
+            this.device.set(this.opened?.device ?? null);
+            this.selectedId.set(this.opened?.id ?? null);
+          }
+          throw reason;
+        }
+      },
+    });
     this.phase.set(this.device() === null ? 'empty' : 'ready');
   }
 
@@ -262,7 +290,7 @@ export class App {
       }
     } catch (reason) {
       if (asked === this.commands) {
-        this.error.set(toCommandError(reason).message);
+        this.fail(reason);
       }
     }
   }
@@ -274,12 +302,23 @@ export class App {
   private async openDevice(id: number): Promise<void> {
     this.device.set(null);
     this.state.set(null);
+    this.selectedId.set(id);
+    let device: Device;
+    try {
+      device = await this.lighting.open(id);
+    } catch (reason) {
+      // Only a device that is not known leaves the open one as it is.
+      if (toCommandError(reason).code !== UNKNOWN_DEVICE) {
+        this.opened = null;
+      }
+      throw reason;
+    }
+    // What was chosen belongs to the device that was open before.
     this.settings.set(new Map());
     this.confirmed.clear();
     this.keyColors.set(new Map());
     this.keysActive.set(false);
-    this.selectedId.set(id);
-    const device = await this.lighting.open(id);
+    this.opened = { device, id };
     this.device.set(device);
     this.setState(device.state);
   }
@@ -384,7 +423,7 @@ export class App {
     try {
       await wish.send();
     } catch (reason) {
-      this.error.set(toCommandError(reason).message);
+      this.fail(reason);
       const newer = this.wishes.get(control);
       if (newer === undefined) {
         wish.undo?.();
@@ -404,8 +443,30 @@ export class App {
     try {
       this.setState(await this.lighting.state());
     } catch (reason) {
-      if (this.error() === null) {
-        this.error.set(toCommandError(reason).message);
+      this.fail(reason, this.error() === null);
+    }
+  }
+
+  /**
+   * Shows why a command failed. If the device is no longer open, because
+   * another one answers in its place, its controls go away with it: a
+   * scan is the way to a device then.
+   */
+  private fail(reason: unknown, show = true): void {
+    const { code, message } = toCommandError(reason);
+    if (show) {
+      this.error.set(message);
+    }
+    // Not if a scan or another device waits to be sent: that one decides.
+    if (GONE.has(code) && !this.wishes.has(DEVICE)) {
+      this.opened = null;
+      this.device.set(null);
+      this.state.set(null);
+      this.devices.set([]);
+      this.selectedId.set(null);
+      if (this.phase() === 'ready') {
+        this.wishes.clear();
+        this.phase.set('empty');
       }
     }
   }
