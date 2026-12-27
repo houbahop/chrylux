@@ -270,12 +270,13 @@ impl<T: Transport> Session<T> {
         };
         let shown = effects::set_effect(&mut self.device, target, effect);
         // An effect on the keys takes the place of their colors. Not so if
-        // the device answered with a refusal: then the keys are as before.
-        // After any other failure the effect may be shown all the same.
+        // the device answered with a refusal, or if the effect was not
+        // sent: then the keys are as before. After any other failure the
+        // effect may be shown all the same.
         let refused = matches!(
             shown,
             Err(LightingError::Device(
-                DeviceError::Hidpp20(_) | DeviceError::Hidpp10(_)
+                DeviceError::Hidpp20(_) | DeviceError::Hidpp10(_) | DeviceError::TooManyReports
             ))
         );
         if target.location() == Location::Primary && !refused {
@@ -398,6 +399,8 @@ impl<T: Transport> Session<T> {
             Ok(_) => self.note_events(),
             Err(error) => {
                 self.listen_from = start.checked_add(LISTEN_AGAIN);
+                // What could not be read can be an event.
+                self.in_doubt = true;
                 return Err(error.into());
             }
         }
@@ -2168,6 +2171,65 @@ mod tests {
         assert_eq!(asked(&session), count);
         assert_eq!(attend_at(&mut session, start, 10), Ok(false));
         assert_eq!(asked(&session), count + 6);
+        std::mem::forget(session);
+    }
+
+    #[test]
+    fn command_after_events_could_not_be_read_compares_the_name() {
+        let mut transport = MockTransport::new();
+        queue_open_with_power(&mut transport);
+        queue_first_effect(&mut transport);
+        // Events cannot be read, and none waits afterwards.
+        transport.queue_waiting_read_error(TransportError::Io("gone".to_owned()));
+        queue_look(&mut transport, HOST_HAS_IT);
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+
+        let mut session = open(&mut transport);
+        session.show_effect(0, RED).unwrap();
+        assert!(session.attend(Instant::now).is_err());
+        let count = asked(&session);
+
+        session.show_effect(0, RED).unwrap();
+        let features: Vec<u8> = session.device.transport().written()[count..]
+            .iter()
+            .map(|request| request[2])
+            .collect();
+        assert_eq!(
+            features,
+            [0x00, NAME, NAME, 0x00, EFFECTS, EFFECTS, EFFECTS]
+        );
+        std::mem::forget(session);
+    }
+
+    #[test]
+    fn effect_that_was_not_sent_leaves_the_key_colors_as_they_are() {
+        let red = Rgb::new(0xFF, 0, 0);
+
+        let mut transport = MockTransport::new();
+        queue_open_with_keys(&mut transport);
+        queue_first_key_colors(&mut transport);
+        // The host is still in control. Before the effect is sent, more
+        // reports wait than are read at a time.
+        transport.queue_report(long(EFFECTS, CONTROL, &HOST_HAS_IT));
+        for _ in 0..64 {
+            transport.queue_waiting_report(long(0x30, 0, &[]));
+        }
+
+        let mut session = open(&mut transport);
+        session.show_key_colors(&[(1, red)]).unwrap();
+        let count = asked(&session);
+
+        assert_eq!(
+            session.show_effect(0, RED),
+            Err(ControlError::Lighting(LightingError::Device(
+                DeviceError::TooManyReports
+            )))
+        );
+        // Only the question for control was asked.
+        assert_eq!(asked(&session), count + 1);
+        assert!(session.key_colors_shown);
+        assert_eq!(session.lighting.key_colors.get(&1), Some(&red));
         std::mem::forget(session);
     }
 

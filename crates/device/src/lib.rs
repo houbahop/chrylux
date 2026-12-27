@@ -22,7 +22,7 @@ use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrylux_hidpp::{ErrorReply, Frame, FrameError, Hidpp20Error, ReportKind};
@@ -70,6 +70,11 @@ const fn next_software_id(current: u8) -> u8 {
 /// IDs starts like that. The byte a ping carries is shared too, so that
 /// the echo of one handle's ping is not the echo of another's.
 ///
+/// Handles that share IDs also take turns: from a request, and a ping
+/// that has to go before it, to its reply or its timeout, no other handle
+/// sends one. Two threads that ask the same of one device at the same
+/// time would otherwise not know their replies apart.
+///
 /// Clones share the same IDs.
 #[derive(Debug, Clone)]
 pub struct SoftwareIds {
@@ -84,6 +89,8 @@ struct Shared {
     ping: AtomicU8,
     /// How many requests stayed without a reply.
     unanswered: AtomicU32,
+    /// Held by the handle that is between a request and its reply.
+    turn: Mutex<()>,
 }
 
 impl SoftwareIds {
@@ -101,6 +108,7 @@ impl SoftwareIds {
                 current: AtomicU8::new(first),
                 ping: AtomicU8::new(0),
                 unanswered: AtomicU32::new(0),
+                turn: Mutex::new(()),
             }),
         }
     }
@@ -124,6 +132,16 @@ impl SoftwareIds {
             .ping
             .fetch_add(1, Ordering::Relaxed)
             .wrapping_add(1)
+    }
+
+    /// Waits until no other handle is between a request and its reply.
+    /// The turn ends when the result is dropped.
+    fn turn(&self) -> MutexGuard<'_, ()> {
+        // The lock guards nothing that a thread could leave half done.
+        self.shared
+            .turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// How many requests stayed without a reply so far.
@@ -454,8 +472,11 @@ impl<T: Transport> Device<T> {
 
     /// Asks the device for its HID++ protocol version.
     pub fn protocol_version(&mut self) -> Result<ProtocolVersion, DeviceError> {
-        let reply = self.ping()?;
-        match reply.params() {
+        let ids = self.software_ids.clone();
+        let turn = ids.turn();
+        let reply = self.ping();
+        drop(turn);
+        match reply?.params() {
             [major, minor, ..] => Ok(ProtocolVersion {
                 major: *major,
                 minor: *minor,
@@ -577,6 +598,10 @@ impl<T: Transport> Device<T> {
         params: &[u8],
         belongs: impl Fn(&Frame) -> bool,
     ) -> Result<Frame, DeviceError> {
+        // One turn for the ping and the request: no other handle with the
+        // same software IDs sends anything in between.
+        let ids = self.software_ids.clone();
+        let _turn = ids.turn();
         if self.in_step_at != Some(self.software_ids.unanswered()) {
             self.ping()?;
         }
@@ -1142,6 +1167,27 @@ mod tests {
                 (0x05, 0, next_id),
             ]
         );
+    }
+
+    #[test]
+    fn handle_waits_for_its_turn_while_another_one_is_between_request_and_reply() {
+        let ids = SoftwareIds::starting_at(SOFTWARE_ID);
+        let asked = std::sync::atomic::AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let turn = ids.turn();
+            scope.spawn(|| {
+                let mut transport = MockTransport::new();
+                transport.queue_report(reply(0, ROOT_PING, &[4, 2, 1]));
+                let mut device = device(&mut transport).with_software_ids(&ids);
+                device.protocol_version().unwrap();
+                asked.store(true, Ordering::SeqCst);
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!asked.load(Ordering::SeqCst));
+            drop(turn);
+        });
+        assert!(asked.load(Ordering::SeqCst));
     }
 
     #[test]

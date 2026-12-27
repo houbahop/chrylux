@@ -171,8 +171,11 @@ impl Controller {
         // validity. That handing back failed says nothing about the device
         // to open.
         let _ = self.close();
+        // An ID that was valid a moment ago and is not any more: it was
+        // the one of the session that was just closed, and another device
+        // answers in its place. No session is open now.
         let Some(found) = self.found.iter().find(|found| found.id == id) else {
-            return Err(ControlError::UnknownDevice);
+            return Err(ControlError::DeviceChanged);
         };
 
         let enumerator = HidEnumerator::new()?;
