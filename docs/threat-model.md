@@ -26,6 +26,7 @@ Status: draft, without independent review. Update it whenever a feature adds a n
 - 2026-12-27: update. Added the file that keeps the lighting chosen for each device, how it is read and written, and that it is shown again when a device is opened. Added the limit that other programs of the user can write that file.
 - 2026-12-27: update. Added that a linked directory is refused on Windows as well, that the directory is checked before the file is read, and that the file is opened without following a link.
 - 2026-12-27: update. Added profiles: their three commands, which carry a name only, their limits and the form of the file with them. Revised the number of commands and the size limit of the file.
+- 2026-12-27: update. Added the udev rule, which names one USB interface of each supported product, and the Debian package with what it holds. Added the limits of that rule to the known limits.
 
 ## What Chrylux protects
 
@@ -68,7 +69,7 @@ HID++ is one protocol for everything a device can do. The same channel that sets
 ### Chrylux gets more rights than it needs
 
 - No administrator rights, no driver, no background service, no listening socket.
-- On Linux, device access must come from a udev rule limited to the supported product IDs and to the logged-in user (`uaccess`), not from world-writable device nodes.
+- On Linux, device access must come from a udev rule limited to the supported product IDs, to the interface with the HID++ reports and to the logged-in user (`uaccess`), not from world-writable device nodes.
 - No network access: no telemetry and no automatic updates.
 
 ### The supply chain is compromised
@@ -95,6 +96,8 @@ HID++ is one protocol for everything a device can do. The same channel that sets
 - Text that comes from a device, such as its name, has control characters removed before it is shown.
 - `hidapi` is built with its pure Rust backends for Windows and Linux, so no C code is compiled or linked.
 - The CI and `cargo-deny` rules above are in `.github/workflows/ci.yml` and `deny.toml`.
+- The udev rule in `packaging/linux/70-chrylux.rules` tags the device node of one USB interface of each product it names with `uaccess`: the interface with the HID++ reports. It does not name the interfaces for the keys and the pointer, and it does not change the owner, the group or the mode of a node.
+- The Debian package is put together by `packaging/linux/build-deb.sh` from the application binary and from files of this repository: the entry for the desktop, the icons, the udev rule and a copyright file. It has no scripts that run at installation or removal, and the packaging tool of the application framework, which adds files of its own to a package, is not used for it. `packaging/linux/check-deb.sh` refuses a package with any other file, with a script, or with a file that is not owned by root or has another mode than expected. CI builds the package and runs that check.
 - The npm packages of the user interface come from the public npm registry, which `ui/.npmrc` names, in the versions of the committed lockfile. Install scripts of packages are switched off. CI installs with `npm ci`, verifies the registry signatures of the packages and checks them for known vulnerabilities.
 
 - `crates/control` is the only way from a user interface to a device. It offers a scan, a session with one device, effects, brightness and the handback of the lighting. A device is named by a number that the scan hands out and that carries no path or address. There is no parameter for a HID++ feature, a function or report bytes.
@@ -121,6 +124,7 @@ HID++ is one protocol for everything a device can do. The same channel that sets
 - **Firmware.** Chrylux cannot fix flaws in the device or receiver firmware, or in the radio link.
 - **Undocumented protocol.** The lighting features are known from community reverse engineering, not from an official specification. A function assumed to be harmless could behave differently on some firmware. Each feature must be tested on real hardware before it is allowlisted. A device reports which zones it has, but not which key a zone lights. The picture of the keyboard takes that from the numbering known for these keyboards, so on a device that numbers its keys differently a click can color another key than the one shown. The worst this causes is a wrong color.
 - **Order of replies on Windows.** After an unanswered request Chrylux waits for a ping echo, which relies on replies arriving in the order of the requests. Windows queues the short and the long reports of a device separately, so that order is not guaranteed between a short and a long reply.
+- **The udev rule.** The rule lets every program of the user who is logged in at the computer send HID++ requests to the devices it names, not Chrylux alone. Such a program is not held to the allowlist of Chrylux. The rule has passed a syntax check and has not been used with a device: that it matches the interface it names, and no other, is not confirmed.
 - **Shared device nodes on Linux.** A device that puts its HID++ collection on the same USB interface as a keyboard, mouse or other input collection cannot be used on Linux, because Chrylux does not open such a node.
 - **The file with the kept lighting.** Any program that runs as the same user can read and change that file. A changed file can make a device that the user opens show other effects and colors, at once or when a profile is shown, within what the device reports and the checks above, and nothing else. A name of a profile from a changed file is shown in the window as text. The file names the devices whose lighting the user set, by the names they report, and holds the names the user gave to profiles. Devices that report the same name share what is kept.
 - **Stored lighting.** Chrylux asks the device not to store effects, and does not use the functions that write stored lighting. Whether a device keeps a brightness value or a control state after it is switched off is up to its firmware. That is accepted, because it affects appearance only.
