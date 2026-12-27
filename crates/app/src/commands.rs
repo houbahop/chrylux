@@ -27,14 +27,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use chrylux_control::{ControlError, Controller, DeviceId};
+use chrylux_control::{Controller, DeviceId};
 use chrylux_store::LightingFile;
 use tauri::State;
 use tauri::async_runtime::Receiver;
 
 use crate::dto::{
-    CommandError, DeviceEntry, DeviceView, EffectSettings, KeyColorInput, ShownView, StateView,
-    key_colors,
+    CommandError, DeviceEntry, DeviceView, EffectSettings, KeyColorInput, LightingView, ShownView,
+    StateView, key_colors,
 };
 use crate::kept::Kept;
 
@@ -168,11 +168,11 @@ impl AppState {
     async fn run<R, W>(&self, work: W) -> Result<R, CommandError>
     where
         R: Send + 'static,
-        W: FnOnce(&mut Core) -> Result<R, ControlError> + Send + 'static,
+        W: FnOnce(&mut Core) -> Result<R, CommandError> + Send + 'static,
     {
         let mut result = self.submit(work)?;
         match result.recv().await {
-            Some(result) => result.map_err(CommandError::from),
+            Some(result) => result,
             // The work was dropped before it started.
             None => Err(stopped()),
         }
@@ -182,10 +182,10 @@ impl AppState {
     ///
     /// The result arrives through what is returned. Nothing arrives if the
     /// work is dropped because the application ends.
-    fn submit<R, W>(&self, work: W) -> Result<Receiver<Result<R, ControlError>>, CommandError>
+    fn submit<R, W>(&self, work: W) -> Result<Receiver<Result<R, CommandError>>, CommandError>
     where
         R: Send + 'static,
-        W: FnOnce(&mut Core) -> Result<R, ControlError> + Send + 'static,
+        W: FnOnce(&mut Core) -> Result<R, CommandError> + Send + 'static,
     {
         let (reply, result) = tauri::async_runtime::channel(1);
         let job: Job = Box::new(move |core| {
@@ -289,10 +289,12 @@ pub async fn open_device(state: State<'_, AppState>, id: u32) -> Result<DeviceVi
                 }
             }
             let current = session.state()?;
+            let profiles = session.reported_name().map(|name| core.kept.profiles(name));
             Ok(DeviceView::new(
                 session.capabilities(),
                 current,
                 session.lighting(),
+                profiles,
             ))
         })
         .await
@@ -310,7 +312,7 @@ pub async fn device_state(state: State<'_, AppState>) -> Result<StateView, Comma
 #[tauri::command]
 pub async fn set_brightness(state: State<'_, AppState>, value: u16) -> Result<(), CommandError> {
     state
-        .run(move |core| core.controller.session()?.set_brightness(value))
+        .run(move |core| Ok(core.controller.session()?.set_brightness(value)?))
         .await
 }
 
@@ -360,6 +362,79 @@ pub async fn hand_back(state: State<'_, AppState>) -> Result<(), CommandError> {
             core.controller.session()?.hand_back()?;
             core.keep_shown();
             Ok(())
+        })
+        .await
+}
+
+/// Keeps what the open device shows as a profile of that device, under
+/// `name` and in place of a profile of that name. Returns the names of the
+/// profiles the device has then.
+///
+/// The lighting of the profile is what the device confirmed and not
+/// something the user interface sends.
+#[tauri::command]
+pub async fn save_profile(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<Vec<String>, CommandError> {
+    state
+        .run(move |core| {
+            let session = core.controller.session()?;
+            // A device that took its lighting back shows nothing to keep.
+            session.state()?;
+            let device = session
+                .reported_name()
+                .ok_or_else(CommandError::no_profiles)?;
+            core.kept
+                .save_profile(device, &name, session.lighting(), Instant::now())?;
+            Ok(core.kept.profiles(device))
+        })
+        .await
+}
+
+/// Shows the profile `name` of the open device and returns what the
+/// device shows then. That is also what is kept as chosen for the device.
+#[tauri::command]
+pub async fn show_profile(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<LightingView, CommandError> {
+    state
+        .run(move |core| {
+            let session = core.controller.session()?;
+            let lighting = session
+                .reported_name()
+                .ok_or_else(CommandError::no_profiles)
+                .and_then(|device| {
+                    core.kept
+                        .profile(device, &name)
+                        .ok_or_else(CommandError::unknown_profile)
+                })?;
+            if !session.show_lighting(lighting)? {
+                eprintln!("chrylux: the device took the lighting back while a profile was shown");
+            }
+            let shown = LightingView::from(session.lighting());
+            core.keep_shown();
+            Ok(shown)
+        })
+        .await
+}
+
+/// Gives up the profile `name` of the open device. Returns the names of
+/// the profiles the device has then.
+#[tauri::command]
+pub async fn delete_profile(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<Vec<String>, CommandError> {
+    state
+        .run(move |core| {
+            let session = core.controller.session()?;
+            let device = session
+                .reported_name()
+                .ok_or_else(CommandError::no_profiles)?;
+            core.kept.delete_profile(device, &name, Instant::now());
+            Ok(core.kept.profiles(device))
         })
         .await
 }

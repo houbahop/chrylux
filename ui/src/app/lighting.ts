@@ -54,6 +54,11 @@ export interface Device {
    * chosen for a device and shows it again when the device is opened.
    */
   readonly shown: ShownLighting;
+  /**
+   * The names of the profiles of the device, in their order. `null` for a
+   * device that reports no name: the core keeps nothing for it.
+   */
+  readonly profiles: readonly string[] | null;
 }
 
 /** An effect with its settings, as the application core expects it. */
@@ -106,7 +111,7 @@ export function toCommandError(reason: unknown): CommandError {
 }
 
 /**
- * The seven commands of the application core.
+ * The ten commands of the application core.
  *
  * This is everything the user interface can ask for. Each call is checked
  * again in the core, which never takes bytes or device paths from here.
@@ -146,5 +151,23 @@ export class Lighting {
   /** Hands the lighting of the open device back to the device. */
   handBack(): Promise<void> {
     return invoke<void>('hand_back');
+  }
+
+  /**
+   * Keeps what the open device shows as a profile with this name, in place
+   * of a profile of that name. Returns the names of its profiles.
+   */
+  saveProfile(name: string): Promise<string[]> {
+    return invoke<string[]>('save_profile', { name });
+  }
+
+  /** Shows a profile of the open device. Returns what the device shows then. */
+  showProfile(name: string): Promise<ShownLighting> {
+    return invoke<ShownLighting>('show_profile', { name });
+  }
+
+  /** Gives up a profile of the open device. Returns the names of its profiles. */
+  deleteProfile(name: string): Promise<string[]> {
+    return invoke<string[]>('delete_profile', { name });
   }
 }

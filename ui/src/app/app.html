@@ -127,6 +127,64 @@
           </button>
         </section>
 
+        @if (profiles(); as names) {
+          <section class="rounded-2xl border border-ink-700 bg-ink-900 p-5">
+            <h2 class="text-sm font-semibold tracking-wide text-ink-200 uppercase">Profiles</h2>
+            <p class="mt-2 text-sm text-ink-400">
+              A profile keeps the effects and key colors that this device shows, under a name. The
+              brightness is not part of it.
+            </p>
+            @if (names.length > 0) {
+              <ul class="mt-4 flex flex-col gap-2">
+                @for (name of names; track name) {
+                  <li class="flex items-center gap-2">
+                    <span class="mr-auto min-w-0 truncate text-sm">{{ name }}</span>
+                    <button
+                      type="button"
+                      class="rounded-lg border border-ink-700 px-3 py-1.5 text-sm font-medium hover:bg-ink-700"
+                      [attr.aria-label]="'Show profile ' + name"
+                      (click)="showProfile(name)"
+                    >
+                      Show
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-lg border border-ink-700 px-3 py-1.5 text-sm font-medium hover:bg-ink-700"
+                      [attr.aria-label]="'Delete profile ' + name"
+                      (click)="deleteProfile(name)"
+                    >
+                      Delete
+                    </button>
+                  </li>
+                }
+              </ul>
+            }
+            <div class="mt-4 flex flex-wrap items-center gap-2">
+              <input
+                #profileName
+                type="text"
+                maxlength="40"
+                class="min-w-0 flex-1 rounded-lg border border-ink-700 bg-ink-950 px-3 py-2 text-sm placeholder:text-ink-400 disabled:opacity-40"
+                placeholder="Name of the profile"
+                aria-label="Name of the profile"
+                [disabled]="!hostInControl() || suspended()"
+                (keydown.enter)="saveProfile(profileName)"
+              />
+              <button
+                type="button"
+                class="rounded-lg border border-ink-700 px-4 py-2 text-sm font-medium hover:bg-ink-700 disabled:opacity-40"
+                [disabled]="!hostInControl() || suspended()"
+                (click)="saveProfile(profileName)"
+              >
+                Save what is shown
+              </button>
+            </div>
+            <p class="mt-2 text-xs text-ink-400">
+              A name that a profile has already replaces that profile.
+            </p>
+          </section>
+        }
+
         @if (open.brightness) {
           <section class="rounded-2xl border border-ink-700 bg-ink-900 p-5">
             <h2 class="text-sm font-semibold tracking-wide text-ink-200 uppercase">Brightness</h2>

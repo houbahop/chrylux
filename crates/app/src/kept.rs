@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The lighting the user chose for each device, kept for the next start.
+//! The lighting the user chose for each device, kept for the next start,
+//! and the profiles of each device.
 //!
 //! A device that is opened shows again what the user chose for it last,
 //! see the command that opens a device. What is kept changes with the
@@ -10,6 +11,10 @@
 //! device when the application quits or scans, and that does not count:
 //! the user did not ask for the lighting of the device then.
 //!
+//! A profile is lighting that the user gave a name. It is taken from what
+//! the open device shows, and never from what the user interface sends,
+//! which is the name alone.
+//!
 //! The file is written a moment after a change and not with each one, so
 //! that a color that is dragged does not write a file many times a second.
 //! It is written once more when the application ends.
@@ -17,7 +22,7 @@
 use std::time::{Duration, Instant};
 
 use chrylux_control::Lighting;
-use chrylux_store::{LightingFile, SavedLighting};
+use chrylux_store::{LightingFile, ProfileError, SavedLighting};
 
 /// How long a change waits to be written, for more changes to come.
 const SAVE_AFTER: Duration = Duration::from_secs(1);
@@ -71,6 +76,38 @@ impl Kept {
             return;
         };
         if self.saved.set(device, lighting) {
+            self.unsaved_since.get_or_insert(now);
+        }
+    }
+
+    /// The names of the profiles of the device with the name `device`.
+    pub fn profiles(&self, device: &str) -> Vec<String> {
+        self.saved.profiles(device).map(str::to_owned).collect()
+    }
+
+    /// The lighting of the profile `name` of the device.
+    pub fn profile(&self, device: &str, name: &str) -> Option<&Lighting> {
+        self.saved.profile(device, name)
+    }
+
+    /// Keeps `lighting` as the profile `name` of the device, in place of a
+    /// profile of that name.
+    pub fn save_profile(
+        &mut self,
+        device: &str,
+        name: &str,
+        lighting: &Lighting,
+        now: Instant,
+    ) -> Result<(), ProfileError> {
+        if self.saved.set_profile(device, name, lighting)? {
+            self.unsaved_since.get_or_insert(now);
+        }
+        Ok(())
+    }
+
+    /// Gives up the profile `name` of the device, if there is one.
+    pub fn delete_profile(&mut self, device: &str, name: &str, now: Instant) {
+        if self.saved.remove_profile(device, name) {
             self.unsaved_since.get_or_insert(now);
         }
     }
@@ -222,6 +259,35 @@ pub(crate) mod tests {
             Kept::load(Some(directory.file())).of("Kb"),
             Some(&lighting(RED))
         );
+    }
+
+    #[test]
+    fn profiles_are_written_and_read_like_the_lighting() {
+        let directory = TestDirectory::new("profiles");
+        let now = Instant::now();
+        let mut kept = Kept::load(Some(directory.file()));
+        assert_eq!(kept.save_profile("Kb", "Work", &lighting(RED), now), Ok(()));
+        assert_eq!(kept.due_in(now), Some(SAVE_AFTER));
+        kept.save();
+        // The same again is no change.
+        assert_eq!(kept.save_profile("Kb", "Work", &lighting(RED), now), Ok(()));
+        kept.delete_profile("Kb", "Other", now);
+        assert_eq!(kept.due_in(now), None);
+        assert_eq!(
+            kept.save_profile("Kb", " ", &lighting(RED), now),
+            Err(ProfileError::Name)
+        );
+        assert_eq!(kept.due_in(now), None);
+
+        let mut read = Kept::load(Some(directory.file()));
+        assert_eq!(read.profiles("Kb"), ["Work"]);
+        assert_eq!(read.profile("Kb", "Work"), Some(&lighting(RED)));
+        assert_eq!(read.of("Kb"), None);
+
+        read.delete_profile("Kb", "Work", now);
+        assert_eq!(read.due_in(now), Some(SAVE_AFTER));
+        read.save();
+        assert!(Kept::load(Some(directory.file())).profiles("Kb").is_empty());
     }
 
     #[test]

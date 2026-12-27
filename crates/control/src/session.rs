@@ -379,6 +379,11 @@ impl<T: Transport> Session<T> {
     /// Returns whether the device shows all of it afterwards. It does not
     /// if it took the lighting back in between.
     ///
+    /// Key colors of `wanted` take the place of the ones the keys show:
+    /// the keys are made dark first, so that a key without a color in
+    /// `wanted` has none afterwards. A cluster that `wanted` does not name
+    /// keeps what it shows.
+    ///
     /// The lighting can come from a file, so all of it is checked against
     /// what the device reported before anything is sent: if the device
     /// lacks one cluster, effect or zone of it, nothing of it is shown.
@@ -386,6 +391,9 @@ impl<T: Transport> Session<T> {
         self.check(wanted)?;
         if wanted.is_empty() {
             return Ok(true);
+        }
+        if !wanted.key_colors.is_empty() {
+            self.key_colors_shown = false;
         }
         self.replay(wanted)
     }
@@ -1813,6 +1821,43 @@ mod tests {
                 dark(),
                 long(KEYS, 1, &both),
                 long(KEYS, 7, &[0; 5]),
+            ]
+        );
+    }
+
+    #[test]
+    fn key_colors_of_kept_lighting_take_the_place_of_the_ones_shown() {
+        let red = Rgb::new(0xFF, 0, 0);
+        let blue = Rgb::new(0, 0, 0xFF);
+        let wanted = Lighting::new(BTreeMap::new(), BTreeMap::from([(2, blue)]));
+
+        let mut transport = MockTransport::new();
+        queue_open_with_keys(&mut transport);
+        queue_first_key_colors(&mut transport);
+        // The host is still in control. The keys are made dark again.
+        transport.queue_report(long(EFFECTS, CONTROL, &HOST_HAS_IT));
+        transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(long(KEYS, 1, &[]));
+        transport.queue_report(long(KEYS, 7, &[]));
+
+        let mut session = open(&mut transport);
+        session.show_key_colors(&[(1, red)]).unwrap();
+        assert_eq!(session.show_lighting(&wanted), Ok(true));
+        // The key that was red is no longer among the ones with a color.
+        assert_eq!(session.lighting().key_colors(), wanted.key_colors());
+        std::mem::forget(session);
+
+        let end = long(KEYS, 7, &[0; 5]);
+        assert_eq!(
+            writes(&transport),
+            vec![
+                long(EFFECTS, CONTROL, &TAKEN),
+                dark(),
+                long(KEYS, 1, &KEY_RED.repeat(4)),
+                end.clone(),
+                dark(),
+                long(KEYS, 1, &KEY_BLUE.repeat(4)),
+                end,
             ]
         );
     }

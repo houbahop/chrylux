@@ -3,7 +3,15 @@
 import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
 import { ClusterCard, ClusterSettings, effectOf, settingsOf } from './cluster-card';
 import { KeyColors } from './key-colors';
-import { Cluster, Device, DeviceEntry, DeviceState, Lighting, toCommandError } from './lighting';
+import {
+  Cluster,
+  Device,
+  DeviceEntry,
+  DeviceState,
+  Lighting,
+  ShownLighting,
+  toCommandError,
+} from './lighting';
 
 /** The errors that say that no device is open any more. */
 const GONE: ReadonlySet<string> = new Set(['device_changed', 'no_device_open']);
@@ -32,6 +40,9 @@ const DEVICE = 'device';
 const CONTROL = 'control';
 const BRIGHTNESS = 'brightness';
 const KEYS = 'keys';
+const SAVE_PROFILE = 'save profile';
+const SHOW_PROFILE = 'show profile';
+const deleteOf = (profile: string) => `delete profile ${profile}`;
 const effectOn = (cluster: number) => `effect ${cluster}`;
 
 const DEFAULT_COLOR = '#ffd23f';
@@ -64,6 +75,8 @@ export class App {
   protected readonly keyColors = signal<ReadonlyMap<number, string>>(new Map());
   /** Whether the device shows the key colors at the moment. */
   protected readonly keysActive = signal(false);
+  /** The names of the profiles of the open device. `null` if it has none to offer. */
+  protected readonly profiles = signal<readonly string[] | null>(null);
   protected readonly error = signal<string | null>(null);
 
   /**
@@ -271,6 +284,41 @@ export class App {
     void this.ask(CONTROL, { send: () => this.lighting.handBack() });
   }
 
+  /** Keeps what the device shows as a profile with the name in `field`. */
+  protected saveProfile(field: HTMLInputElement): void {
+    const name = field.value.trim();
+    if (name === '') {
+      return;
+    }
+    void this.ask(SAVE_PROFILE, {
+      send: async () => {
+        this.profiles.set(await this.lighting.saveProfile(name));
+        field.value = '';
+      },
+    });
+  }
+
+  /** Shows a profile on the device. The window follows what the device shows then. */
+  protected showProfile(name: string): void {
+    void this.ask(SHOW_PROFILE, {
+      send: async () => {
+        const device = this.device();
+        const shown = await this.lighting.showProfile(name);
+        if (device !== null) {
+          this.adopt(shown, device);
+        }
+      },
+    });
+  }
+
+  protected deleteProfile(name: string): void {
+    void this.ask(deleteOf(name), {
+      send: async () => {
+        this.profiles.set(await this.lighting.deleteProfile(name));
+      },
+    });
+  }
+
   /**
    * Reads the state of the device again. The device can change it on its
    * own, for example when it was switched off and on.
@@ -316,9 +364,23 @@ export class App {
     // What was chosen belongs to the device that was open before. This
     // one starts with what it shows: the core kept what was chosen for it
     // last, and showed it again.
-    const { effects, keyColors } = device.shown;
+    this.settings.set(new Map());
+    this.adopt(device.shown, device);
+    this.profiles.set(device.profiles);
+    this.opened = { device, id };
+    this.device.set(device);
+    this.setState(device.state);
+  }
+
+  /** Makes the controls show what `device` shows, in place of what was chosen. */
+  private adopt({ effects, keyColors }: ShownLighting, device: Device): void {
     const keys = device.clusters.find((cluster) => cluster.location === 'primary')?.index;
+    // A cluster keeps its color and its speed, also where the effect that
+    // is shown lacks one of them or where no effect is shown.
     const settings = new Map<number, ClusterSettings>();
+    for (const [cluster, chosen] of this.settings()) {
+      settings.set(cluster, { ...chosen, kind: null });
+    }
     this.confirmed.clear();
     for (const { cluster, effect } of effects) {
       // Keys with colors have a dark effect below them, which is not a
@@ -326,16 +388,14 @@ export class App {
       if (keyColors.length > 0 && cluster === keys) {
         continue;
       }
-      const chosen = settingsOf(effect, { color: DEFAULT_COLOR, periodMs: DEFAULT_PERIOD_MS });
+      const rest = settings.get(cluster) ?? { color: DEFAULT_COLOR, periodMs: DEFAULT_PERIOD_MS };
+      const chosen = settingsOf(effect, rest);
       settings.set(cluster, chosen);
       this.confirmed.set(cluster, chosen);
     }
     this.settings.set(settings);
     this.keyColors.set(new Map(keyColors.map(({ zone, color }) => [zone, color])));
     this.keysActive.set(keyColors.length > 0);
-    this.opened = { device, id };
-    this.device.set(device);
-    this.setState(device.state);
   }
 
   private setState(state: DeviceState): void {
