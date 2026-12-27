@@ -273,6 +273,7 @@ version = "0.1.0"
 dependencies = [
  "chrylux-control",
  "chrylux-lighting",
+ "chrylux-store",
  "serde",
  "serde_json",
  "tauri",
@@ -335,6 +336,16 @@ dependencies = [
  "chrylux-hidpp",
  "chrylux-policy",
  "chrylux-transport",
+]
+
+[[package]]
+name = "chrylux-store"
+version = "0.1.0"
+dependencies = [
+ "chrylux-control",
+ "chrylux-lighting",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
-import { ClusterCard, ClusterSettings, effectOf } from './cluster-card';
+import { ClusterCard, ClusterSettings, effectOf, settingsOf } from './cluster-card';
 import { KeyColors } from './key-colors';
 import { Cluster, Device, DeviceEntry, DeviceState, Lighting, toCommandError } from './lighting';
 
@@ -313,11 +313,26 @@ export class App {
       }
       throw reason;
     }
-    // What was chosen belongs to the device that was open before.
-    this.settings.set(new Map());
+    // What was chosen belongs to the device that was open before. This
+    // one starts with what it shows: the core kept what was chosen for it
+    // last, and showed it again.
+    const { effects, keyColors } = device.shown;
+    const keys = device.clusters.find((cluster) => cluster.location === 'primary')?.index;
+    const settings = new Map<number, ClusterSettings>();
     this.confirmed.clear();
-    this.keyColors.set(new Map());
-    this.keysActive.set(false);
+    for (const { cluster, effect } of effects) {
+      // Keys with colors have a dark effect below them, which is not a
+      // choice of the user.
+      if (keyColors.length > 0 && cluster === keys) {
+        continue;
+      }
+      const chosen = settingsOf(effect, { color: DEFAULT_COLOR, periodMs: DEFAULT_PERIOD_MS });
+      settings.set(cluster, chosen);
+      this.confirmed.set(cluster, chosen);
+    }
+    this.settings.set(settings);
+    this.keyColors.set(new Map(keyColors.map(({ zone, color }) => [zone, color])));
+    this.keysActive.set(keyColors.length > 0);
     this.opened = { device, id };
     this.device.set(device);
     this.setState(device.state);

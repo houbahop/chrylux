@@ -6,7 +6,7 @@
 //! rejects unknown fields, and is turned into a typed value of the lighting
 //! layer before it is used. Nothing here carries bytes for a device.
 
-use chrylux_control::{Capabilities, ControlError, DeviceSummary, Shown, State};
+use chrylux_control::{Capabilities, ControlError, DeviceSummary, Lighting, Shown, State};
 use chrylux_lighting::Rgb;
 use chrylux_lighting::effects::{Cluster, Effect, Location, MAX_PERIOD_MS, MIN_PERIOD_MS};
 use serde::{Deserialize, Serialize};
@@ -162,11 +162,67 @@ pub struct DeviceView {
     pub max_period_ms: u16,
     /// The state of the device.
     pub state: StateView,
+    /// What the device shows of the application: nothing, or what was kept
+    /// for it and is shown again.
+    pub shown: LightingView,
+}
+
+/// The effect one cluster shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClusterEffectView {
+    /// The index of the cluster.
+    pub cluster: u8,
+    /// The effect with its settings.
+    pub effect: EffectSettings,
+}
+
+/// The color one zone shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeyColorView {
+    /// The zone, as the device reported it.
+    pub zone: u8,
+    /// The color as `#rrggbb`.
+    pub color: String,
+}
+
+/// The lighting a device shows for the application.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LightingView {
+    /// The effect of each cluster that has one.
+    pub effects: Vec<ClusterEffectView>,
+    /// The colors of single keys. With colors, the cluster of the keys has
+    /// a dark effect below them.
+    pub key_colors: Vec<KeyColorView>,
+}
+
+impl From<&Lighting> for LightingView {
+    fn from(lighting: &Lighting) -> Self {
+        Self {
+            effects: lighting
+                .effects()
+                .iter()
+                .map(|(cluster, effect)| ClusterEffectView {
+                    cluster: *cluster,
+                    effect: (*effect).into(),
+                })
+                .collect(),
+            key_colors: lighting
+                .key_colors()
+                .iter()
+                .map(|(zone, color)| KeyColorView {
+                    zone: *zone,
+                    color: color.to_string(),
+                })
+                .collect(),
+        }
+    }
 }
 
 impl DeviceView {
-    /// The view of a device from what it reported and the state it is in.
-    pub fn new(capabilities: &Capabilities, state: State) -> Self {
+    /// The view of a device from what it reported, the state it is in and
+    /// the lighting it shows.
+    pub fn new(capabilities: &Capabilities, state: State, shown: &Lighting) -> Self {
         Self {
             name: capabilities.name().to_owned(),
             brightness: capabilities.brightness().map(|range| BrightnessView {
@@ -186,14 +242,16 @@ impl DeviceView {
             min_period_ms: MIN_PERIOD_MS,
             max_period_ms: MAX_PERIOD_MS,
             state: state.into(),
+            shown: shown.into(),
         }
     }
 }
 
-/// An effect as the user interface asks for it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// An effect with its settings, as the user interface asks for it and as
+/// it is told what a device shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum EffectInput {
+pub enum EffectSettings {
     /// Lights off. A variant with braces, so that unknown fields are
     /// rejected here as well.
     Off {},
@@ -218,7 +276,7 @@ pub enum EffectInput {
     },
 }
 
-impl EffectInput {
+impl EffectSettings {
     /// The effect of the lighting layer, or an error for a color that is
     /// not six hexadecimal digits.
     ///
@@ -236,6 +294,22 @@ impl EffectInput {
             },
             Self::Cycle { period_ms } => Effect::Cycle { period_ms },
         })
+    }
+}
+
+impl From<Effect> for EffectSettings {
+    fn from(effect: Effect) -> Self {
+        match effect {
+            Effect::Off => Self::Off {},
+            Effect::Static { color } => Self::Static {
+                color: color.to_string(),
+            },
+            Effect::Breathe { color, period_ms } => Self::Breathe {
+                color: color.to_string(),
+                period_ms,
+            },
+            Effect::Cycle { period_ms } => Self::Cycle { period_ms },
+        }
     }
 }
 
@@ -309,13 +383,13 @@ impl From<ControlError> for CommandError {
 mod tests {
     use super::*;
 
-    fn effect(json: &str) -> Result<EffectInput, serde_json::Error> {
+    fn effect(json: &str) -> Result<EffectSettings, serde_json::Error> {
         serde_json::from_str(json)
     }
 
     #[test]
     fn effects_are_read_from_their_tagged_form() {
-        assert_eq!(effect(r#"{"kind":"off"}"#).unwrap(), EffectInput::Off {});
+        assert_eq!(effect(r#"{"kind":"off"}"#).unwrap(), EffectSettings::Off {});
         assert_eq!(
             effect(r##"{"kind":"static","color":"#ff8800"}"##)
                 .unwrap()
@@ -367,7 +441,7 @@ mod tests {
     #[test]
     fn colors_that_are_not_six_hex_digits_are_rejected() {
         for color in ["", "#fff", "red", "#ff88001", "#gg0000", "ff8800 "] {
-            let input = EffectInput::Static {
+            let input = EffectSettings::Static {
                 color: color.to_owned(),
             };
             let error = input.into_effect().unwrap_err();
@@ -428,6 +502,46 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Vec<KeyColorInput>>(json).is_err());
         }
+    }
+
+    #[test]
+    fn shown_lighting_has_the_form_the_user_interface_asks_in() {
+        let all = [
+            Effect::Off,
+            Effect::Static {
+                color: Rgb::new(0xFF, 0xD2, 0x3F),
+            },
+            Effect::Breathe {
+                color: Rgb::new(0, 0xA0, 0xFF),
+                period_ms: 3_000,
+            },
+            Effect::Cycle { period_ms: 20_000 },
+        ];
+        for effect in all {
+            let json = serde_json::to_string(&EffectSettings::from(effect)).unwrap();
+            assert_eq!(
+                self::effect(&json).unwrap().into_effect(),
+                Ok(effect),
+                "{json}"
+            );
+        }
+
+        let lighting = Lighting::new(
+            [(0, all[1]), (1, all[3])].into(),
+            [(4, Rgb::new(0xFF, 0, 0))].into(),
+        );
+        assert_eq!(
+            serde_json::to_string(&LightingView::from(&lighting)).unwrap(),
+            concat!(
+                r##"{"effects":[{"cluster":0,"effect":{"kind":"static","color":"#ffd23f"}},"##,
+                r##"{"cluster":1,"effect":{"kind":"cycle","periodMs":20000}}],"##,
+                r##""keyColors":[{"zone":4,"color":"#ff0000"}]}"##,
+            )
+        );
+        assert_eq!(
+            serde_json::to_string(&LightingView::from(&Lighting::default())).unwrap(),
+            r#"{"effects":[],"keyColors":[]}"#
+        );
     }
 
     #[test]

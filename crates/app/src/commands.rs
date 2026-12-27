@@ -12,6 +12,9 @@
 //! again if the device took it back. No command is needed for that, so it
 //! also happens while the window is closed.
 //!
+//! The worker also keeps what the user chose for each device, see
+//! [`crate::kept`], and writes it to its file when no command waits.
+//!
 //! Only a few commands can wait for the worker. The user interface sends
 //! one at a time, so more than that is not its normal use, and a command
 //! that finds the queue full is refused at once. When the application ends,
@@ -25,13 +28,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use chrylux_control::{ControlError, Controller, DeviceId};
+use chrylux_store::LightingFile;
 use tauri::State;
 use tauri::async_runtime::Receiver;
 
 use crate::dto::{
-    CommandError, DeviceEntry, DeviceView, EffectInput, KeyColorInput, ShownView, StateView,
+    CommandError, DeviceEntry, DeviceView, EffectSettings, KeyColorInput, ShownView, StateView,
     key_colors,
 };
+use crate::kept::Kept;
 
 /// How many commands can wait while the worker is busy with another one.
 const QUEUE: usize = 16;
@@ -40,8 +45,15 @@ const QUEUE: usize = 16;
 /// a device that shows lighting of the host.
 const ATTEND_EVERY: Duration = Duration::from_millis(250);
 
+/// What the worker owns: the devices, and what is kept of their lighting.
+#[derive(Debug)]
+struct Core {
+    controller: Controller,
+    kept: Kept,
+}
+
 /// One piece of work for the worker.
-type Job = Box<dyn FnOnce(&mut Controller) + Send>;
+type Job = Box<dyn FnOnce(&mut Core) + Send>;
 
 /// The way to the worker, and the worker itself.
 #[derive(Debug)]
@@ -60,8 +72,22 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Starts the worker. Nothing is opened until the first command.
+    /// Starts the worker with the file of the user for the lighting of
+    /// each device. No device is opened until the first command.
     pub fn start() -> std::io::Result<Self> {
+        let file = LightingFile::of_user();
+        if file.is_none() {
+            eprintln!(
+                "chrylux: the lighting is not kept for the next start: \
+                 the user has no directory for it"
+            );
+        }
+        Self::start_with(file)
+    }
+
+    /// Starts the worker. The lighting of each device is kept in `file`,
+    /// or until the application ends without one.
+    fn start_with(file: Option<LightingFile>) -> std::io::Result<Self> {
         let (jobs, inbox) = mpsc::sync_channel::<Job>(QUEUE);
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopping);
@@ -69,15 +95,18 @@ impl AppState {
             .name("chrylux-device".to_owned())
             .spawn(move || {
                 // The controller is created here and never leaves this thread.
-                let mut controller = Controller::new();
+                let mut core = Core {
+                    controller: Controller::new(),
+                    kept: Kept::load(file),
+                };
                 // Leaving the loop drops the work that still waits.
-                while let Some(job) = next_job(&inbox, controller.wants_attention()) {
+                while let Some(job) = next_job(&inbox, core.wait(Instant::now())) {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
                     // Before a command, so that it meets the lighting the
                     // device was asked to show.
-                    if let Err(error) = controller.attend(Instant::now) {
+                    if let Err(error) = core.controller.attend(Instant::now) {
                         eprintln!("chrylux: the lighting could not be shown again: {error}");
                     }
                     // That can have taken a while, and the application may
@@ -86,11 +115,14 @@ impl AppState {
                         break;
                     }
                     if let Some(job) = job {
-                        job(&mut controller);
+                        job(&mut core);
                     }
+                    core.kept.save_if_due(Instant::now());
                 }
-                // The application is ending.
-                if let Err(error) = controller.close() {
+                // The application is ending. The file comes first: handing
+                // back can take as long as a device takes to answer.
+                core.kept.save();
+                if let Err(error) = core.controller.close() {
                     eprintln!("chrylux: the lighting could not be handed back: {error}");
                 }
             })?;
@@ -131,11 +163,12 @@ impl AppState {
         Some(worker.thread)
     }
 
-    /// Runs `work` with the controller on the worker and returns its result.
+    /// Runs `work` on the worker, with what the worker owns, and returns
+    /// its result.
     async fn run<R, W>(&self, work: W) -> Result<R, CommandError>
     where
         R: Send + 'static,
-        W: FnOnce(&mut Controller) -> Result<R, ControlError> + Send + 'static,
+        W: FnOnce(&mut Core) -> Result<R, ControlError> + Send + 'static,
     {
         let mut result = self.submit(work)?;
         match result.recv().await {
@@ -152,12 +185,12 @@ impl AppState {
     fn submit<R, W>(&self, work: W) -> Result<Receiver<Result<R, ControlError>>, CommandError>
     where
         R: Send + 'static,
-        W: FnOnce(&mut Controller) -> Result<R, ControlError> + Send + 'static,
+        W: FnOnce(&mut Core) -> Result<R, ControlError> + Send + 'static,
     {
         let (reply, result) = tauri::async_runtime::channel(1);
-        let job: Job = Box::new(move |controller| {
+        let job: Job = Box::new(move |core| {
             // The command may have given up waiting. Its result is dropped then.
-            let _ = reply.blocking_send(work(controller));
+            let _ = reply.blocking_send(work(core));
         });
 
         match &*self.worker.lock().unwrap_or_else(PoisonError::into_inner) {
@@ -174,16 +207,38 @@ impl AppState {
     }
 }
 
+impl Core {
+    /// How long the worker waits for a command at most, if it has
+    /// something to do without one: looking for events of a device that
+    /// shows lighting of the host, and writing what is kept.
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        let attend = self.controller.wants_attention().then_some(ATTEND_EVERY);
+        match (attend, self.kept.due_in(now)) {
+            (Some(attend), Some(save)) => Some(attend.min(save)),
+            (attend, save) => attend.or(save),
+        }
+    }
+
+    /// Keeps what the open device shows as what the user chose for it.
+    /// Called after a command of the user that changed it.
+    fn keep_shown(&mut self) {
+        if let Ok(session) = self.controller.session() {
+            self.kept
+                .note(session.reported_name(), session.lighting(), Instant::now());
+        }
+    }
+}
+
 /// Waits for the next piece of work. `None` means that the application is
 /// ending.
 ///
-/// With `attentive`, the wait ends after a short time also without work,
-/// which is `Some(None)`.
-fn next_job(inbox: &Inbox<Job>, attentive: bool) -> Option<Option<Job>> {
-    if !attentive {
+/// With `wait`, the wait ends after that time also without work, which is
+/// `Some(None)`.
+fn next_job(inbox: &Inbox<Job>, wait: Option<Duration>) -> Option<Option<Job>> {
+    let Some(wait) = wait else {
         return inbox.recv().ok().map(Some);
-    }
-    match inbox.recv_timeout(ATTEND_EVERY) {
+    };
+    match inbox.recv_timeout(wait) {
         Ok(job) => Some(Some(job)),
         Err(RecvTimeoutError::Timeout) => Some(None),
         Err(RecvTimeoutError::Disconnected) => None,
@@ -204,21 +259,41 @@ fn stopped() -> CommandError {
 #[tauri::command]
 pub async fn scan_devices(state: State<'_, AppState>) -> Result<Vec<DeviceEntry>, CommandError> {
     state
-        .run(|controller| {
-            let found = controller.scan()?;
+        .run(|core| {
+            let found = core.controller.scan()?;
             Ok(found.into_iter().map(DeviceEntry::from).collect())
         })
         .await
 }
 
-/// Opens a device of the last scan and returns what it can do.
+/// Opens a device of the last scan and returns what it can do and what it
+/// shows.
+///
+/// The device shows again what the user chose for it last, if that was
+/// kept. If it cannot be shown, the device is open all the same.
 #[tauri::command]
 pub async fn open_device(state: State<'_, AppState>, id: u32) -> Result<DeviceView, CommandError> {
     state
-        .run(move |controller| {
-            let session = controller.open(DeviceId(id))?;
+        .run(move |core| {
+            let session = core.controller.open(DeviceId(id))?;
+            let kept = session.reported_name().and_then(|name| core.kept.of(name));
+            if let Some(lighting) = kept {
+                match session.show_lighting(lighting) {
+                    Ok(true) => {}
+                    Ok(false) => eprintln!(
+                        "chrylux: the device took the lighting back while the kept one was shown"
+                    ),
+                    Err(error) => {
+                        eprintln!("chrylux: the kept lighting could not be shown: {error}");
+                    }
+                }
+            }
             let current = session.state()?;
-            Ok(DeviceView::new(session.capabilities(), current))
+            Ok(DeviceView::new(
+                session.capabilities(),
+                current,
+                session.lighting(),
+            ))
         })
         .await
 }
@@ -227,7 +302,7 @@ pub async fn open_device(state: State<'_, AppState>, id: u32) -> Result<DeviceVi
 #[tauri::command]
 pub async fn device_state(state: State<'_, AppState>) -> Result<StateView, CommandError> {
     state
-        .run(|controller| Ok(controller.session()?.state()?.into()))
+        .run(|core| Ok(core.controller.session()?.state()?.into()))
         .await
 }
 
@@ -235,25 +310,31 @@ pub async fn device_state(state: State<'_, AppState>) -> Result<StateView, Comma
 #[tauri::command]
 pub async fn set_brightness(state: State<'_, AppState>, value: u16) -> Result<(), CommandError> {
     state
-        .run(move |controller| controller.session()?.set_brightness(value))
+        .run(move |core| core.controller.session()?.set_brightness(value))
         .await
 }
 
-/// Shows an effect on one cluster of the open device.
+/// Shows an effect on one cluster of the open device, and keeps it as
+/// what the user chose for the device.
 #[tauri::command]
 pub async fn show_effect(
     state: State<'_, AppState>,
     cluster: u8,
-    effect: EffectInput,
+    effect: EffectSettings,
 ) -> Result<ShownView, CommandError> {
     let effect = effect.into_effect()?;
     state
-        .run(move |controller| controller.session()?.show_effect(cluster, effect))
+        .run(move |core| {
+            let shown = core.controller.session()?.show_effect(cluster, effect)?;
+            core.keep_shown();
+            Ok(shown)
+        })
         .await
         .map(ShownView::from)
 }
 
-/// Shows colors on single keys of the open device.
+/// Shows colors on single keys of the open device, and keeps them as what
+/// the user chose for the device.
 #[tauri::command]
 pub async fn show_key_colors(
     state: State<'_, AppState>,
@@ -261,16 +342,25 @@ pub async fn show_key_colors(
 ) -> Result<ShownView, CommandError> {
     let colors = key_colors(keys)?;
     state
-        .run(move |controller| controller.session()?.show_key_colors(&colors))
+        .run(move |core| {
+            let shown = core.controller.session()?.show_key_colors(&colors)?;
+            core.keep_shown();
+            Ok(shown)
+        })
         .await
         .map(ShownView::from)
 }
 
-/// Hands the lighting of the open device back to the device.
+/// Hands the lighting of the open device back to the device. Nothing is
+/// kept to be shown again on it from then on.
 #[tauri::command]
 pub async fn hand_back(state: State<'_, AppState>) -> Result<(), CommandError> {
     state
-        .run(|controller| controller.session()?.hand_back())
+        .run(|core| {
+            core.controller.session()?.hand_back()?;
+            core.keep_shown();
+            Ok(())
+        })
         .await
 }
 
@@ -279,22 +369,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn worker_that_is_attentive_does_not_wait_for_work_without_end() {
+    fn worker_with_something_to_do_does_not_wait_for_work_without_end() {
         let (jobs, inbox) = mpsc::sync_channel::<Job>(1);
 
-        assert!(matches!(next_job(&inbox, true), Some(None)));
+        let short = Some(Duration::from_millis(1));
+        assert!(matches!(next_job(&inbox, short), Some(None)));
+        assert!(matches!(next_job(&inbox, Some(Duration::ZERO)), Some(None)));
         jobs.send(Box::new(|_| {})).unwrap();
-        assert!(matches!(next_job(&inbox, true), Some(Some(_))));
+        assert!(matches!(next_job(&inbox, short), Some(Some(_))));
         jobs.send(Box::new(|_| {})).unwrap();
-        assert!(matches!(next_job(&inbox, false), Some(Some(_))));
+        assert!(matches!(next_job(&inbox, None), Some(Some(_))));
         drop(jobs);
-        assert!(next_job(&inbox, true).is_none());
-        assert!(next_job(&inbox, false).is_none());
+        assert!(next_job(&inbox, short).is_none());
+        assert!(next_job(&inbox, None).is_none());
     }
 
     #[test]
     fn full_queue_refuses_work_and_ending_drops_what_has_not_started() {
-        let state = AppState::start().unwrap();
+        let state = AppState::start_with(None).unwrap();
 
         // The worker is kept busy with the first piece of work.
         let (release, gate) = mpsc::channel::<()>();

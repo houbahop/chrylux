@@ -18,6 +18,7 @@ This repository contains the protocol foundation, the lighting functions, two co
 - `crates/device`: HID++ 2.0 requests to one device, each checked against the allowlist
 - `crates/lighting`: brightness, effects and per-key colors, with every value checked against what the device reports
 - `crates/control`: the commands a user interface may use: scan, open a device, effects, brightness, hand back
+- `crates/store`: the file that keeps the lighting chosen for each device, as plain data in a fixed form with size limits
 - `crates/app`: the desktop application, a Tauri window around `crates/control`
 - `ui`: the user interface of the application, written with Angular and Tailwind CSS
 - `crates/probe`: a command line tool that lists the HID++ features of connected devices
@@ -37,6 +38,8 @@ cargo run -p chrylux-app
 The application finds the connected devices with lighting and opens the first one. For each cluster of the device, such as the keys and the logo, it offers the effects off, static, breathe and cycle with a color and a speed, and it sets the brightness. Where the device reports how many levels of brightness it has, the slider stops at these levels. The first effect puts the application in control of the lighting. Effects are sent with the request not to store them in the device.
 
 A wireless keyboard that is left alone goes to sleep and wakes up with its own lighting. The application shows its lighting again when the keyboard reports that something changed, as it does when it wakes up, also while the window is closed. If a keyboard takes its lighting back without reporting it, the window says so when it is looked at again, and the next effect or key color takes the lighting once more.
+
+The application keeps what was chosen for a device, the effect of each cluster and the colors of the keys, and the device shows it again when the application opens it: when Chrylux is started and after "Scan again". Opening such a device puts the application in control of its lighting. "Hand back to the device" ends that, and nothing is shown again on the device until the next choice. Quitting Chrylux does not end it. The brightness is not kept, because it is a setting of the device itself. What is kept goes by the name a device reports, so two devices of the same model share it. It is in the file `lighting.json`, in `%LOCALAPPDATA%\io.github.houbahop.chrylux` on Windows and in `io.github.houbahop.chrylux` below the configuration directory of the user on Linux. Removing the file removes what is kept.
 
 For a keyboard with a color per key, the application shows a picture of the keyboard. A click gives a key the chosen color, and "Color all keys" gives it to every key. These colors take the place of the effect on the keys. The picture comes in the ANSI and the ISO shape and takes its labels from the layout the user types with, where the web view knows it. It shows a full-size keyboard with G keys, and a key whose light the device does not report cannot be chosen. On a G915 with the ISO shape, every key of the picture lit the key it shows.
 

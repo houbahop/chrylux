@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 chrylux-control.workspace = true
 chrylux-lighting.workspace = true
+chrylux-store.workspace = true
 serde = { workspace = true, features = ["derive"] }
 # Without the default features: no asset compression, no changes to the
 # permissions at run time and no D-Bus. "custom-protocol" makes every build

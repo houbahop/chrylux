@@ -17,6 +17,7 @@ chrylux-device = { path = "crates/device" }
 chrylux-hidpp = { path = "crates/hidpp" }
 chrylux-lighting = { path = "crates/lighting" }
 chrylux-policy = { path = "crates/policy" }
+chrylux-store = { path = "crates/store" }
 chrylux-transport = { path = "crates/transport" }
 # Pure Rust backends on both platforms: no C code is compiled or linked.
 hidapi = { version = "2.6.7", default-features = false, features = [

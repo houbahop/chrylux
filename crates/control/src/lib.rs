@@ -10,7 +10,8 @@
 //!   each under an ID that means something only to the controller.
 //! - [`Controller::open`] starts a [`Session`] with one of them.
 //! - The session shows an effect, sets the brightness and hands the
-//!   lighting back to the device.
+//!   lighting back to the device. It also tells what it shows as a
+//!   [`Lighting`], and shows one that was kept from an earlier session.
 //!
 //! Every value is checked against what the device reported when the session
 //! was opened, and every request still passes the allowlist in the device
@@ -35,7 +36,7 @@ mod controller;
 mod session;
 
 pub use controller::{Controller, DeviceId, DeviceSummary};
-pub use session::{Capabilities, Session, Shown, State};
+pub use session::{Capabilities, Lighting, Session, Shown, State};
 
 /// Why a command did not produce a result.
 #[derive(Debug, Clone, PartialEq, Eq)]
