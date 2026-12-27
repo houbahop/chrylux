@@ -384,7 +384,7 @@ mod tests {
     #[test]
     fn link_in_the_place_of_the_file_is_neither_read_nor_written_through() {
         use std::os::unix::fs::symlink;
-        let directory = TestDirectory::new("link");
+        let directory = TestDirectory::new("file-link");
         let file = file(&directory);
         let settings = directory.0.join("settings");
         private_directory(&settings).unwrap();
@@ -409,7 +409,7 @@ mod tests {
     #[test]
     fn nothing_is_written_into_a_directory_open_to_others() {
         use std::os::unix::fs::PermissionsExt;
-        let directory = TestDirectory::new("open");
+        let directory = TestDirectory::new("file-open");
         let file = file(&directory);
         let settings = directory.0.join("settings");
         fs::create_dir_all(&settings).unwrap();
