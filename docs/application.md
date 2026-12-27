@@ -1,0 +1,39 @@
+# The application
+
+What the desktop application does, part by part. How to build and start it is in the [README](../README.md).
+
+## Effects and brightness
+
+The application finds the connected devices with lighting and opens the first one. For each cluster of the device, such as the keys and the logo, it offers the effects off, static, breathe and cycle with a color and a speed, and it sets the brightness. Where the device reports a few levels of brightness, the window has a button for each, and a slider otherwise. The first effect puts the application in control of the lighting. Effects are sent with the request not to store them in the device.
+
+## After a keyboard wakes up
+
+A wireless keyboard that is left alone goes to sleep and wakes up with its own lighting. The application shows its lighting again when the keyboard reports that something changed, as it does when it wakes up, also while the window is closed. If a keyboard takes its lighting back without reporting it, the window says so when it is looked at again, and the next effect or key color takes the lighting once more.
+
+## What is kept
+
+The application keeps what was chosen for a device, the effect of each cluster and the colors of the keys, and the device shows it again when the application opens it: when Chrylux is started and after "Scan again". Opening such a device puts the application in control of its lighting. "Hand back to the device" ends that, and nothing is shown again on the device until the next choice. Quitting Chrylux does not end it. The brightness is not kept, because it is a setting of the device itself. What is kept goes by the name a device reports, so two devices of the same model share it. It is in the file `lighting.json`, in `%LOCALAPPDATA%\io.github.houbahop.chrylux` on Windows and in `io.github.houbahop.chrylux` below the configuration directory of the user on Linux. Removing the file removes what is kept.
+
+## Profiles
+
+What a device shows can be kept as a profile under a name, and a profile can be shown again and deleted. A device can have 16 profiles. A profile holds the effects and the colors of the keys, not the brightness, and it belongs to the devices that report the same name. Showing a profile gives each cluster of the profile its effect, and the colors it has for keys take the place of the ones the keys show. A cluster that the profile does not name keeps what it shows. So do the keys, colors of single keys included, if the profile has neither an effect nor colors for them. Profiles are in the same file.
+
+The window marks the profile that the device shows as active. A profile is active while the device shows all of what the profile holds, so that showing it would change nothing. After a change of the lighting, the profile that was shown or saved last reads "Changed since" until a profile is active again. Which profile was shown last is not kept: after a start, the profile is active that holds what the device shows again.
+
+## Key colors
+
+For a keyboard with a color per key, the application shows a picture of the keyboard. Keys show one effect on all of them or a color each, never both, so the card of the keys has a side for each, "Effect" and "Key colors". The side that the keys show is marked, and the picture shows it. Looking at the other side changes nothing on the device. On the side of the key colors, a click gives a key the chosen color, and "Color all keys" gives it to every key. These colors take the place of the effect on the keys, and an effect takes the place of the colors. The picture comes in the ANSI and the ISO shape and takes its labels from the layout the user types with, where the web view knows it. It shows a full-size keyboard with G keys, and a key whose light the device does not report cannot be chosen. On a G915 with the ISO shape, every key of the picture lit the key it shows.
+
+## The window
+
+The window uses the width it has: the profiles and what the device reports about itself are next to the lighting, and below each other in a narrow window. The window is dark, and it asks the system for a dark frame as well, whatever the system is set to.
+
+## Battery and firmware
+
+Under "Battery and firmware" the window shows the voltage of the battery of the device, whether the battery is being charged, and the versions of its firmware. A device of this kind reports the voltage and not how full its battery is, and Chrylux shows what the device reports. This is read when the device is opened and with "Read again", not on a timer, because a wireless device stays awake while it is asked. Nothing of it is kept, and the serial number of a device is not read.
+
+## Closing and quitting
+
+Closing the window does not end the application. It keeps running behind its icon in the system tray, and the lighting stays as it was set. A click on the icon brings the window back, and so does starting Chrylux again: the application runs once per user. "Hand back to the device" in the window puts the device back in control, and so does quitting, with "Quit Chrylux" in the window or in the menu of the icon.
+
+Not every Linux desktop shows tray icons, and Chrylux cannot tell whether one does. On Linux the window is therefore hidden only if a second start can bring it back, which needs a directory of the user alone for the lock file: the run time directory of the user, or the directory of the settings. Where there is neither, closing the window quits the application, and it says so in its window and when it starts. On Windows the window is then still hidden, because the tray icon brings it back, and it says that starting Chrylux again does not.
