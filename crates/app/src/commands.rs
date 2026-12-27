@@ -802,6 +802,11 @@ mod tests {
         transport.queue_report(reply(EFFECTS, CONTROL, &DEVICE_HAS_IT));
         transport.queue_report(reply(EFFECTS, CONTROL, &TAKEN));
         transport.queue_report(reply(EFFECTS, SET_EFFECT, &[]));
+        // The user asks for the profile, and the host is in control.
+        for _ in 0..2 {
+            transport.queue_report(reply(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
+            transport.queue_report(reply(EFFECTS, SET_EFFECT, &[]));
+        }
         let mut session = open(&mut transport);
 
         let shown = show_kept_profile(&mut session, &mut kept, "Both", now).unwrap();
@@ -825,6 +830,11 @@ mod tests {
                 changed: Some("Both".to_owned()),
             }
         );
+
+        // Shown by the user, all of it is confirmed, and it is active.
+        let shown = show_kept_profile(&mut session, &mut kept, "Both", now).unwrap();
+        assert_eq!(shown.failure, None);
+        assert_eq!(profile_marks(&session, &kept, None), both());
         std::mem::forget(session);
     }
 

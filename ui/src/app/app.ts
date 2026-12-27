@@ -282,9 +282,16 @@ export class App {
       return;
     }
     // The button is marked at once. The state that is read after sending
-    // says what the device made of it, also if it refused.
+    // says what the device made of it. If the device refuses, the mark
+    // goes back first, because that state may not be read either.
+    const before = state.brightness;
     this.state.set({ ...state, brightness: value });
-    void this.ask(BRIGHTNESS, { send: () => this.lighting.setBrightness(value) });
+    void this.ask(BRIGHTNESS, {
+      send: () => this.lighting.setBrightness(value),
+      undo: () => {
+        this.state.update((now) => (now === null ? now : { ...now, brightness: before }));
+      },
+    });
   }
 
   protected settingsFor(cluster: number): ClusterSettings {

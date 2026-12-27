@@ -180,7 +180,8 @@ pub struct Session<T: Transport> {
     /// confirms an effect for the keys, which takes the place of them.
     key_colors_unsure: bool,
     /// Whether showing the lighting again was begun and not finished, so
-    /// that the device may show a part of it.
+    /// that the device may show a part of it. Every part of it is unsure
+    /// then, and it is finished as well once the device confirmed each.
     incomplete: bool,
     /// Whether the device sent events that the session did not look at its
     /// state for.
@@ -375,6 +376,7 @@ impl<T: Transport> Session<T> {
             self.key_colors_unsure = false;
         }
         self.lighting.effects.insert(cluster, effect);
+        self.settle();
         Ok(Shown { took_control })
     }
 
@@ -460,7 +462,23 @@ impl<T: Transport> Session<T> {
             *effect == Effect::Static { color: Rgb::BLACK } || !is_primary(clusters, *index)
         });
         self.lighting.key_colors.extend(colors.iter().copied());
+        self.settle();
         Ok(Shown { took_control })
+    }
+
+    /// Counts the lighting as shown again in full if no part of it is
+    /// unsure any more. Commands can get it there one by one after
+    /// showing it again failed, and there is nothing left to send then.
+    fn settle(&mut self) {
+        let unsure = self
+            .lighting
+            .effects
+            .keys()
+            .any(|cluster| self.unsure.contains(cluster))
+            || (self.key_colors_unsure && !self.lighting.key_colors.is_empty());
+        if !unsure {
+            self.incomplete = false;
+        }
     }
 
     /// Shows `wanted`, as [`Session::show_effect`] and
@@ -535,11 +553,11 @@ impl<T: Transport> Session<T> {
     ///
     /// Nothing is asked of the device: this is about what it confirmed.
     /// Lighting that is empty is never shown, and neither is lighting the
-    /// device cannot show. Nothing is shown while a part of the lighting
-    /// still waits to be shown again, and a part that a failed request may
-    /// have changed is not until the device confirms it once more.
+    /// device cannot show. A part that waits to be shown again, or that a
+    /// failed request may have changed, is not shown until the device
+    /// confirms it once more.
     pub fn shows(&self, wanted: &Lighting) -> bool {
-        if wanted.is_empty() || self.incomplete || self.check(wanted).is_err() {
+        if wanted.is_empty() || self.check(wanted).is_err() {
             return false;
         }
         let clusters = &self.capabilities.clusters;
@@ -746,6 +764,9 @@ impl<T: Transport> Session<T> {
         match complete {
             Ok(true) => self.incomplete = false,
             Ok(false) | Err(_) => {
+                // The device may show any part of it, or none.
+                self.unsure.extend(wanted.effects.keys().copied());
+                self.key_colors_unsure |= !wanted.key_colors.is_empty();
                 self.lighting = wanted;
                 self.incomplete = true;
             }
@@ -2490,6 +2511,55 @@ mod tests {
 
         assert_eq!(session.show_lighting(&first), Ok(true));
         assert!(session.shows(&first));
+        std::mem::forget(session);
+    }
+
+    #[test]
+    fn commands_finish_lighting_that_was_not_shown_again_in_full() {
+        let on = |cluster: u8| Lighting::new(BTreeMap::from([(cluster, RED)]), BTreeMap::new());
+        let on_both = Lighting::new(BTreeMap::from([(0, RED), (1, RED)]), BTreeMap::new());
+        let still_shown = |transport: &mut MockTransport| {
+            transport.queue_report(long(EFFECTS, CONTROL, &HOST_HAS_IT));
+            transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+            transport.queue_report(long(EFFECTS, SET_EFFECT, &[]));
+        };
+
+        let mut transport = MockTransport::new();
+        queue_open_with_logo(&mut transport);
+        queue_first_effect(&mut transport);
+        still_shown(&mut transport);
+        // The device is back and has the lighting, and it has it once
+        // more before the logo gets its effect again.
+        queue_event_and_look(&mut transport, DEVICE_HAS_IT);
+        queue_effect_again(&mut transport);
+        transport.queue_report(long(EFFECTS, CONTROL, &DEVICE_HAS_IT));
+        queue_effect_again(&mut transport);
+        // Both effects by command, with the host in control.
+        still_shown(&mut transport);
+        still_shown(&mut transport);
+        // The next look: the host is in control and the lighting active.
+        queue_look(&mut transport, HOST_HAS_IT);
+        transport.queue_report(long(EFFECTS, POWER, &[0x00, 0x01]));
+
+        let mut session = open(&mut transport);
+        assert_eq!(session.show_lighting(&on_both), Ok(true));
+        let start = Instant::now();
+        assert_eq!(attend_at(&mut session, start, 0), Ok(true));
+        assert!(session.incomplete);
+        assert!(!session.shows(&on(0)));
+        assert!(!session.shows(&on(1)));
+
+        session.show_effect(0, RED).unwrap();
+        // The keys are confirmed, and the logo still waits.
+        assert!(session.incomplete);
+        assert!(session.shows(&on(0)));
+        assert!(!session.shows(&on_both));
+
+        session.show_effect(1, RED).unwrap();
+        assert!(!session.incomplete);
+        assert!(session.shows(&on_both));
+        // Nothing is left to send at the look that follows.
+        assert_eq!(attend_at(&mut session, start, 2), Ok(false));
         std::mem::forget(session);
     }
 
