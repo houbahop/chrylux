@@ -255,7 +255,9 @@ impl Core {
 /// A profile is active if the device shows all of it, see
 /// [`Session::shows`]. More than one profile can be: the one that was
 /// shown or saved last comes first, then one that names everything the
-/// device shows, then the first in the order of the profiles.
+/// device shows, then the first in the order of the profiles. None is
+/// while a part of the lighting waits to be shown again: the session
+/// holds all of it then, and the device shows less.
 ///
 /// Without an active profile, the one that was shown or saved last counts
 /// as changed. Nothing is marked while the device shows no lighting of
@@ -281,7 +283,9 @@ fn profile_marks<T: Transport>(
     let names = || names.iter().map(String::as_str);
     let active = last
         .filter(is_shown)
-        .or_else(|| names().find(|name| kept.profile(device, name) == Some(shown)))
+        .or_else(|| {
+            names().find(|name| is_shown(name) && kept.profile(device, name) == Some(shown))
+        })
         .or_else(|| names().find(is_shown));
     ProfileMarks {
         active: active.map(str::to_owned),
@@ -756,6 +760,70 @@ mod tests {
         assert_eq!(
             profile_marks(&session, &other, Some("Gone")),
             marks(None, None)
+        );
+        std::mem::forget(session);
+    }
+
+    #[test]
+    fn profile_that_waits_to_be_shown_again_is_not_marked_as_active() {
+        const DEVICE_HAS_IT: [u8; 3] = [0x00, 0x00, 0x00];
+        const TAKEN: [u8; 3] = [0x01, 0x03, 0x04];
+        let now = Instant::now();
+        let mut kept = Kept::load(None);
+        kept.save_profile("Kb", "Both", &on_both(RED), now).unwrap();
+        let both = || ProfileMarks {
+            active: Some("Both".to_owned()),
+            changed: None,
+        };
+
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x00, 0x02, 0x06]));
+        transport.queue_report(reply(EFFECTS, CONTROL, &TAKEN));
+        transport.queue_report(reply(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(reply(EFFECTS, CONTROL, &[0x00, 0x03, 0x04]));
+        transport.queue_report(reply(EFFECTS, SET_EFFECT, &[]));
+        // The device says that something changed. It is the same device,
+        // and it has the lighting back.
+        let mut event = vec![0x11, DEVICE_INDEX, 0x04, 0x00, 0x01, 0x01, 0x01];
+        event.resize(20, 0);
+        transport.queue_waiting_report(event);
+        transport.queue_report(lookup(NAME));
+        transport.queue_report(reply(NAME, 0, &[2]));
+        transport.queue_report(reply(NAME, 1, b"Kb"));
+        transport.queue_report(lookup(EFFECTS));
+        transport.queue_report(reply(EFFECTS, CONTROL, &DEVICE_HAS_IT));
+        // The keys get their effect again. Before the logo gets its own,
+        // the device has the lighting once more.
+        transport.queue_report(reply(EFFECTS, CONTROL, &DEVICE_HAS_IT));
+        transport.queue_report(reply(EFFECTS, CONTROL, &TAKEN));
+        transport.queue_report(reply(EFFECTS, SET_EFFECT, &[]));
+        transport.queue_report(reply(EFFECTS, CONTROL, &DEVICE_HAS_IT));
+        transport.queue_report(reply(EFFECTS, CONTROL, &DEVICE_HAS_IT));
+        transport.queue_report(reply(EFFECTS, CONTROL, &TAKEN));
+        transport.queue_report(reply(EFFECTS, SET_EFFECT, &[]));
+        let mut session = open(&mut transport);
+
+        let shown = show_kept_profile(&mut session, &mut kept, "Both", now).unwrap();
+        assert_eq!(shown.failure, None);
+        assert_eq!(profile_marks(&session, &kept, None), both());
+        assert_eq!(profile_marks(&session, &kept, Some("Both")), both());
+
+        assert_eq!(session.attend(|| now), Ok(true));
+        // The session holds all of the profile, to show it once more, and
+        // the device shows the logo of it alone. The profile is not
+        // active, so that the user can ask for it.
+        assert_eq!(session.lighting(), &on_both(RED));
+        assert_eq!(
+            profile_marks(&session, &kept, None),
+            ProfileMarks::default()
+        );
+        assert_eq!(
+            profile_marks(&session, &kept, Some("Both")),
+            ProfileMarks {
+                active: None,
+                changed: Some("Both".to_owned()),
+            }
         );
         std::mem::forget(session);
     }
