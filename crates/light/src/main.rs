@@ -17,6 +17,9 @@ use chrylux_device::{DEFAULT_TIMEOUT, Device, DeviceError, SoftwareIds};
 #[cfg(test)]
 use chrylux_hidpp::Frame;
 use chrylux_hidpp::{DEVICE_INDEX_DIRECT, ReportKind};
+use chrylux_info::InfoError;
+use chrylux_info::battery::{self, Battery, Supply};
+use chrylux_info::firmware::{self, Kind, Part};
 use chrylux_lighting::effects::{self, Cluster, Control, Effect, HostControl, Location};
 use chrylux_lighting::{LightingError, Rgb, brightness, per_key};
 use chrylux_policy::FeatureId;
@@ -31,7 +34,8 @@ chrylux-light: set the lighting of a connected Logitech device
 Usage: chrylux-light COMMAND [OPTION]...
 
 Commands:
-  info                   Show what the device reports about its lighting
+  info                   Show what the device reports about its lighting,
+                         its battery and its firmware
   brightness [VALUE]     Show the brightness, or set it
   static COLOR           Show one color
   breathe COLOR          Fade one color in and out
@@ -79,6 +83,7 @@ const DEVICE_INDEXES: [u8; 7] = [DEVICE_INDEX_DIRECT, 1, 2, 3, 4, 5, 6];
 enum Failure {
     Transport(TransportError),
     Lighting(LightingError),
+    Info(InfoError),
     NoDevice,
     NoClusterWithEffect,
     /// A command for every device failed on at least one. The single
@@ -98,6 +103,7 @@ impl fmt::Display for Failure {
         match self {
             Self::Transport(error) => write!(f, "{error}"),
             Self::Lighting(error) => write!(f, "{error}"),
+            Self::Info(error) => write!(f, "{error}"),
             Self::NoDevice => f.write_str(
                 "no connected Logitech device with the lighting feature for this command answered. \
                  Check that it is switched on and that this user may open its HID device.",
@@ -128,6 +134,12 @@ impl From<TransportError> for Failure {
 impl From<LightingError> for Failure {
     fn from(error: LightingError) -> Self {
         Self::Lighting(error)
+    }
+}
+
+impl From<InfoError> for Failure {
+    fn from(error: InfoError) -> Self {
+        Self::Info(error)
     }
 }
 
@@ -344,7 +356,55 @@ fn info(device: &mut Handle<'_>) -> Result<(), Failure> {
         }
         None => println!("Zones with their own color: not available"),
     }
+
+    match battery::read(device) {
+        Ok(battery) => println!("Battery: {}", battery_text(battery)),
+        Err(InfoError::Device(DeviceError::FeatureNotSupported(_))) => {
+            println!("Battery: not available");
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    match firmware::parts(device) {
+        Ok(parts) => {
+            for part in parts.iter().filter(|part| !part.is_blank()) {
+                println!("{}", part_text(part));
+            }
+        }
+        Err(InfoError::Device(DeviceError::FeatureNotSupported(_))) => {
+            println!("Firmware: not available");
+        }
+        Err(error) => return Err(error.into()),
+    }
     Ok(())
+}
+
+/// The battery as one line of text, such as `3.785 V, on battery`.
+fn battery_text(battery: Battery) -> String {
+    let supply = match battery.supply {
+        Supply::Battery => "on battery",
+        Supply::Charging => "charging",
+        Supply::Full => "full, on power from outside",
+        Supply::NotCharging => "on power from outside, not charging",
+        _ => "on power from outside",
+    };
+    format!(
+        "{}.{:03} V, {supply}",
+        battery.millivolts / 1000,
+        battery.millivolts % 1000
+    )
+}
+
+/// One part of the device as one line of text.
+fn part_text(part: &Part) -> String {
+    let kind = match part.kind {
+        Kind::Application => "Firmware".to_owned(),
+        Kind::Bootloader => "Bootloader".to_owned(),
+        Kind::Hardware => "Hardware".to_owned(),
+        Kind::Other(number) => format!("Part of kind {number}"),
+    };
+    let running = if part.active { " (running)" } else { "" };
+    format!("{kind}: {part}{running}")
 }
 
 fn location_name(location: Location) -> String {
@@ -503,6 +563,39 @@ fn outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn battery_and_parts_are_written_as_one_line_each() {
+        let battery = |millivolts, supply| Battery { millivolts, supply };
+        assert_eq!(
+            battery_text(battery(3785, Supply::Battery)),
+            "3.785 V, on battery"
+        );
+        assert_eq!(
+            battery_text(battery(4005, Supply::Charging)),
+            "4.005 V, charging"
+        );
+
+        let mut part = Part {
+            kind: Kind::Application,
+            name: "MPK".to_owned(),
+            number: 0x09,
+            revision: 0x04,
+            build: 0x0042,
+            active: true,
+        };
+        assert_eq!(
+            part_text(&part),
+            "Firmware: MPK 09.04, build 0042 (running)"
+        );
+        part.kind = Kind::Other(5);
+        part.name.clear();
+        part.active = false;
+        assert_eq!(part_text(&part), "Part of kind 5: 09.04, build 0042");
+        part.number = 0;
+        part.revision = 0;
+        assert_eq!(part_text(&part), "Part of kind 5: build 0042");
+    }
 
     #[test]
     fn ids_are_written_as_ranges() {

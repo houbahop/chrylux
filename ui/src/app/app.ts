@@ -4,10 +4,13 @@ import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@a
 import { ClusterCard, ClusterSettings, effectOf, settingsOf } from './cluster-card';
 import { KeyColors } from './key-colors';
 import {
+  Battery,
   Cluster,
   Device,
+  DeviceAbout,
   DeviceEntry,
   DeviceState,
+  FirmwarePart,
   Lighting,
   ShownLighting,
   toCommandError,
@@ -41,6 +44,7 @@ const CONTROL = 'control';
 const BRIGHTNESS = 'brightness';
 const KEYS = 'keys';
 const SHOW_PROFILE = 'show profile';
+const ABOUT = 'about';
 const saveOf = (profile: string) => `save profile ${profile}`;
 const deleteOf = (profile: string) => `delete profile ${profile}`;
 const effectOn = (cluster: number) => `effect ${cluster}`;
@@ -80,6 +84,12 @@ export class App {
    * second start of the application does so as well.
    */
   protected readonly onClose = new URLSearchParams(globalThis.location.search).get('close');
+  /** What the device reported about its battery and its firmware. */
+  protected readonly about = signal<DeviceAbout | null>(null);
+  /** The time of day at which that was read. */
+  protected readonly aboutReadAt = signal('');
+  /** Why the last read of it failed, if it did. */
+  protected readonly aboutFailure = signal<string | null>(null);
   /** Whether the device shows the key colors at the moment. */
   protected readonly keysActive = signal(false);
   /** The names of the profiles of the open device. `null` if it has none to offer. */
@@ -180,6 +190,7 @@ export class App {
       },
     });
     this.phase.set(this.device() === null ? 'empty' : 'ready');
+    this.readAboutOfOpened();
   }
 
   /** Opens another device of the last scan. */
@@ -212,6 +223,7 @@ export class App {
       },
     });
     this.phase.set(this.device() === null ? 'empty' : 'ready');
+    this.readAboutOfOpened();
   }
 
   protected setBrightness(slider: HTMLInputElement): void {
@@ -340,6 +352,65 @@ export class App {
   }
 
   /**
+   * Reads the battery and the firmware of the device. This is done when a
+   * device is opened and when the user asks, and not on a timer: a
+   * wireless device stays awake while it is asked.
+   *
+   * A failure is shown next to what was read before and not as an error
+   * of the window, unless the device is no longer the open one.
+   */
+  protected readAbout(): void {
+    void this.ask(ABOUT, {
+      send: async () => {
+        try {
+          const about = await this.lighting.about();
+          this.about.set(about);
+          this.aboutReadAt.set(
+            new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          );
+          this.aboutFailure.set(null);
+        } catch (reason) {
+          const { code, message } = toCommandError(reason);
+          if (GONE.has(code)) {
+            throw reason;
+          }
+          this.aboutFailure.set(message);
+        }
+      },
+    });
+  }
+
+  /** Reads the battery and the firmware once a device was opened. */
+  private readAboutOfOpened(): void {
+    if (this.device() !== null) {
+      this.readAbout();
+    }
+  }
+
+  /** A battery as text, such as `3.79 V, on battery`. */
+  protected batteryText({ millivolts, supply }: Battery): string {
+    const supplies: Record<Battery['supply'], string> = {
+      battery: 'on battery',
+      charging: 'charging',
+      full: 'full, on power from outside',
+      notCharging: 'on power from outside, not charging',
+      unknown: 'on power from outside',
+    };
+    return `${(millivolts / 1000).toFixed(2)} V, ${supplies[supply] ?? supplies.unknown}`;
+  }
+
+  /** What a part of a device is, as the label of its line. */
+  protected partLabel(kind: FirmwarePart['kind']): string {
+    const labels: Record<FirmwarePart['kind'], string> = {
+      application: 'Firmware',
+      bootloader: 'Bootloader',
+      hardware: 'Hardware',
+      other: 'Other part',
+    };
+    return labels[kind] ?? labels.other;
+  }
+
+  /**
    * Reads the state of the device again. The device can change it on its
    * own, for example when it was switched off and on.
    */
@@ -398,6 +469,9 @@ export class App {
     this.opened = { device, id };
     this.device.set(device);
     this.setState(device.state);
+    // What was read belongs to the device that was open before.
+    this.about.set(null);
+    this.aboutFailure.set(null);
   }
 
   /**

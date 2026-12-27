@@ -34,7 +34,7 @@ use tauri::State;
 use tauri::async_runtime::Receiver;
 
 use crate::dto::{
-    CommandError, DeviceEntry, DeviceView, EffectSettings, KeyColorInput, LightingView,
+    AboutView, CommandError, DeviceEntry, DeviceView, EffectSettings, KeyColorInput, LightingView,
     ProfileShownView, ShownView, StateView, key_colors,
 };
 use crate::kept::Kept;
@@ -306,6 +306,15 @@ pub async fn open_device(state: State<'_, AppState>, id: u32) -> Result<DeviceVi
 pub async fn device_state(state: State<'_, AppState>) -> Result<StateView, CommandError> {
     state
         .run(|core| Ok(core.controller.session()?.state()?.into()))
+        .await
+}
+
+/// Reads what the open device reports about its battery and its firmware.
+/// Nothing on the device is changed, and nothing of it is kept.
+#[tauri::command]
+pub async fn device_about(state: State<'_, AppState>) -> Result<AboutView, CommandError> {
+    state
+        .run(|core| Ok(core.controller.session()?.about()?.into()))
         .await
 }
 

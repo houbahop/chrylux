@@ -4,9 +4,10 @@
 //!
 //! The window shows a user interface that is compiled into the binary. The
 //! user interface is the least trusted part of the application, so it gets
-//! exactly eleven commands, ten about lighting and one that ends the
-//! application, and no other way to reach the device, the file system, the
-//! network or other programs:
+//! exactly twelve commands, ten about lighting, one that reads the battery
+//! and the firmware of a device and one that ends the application, and no
+//! other way to reach the device, the file system, the network or other
+//! programs:
 //!
 //! - The commands are declared in `build.rs`, and the single capability in
 //!   `capabilities/main.json` allows them for the main window and allows
@@ -95,6 +96,7 @@ fn main() -> ExitCode {
             commands::scan_devices,
             commands::open_device,
             commands::device_state,
+            commands::device_about,
             commands::set_brightness,
             commands::show_effect,
             commands::show_key_colors,

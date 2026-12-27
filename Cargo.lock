@@ -274,6 +274,7 @@ dependencies = [
  "chrylux-control",
  "chrylux-device",
  "chrylux-hidpp",
+ "chrylux-info",
  "chrylux-lighting",
  "chrylux-store",
  "chrylux-transport",
@@ -289,6 +290,7 @@ version = "0.1.0"
 dependencies = [
  "chrylux-device",
  "chrylux-hidpp",
+ "chrylux-info",
  "chrylux-lighting",
  "chrylux-transport",
 ]
@@ -307,11 +309,22 @@ name = "chrylux-hidpp"
 version = "0.1.0"
 
 [[package]]
+name = "chrylux-info"
+version = "0.1.0"
+dependencies = [
+ "chrylux-device",
+ "chrylux-hidpp",
+ "chrylux-policy",
+ "chrylux-transport",
+]
+
+[[package]]
 name = "chrylux-light"
 version = "0.1.0"
 dependencies = [
  "chrylux-device",
  "chrylux-hidpp",
+ "chrylux-info",
  "chrylux-lighting",
  "chrylux-policy",
  "chrylux-transport",

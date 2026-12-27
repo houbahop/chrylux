@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 use chrylux_device::{Device, DeviceError};
+use chrylux_info::InfoError;
+use chrylux_info::battery::{self, Battery};
+use chrylux_info::firmware::{self, Part};
 use chrylux_lighting::brightness::{self, BrightnessRange};
 use chrylux_lighting::effects::{self, Cluster, Control, Effect, Location, PowerState};
 use chrylux_lighting::per_key::{self, Zones};
@@ -29,6 +32,16 @@ const LOOK_AGAIN: Duration = Duration::from_secs(2);
 
 /// How long a transport is left alone after taking events from it failed.
 const LISTEN_AGAIN: Duration = Duration::from_secs(10);
+
+/// What a device reports about itself besides its lighting.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct About {
+    /// The battery, if the device reports one.
+    pub battery: Option<Battery>,
+    /// The parts of the device that have a version, without those the
+    /// device reported nothing about. Empty if the device reports none.
+    pub firmware: Vec<Part>,
+}
 
 /// What a device reported about its lighting when the session was opened.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +191,9 @@ pub struct Session<T: Transport> {
     /// Whether another device answered in place of the one the session
     /// was opened with. Nothing is sent from then on.
     gone: bool,
+    /// The parts of the device that have a version, once they were read.
+    /// They are read again after the device was out of reach.
+    firmware: Option<Vec<Part>>,
     /// Whether the session was closed. Dropping it sends nothing then.
     closed: bool,
 }
@@ -224,6 +240,7 @@ impl<T: Transport> Session<T> {
             listen_from: None,
             in_doubt: false,
             gone: false,
+            firmware: None,
             closed: false,
         })
     }
@@ -258,6 +275,38 @@ impl<T: Transport> Session<T> {
             suspended,
             brightness,
         })
+    }
+
+    /// Reads what the device reports about its battery and its firmware.
+    /// Nothing on the device is changed.
+    ///
+    /// The battery is read each time. The firmware is read once and again
+    /// after the device was out of reach, because a device runs the same
+    /// firmware for as long as it stays in reach.
+    ///
+    /// A wireless device stays awake while it is asked, so this is for
+    /// when somebody wants to know, and not for asking again and again.
+    pub fn about(&mut self) -> Result<About, ControlError> {
+        self.verify()?;
+        let battery = match battery::read(&mut self.device) {
+            Ok(battery) => Some(battery),
+            Err(InfoError::Device(DeviceError::FeatureNotSupported(_))) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let firmware = match &self.firmware {
+            Some(parts) => parts.clone(),
+            None => {
+                let parts = match firmware::parts(&mut self.device) {
+                    Ok(parts) => parts,
+                    Err(InfoError::Device(DeviceError::FeatureNotSupported(_))) => Vec::new(),
+                    Err(error) => return Err(error.into()),
+                };
+                let parts: Vec<Part> = parts.into_iter().filter(|part| !part.is_blank()).collect();
+                self.firmware = Some(parts.clone());
+                parts
+            }
+        };
+        Ok(About { battery, firmware })
     }
 
     /// Sets the brightness. A value outside the range of the device is
@@ -599,6 +648,7 @@ impl<T: Transport> Session<T> {
             return Ok(());
         }
         self.device.forget_features();
+        self.firmware = None;
         if self.reported_name.is_some() {
             let reported = reported_name(&mut self.device)?;
             if reported.is_none() || reported != self.reported_name {
@@ -3129,5 +3179,179 @@ mod tests {
         drop(session);
 
         assert_eq!(writes(&transport), vec![long(BRIGHTNESS, 2, &[0x00, 0x28])]);
+    }
+
+    const BATTERY: u8 = 0x06;
+    const FIRMWARE: u8 = 0x02;
+
+    /// The reply of a battery at 3785 mV that is not being charged.
+    fn battery_reply() -> Vec<u8> {
+        long(BATTERY, 0, &[0x0E, 0xC9, 0x00])
+    }
+
+    /// Replies to the read of the firmware: a bootloader, a part the
+    /// device says nothing about, and the main firmware.
+    fn queue_firmware(transport: &mut MockTransport) {
+        transport.queue_report(lookup(FIRMWARE));
+        transport.queue_report(long(FIRMWARE, 0, &[3, 0xAA, 0xBB, 0xCC, 0xDD]));
+        transport.queue_report(long(
+            FIRMWARE,
+            1,
+            &[0x01, b'B', b'O', b'T', 0x77, 0x02, 0x00, 0x39, 0x00],
+        ));
+        transport.queue_report(long(FIRMWARE, 1, &[0x08]));
+        transport.queue_report(long(
+            FIRMWARE,
+            1,
+            &[0x00, b'M', b'P', b'K', 0x09, 0x04, 0x00, 0x42, 0x01],
+        ));
+    }
+
+    /// What the device of the two helpers above reports.
+    fn told() -> About {
+        About {
+            battery: Some(Battery {
+                millivolts: 3785,
+                supply: chrylux_info::battery::Supply::Battery,
+            }),
+            firmware: vec![
+                Part {
+                    kind: chrylux_info::firmware::Kind::Bootloader,
+                    name: "BOT".to_owned(),
+                    number: 0x77,
+                    revision: 0x02,
+                    build: 0x0039,
+                    active: false,
+                },
+                Part {
+                    kind: chrylux_info::firmware::Kind::Application,
+                    name: "MPK".to_owned(),
+                    number: 0x09,
+                    revision: 0x04,
+                    build: 0x0042,
+                    active: true,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn battery_is_read_each_time_and_the_firmware_once() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(lookup(BATTERY));
+        transport.queue_report(battery_reply());
+        queue_firmware(&mut transport);
+        // The second time: charging, at a higher voltage.
+        transport.queue_report(long(BATTERY, 0, &[0x10, 0x04, 0x80]));
+
+        let mut session = open(&mut transport);
+        let opened = asked(&session);
+        assert_eq!(session.about(), Ok(told()));
+        // Two lookups, the battery, the count and three parts.
+        assert_eq!(asked(&session), opened + 7);
+
+        let again = session.about().unwrap();
+        assert_eq!(asked(&session), opened + 8);
+        assert_eq!(
+            again.battery,
+            Some(Battery {
+                millivolts: 4100,
+                supply: chrylux_info::battery::Supply::Charging,
+            })
+        );
+        assert_eq!(again.firmware, told().firmware);
+        drop(session);
+
+        // Nothing was set, and nothing was handed back.
+        assert!(writes(&transport).is_empty());
+        assert_eq!(transport.written().len(), 13 + 8);
+    }
+
+    #[test]
+    fn device_without_battery_and_firmware_has_nothing_to_tell() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(lookup(0));
+        transport.queue_report(lookup(0));
+
+        let mut session = open(&mut transport);
+        let opened = asked(&session);
+        assert_eq!(session.about(), Ok(About::default()));
+        // The two lookups and nothing else.
+        assert_eq!(asked(&session), opened + 2);
+    }
+
+    #[test]
+    fn firmware_is_read_again_after_the_device_sent_an_event() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(lookup(BATTERY));
+        transport.queue_report(battery_reply());
+        queue_firmware(&mut transport);
+        // The device was away and is back: it can run another firmware.
+        transport.queue_waiting_report(event());
+        queue_name(&mut transport, b"Kb");
+        transport.queue_report(lookup(BATTERY));
+        transport.queue_report(battery_reply());
+        queue_firmware(&mut transport);
+
+        let mut session = open(&mut transport);
+        assert_eq!(session.about(), Ok(told()));
+        let count = asked(&session);
+        assert_eq!(session.about(), Ok(told()));
+        // The name with its lookup, then everything as the first time.
+        assert_eq!(asked(&session), count + 3 + 7);
+    }
+
+    #[test]
+    fn another_device_is_not_asked_about_itself() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(lookup(BATTERY));
+        transport.queue_report(battery_reply());
+        queue_firmware(&mut transport);
+        transport.queue_waiting_report(event());
+        queue_name(&mut transport, b"Xx");
+
+        let mut session = open(&mut transport);
+        assert_eq!(session.about(), Ok(told()));
+        let count = asked(&session);
+        assert_eq!(session.about(), Err(ControlError::DeviceChanged));
+        assert!(session.is_gone());
+        // The name was asked for and nothing else.
+        assert_eq!(asked(&session), count + 3);
+        assert_eq!(session.about(), Err(ControlError::DeviceChanged));
+        assert_eq!(asked(&session), count + 3);
+    }
+
+    #[test]
+    fn firmware_that_could_not_be_read_is_read_the_next_time() {
+        let mut transport = MockTransport::new();
+        queue_open(&mut transport);
+        transport.queue_report(lookup(BATTERY));
+        transport.queue_report(battery_reply());
+        transport.queue_report(lookup(FIRMWARE));
+        transport.queue_report(long(FIRMWARE, 0, &[2]));
+        transport.queue_report(busy(FIRMWARE, 1));
+        // The next time.
+        transport.queue_report(battery_reply());
+        transport.queue_report(long(FIRMWARE, 0, &[1]));
+        transport.queue_report(long(
+            FIRMWARE,
+            1,
+            &[0x00, b'M', b'P', b'K', 0x09, 0x04, 0x00, 0x42, 0x01],
+        ));
+
+        let mut session = open(&mut transport);
+        assert!(matches!(
+            session.about(),
+            Err(ControlError::Info(InfoError::Device(DeviceError::Hidpp20(
+                _
+            ))))
+        ));
+        let about = session.about().unwrap();
+        assert_eq!(about.firmware.len(), 1);
+        assert_eq!(about.firmware[0].name, "MPK");
     }
 }

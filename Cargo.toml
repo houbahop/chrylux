@@ -15,6 +15,7 @@ publish = false
 chrylux-control = { path = "crates/control" }
 chrylux-device = { path = "crates/device" }
 chrylux-hidpp = { path = "crates/hidpp" }
+chrylux-info = { path = "crates/info" }
 chrylux-lighting = { path = "crates/lighting" }
 chrylux-policy = { path = "crates/policy" }
 chrylux-store = { path = "crates/store" }

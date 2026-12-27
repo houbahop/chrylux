@@ -6,7 +6,9 @@
 //! rejects unknown fields, and is turned into a typed value of the lighting
 //! layer before it is used. Nothing here carries bytes for a device.
 
-use chrylux_control::{Capabilities, ControlError, DeviceSummary, Lighting, Shown, State};
+use chrylux_control::{About, Capabilities, ControlError, DeviceSummary, Lighting, Shown, State};
+use chrylux_info::battery::{Battery, Supply};
+use chrylux_info::firmware::{Kind, Part};
 use chrylux_lighting::Rgb;
 use chrylux_lighting::effects::{Cluster, Effect, Location, MAX_PERIOD_MS, MIN_PERIOD_MS};
 use chrylux_store::ProfileError;
@@ -123,6 +125,82 @@ impl From<State> for StateView {
             host_in_control: state.host_in_control,
             suspended: state.suspended,
             brightness: state.brightness,
+        }
+    }
+}
+
+/// What a device reports about its battery and its firmware.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AboutView {
+    /// The battery, if the device reports one.
+    pub battery: Option<BatteryView>,
+    /// The parts of the device that have a version.
+    pub firmware: Vec<PartView>,
+}
+
+/// The battery of a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatteryView {
+    /// The voltage in millivolts.
+    pub millivolts: u16,
+    /// Where the device takes its power from: `battery`, `charging`,
+    /// `full`, `notCharging` or `unknown`. The last four mean power from
+    /// outside.
+    pub supply: &'static str,
+}
+
+/// One part of a device and its version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartView {
+    /// What the part is: `application`, `bootloader`, `hardware` or
+    /// `other`.
+    pub kind: &'static str,
+    /// The short name of the firmware, its version and its build as one
+    /// text, such as `MPK 09.04, build 0042`. The name is letters and
+    /// digits only, and the rest is written from numbers.
+    pub version: String,
+    /// Whether this is the firmware the device runs.
+    pub active: bool,
+}
+
+impl From<About> for AboutView {
+    fn from(about: About) -> Self {
+        Self {
+            battery: about.battery.map(BatteryView::from),
+            firmware: about.firmware.iter().map(PartView::from).collect(),
+        }
+    }
+}
+
+impl From<Battery> for BatteryView {
+    fn from(battery: Battery) -> Self {
+        Self {
+            millivolts: battery.millivolts,
+            supply: match battery.supply {
+                Supply::Battery => "battery",
+                Supply::Charging => "charging",
+                Supply::Full => "full",
+                Supply::NotCharging => "notCharging",
+                _ => "unknown",
+            },
+        }
+    }
+}
+
+impl From<&Part> for PartView {
+    fn from(part: &Part) -> Self {
+        Self {
+            kind: match part.kind {
+                Kind::Application => "application",
+                Kind::Bootloader => "bootloader",
+                Kind::Hardware => "hardware",
+                Kind::Other(_) => "other",
+            },
+            version: part.to_string(),
+            active: part.active,
         }
     }
 }
@@ -393,6 +471,7 @@ impl From<ControlError> for CommandError {
             ControlError::ZoneNamedTwice(_) => "zone_named_twice",
             ControlError::DeviceChanged => "device_changed",
             ControlError::Transport(_) => "transport",
+            ControlError::Info(_) => "device_about",
             _ => "lighting",
         };
         Self {
@@ -453,6 +532,57 @@ mod tests {
 
     fn effect(json: &str) -> Result<EffectSettings, serde_json::Error> {
         serde_json::from_str(json)
+    }
+
+    #[test]
+    fn battery_and_firmware_are_written_as_plain_values() {
+        let about = About {
+            battery: Some(Battery {
+                millivolts: 3785,
+                supply: Supply::Battery,
+            }),
+            firmware: vec![
+                Part {
+                    kind: Kind::Application,
+                    name: "MPK".to_owned(),
+                    number: 0x09,
+                    revision: 0x04,
+                    build: 0x0042,
+                    active: true,
+                },
+                Part {
+                    kind: Kind::Other(5),
+                    name: String::new(),
+                    number: 0,
+                    revision: 0,
+                    build: 0x00A9,
+                    active: false,
+                },
+            ],
+        };
+        assert_eq!(
+            serde_json::to_string(&AboutView::from(about)).unwrap(),
+            concat!(
+                r#"{"battery":{"millivolts":3785,"supply":"battery"},"firmware":["#,
+                r#"{"kind":"application","version":"MPK 09.04, build 0042","active":true},"#,
+                r#"{"kind":"other","version":"build 00a9","active":false}]}"#
+            )
+        );
+        assert_eq!(
+            serde_json::to_string(&AboutView::from(About::default())).unwrap(),
+            r#"{"battery":null,"firmware":[]}"#
+        );
+        let supply = |supply| {
+            BatteryView::from(Battery {
+                millivolts: 4000,
+                supply,
+            })
+            .supply
+        };
+        assert_eq!(supply(Supply::Charging), "charging");
+        assert_eq!(supply(Supply::Full), "full");
+        assert_eq!(supply(Supply::NotCharging), "notCharging");
+        assert_eq!(supply(Supply::Unknown), "unknown");
     }
 
     #[test]
