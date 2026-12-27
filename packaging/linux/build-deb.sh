@@ -46,7 +46,7 @@ install -D -m 0644 packaging/linux/chrylux.desktop \
 install -D -m 0644 packaging/linux/70-chrylux.rules \
     "$stage/usr/lib/udev/rules.d/70-chrylux.rules"
 install -D -m 0644 packaging/linux/copyright "$stage/usr/share/doc/chrylux/copyright"
-for icon in $(cd assets/icon/hicolor && find . -type f | sort); do
+(cd assets/icon/hicolor && find . -type f) | LC_ALL=C sort | while IFS= read -r icon; do
     install -D -m 0644 "assets/icon/hicolor/$icon" "$stage/usr/share/icons/hicolor/$icon"
 done
 

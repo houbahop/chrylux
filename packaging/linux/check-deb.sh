@@ -43,7 +43,8 @@ files=$(
 )
 # The directories above these files, and no others.
 directories=$(echo "$files" | awk '{
-    count = split($3, part, "/")
+    sub(/^[^ ]+ [^ ]+ /, "")
+    count = split($0, part, "/")
     path = "."
     print "drwxr-xr-x 0/0 ./"
     for (i = 2; i < count; i++) {
