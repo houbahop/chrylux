@@ -1,0 +1,6 @@
+# The fuzz targets need a nightly toolchain, for the instrumentation that
+# tells the fuzzer which code an input reached. It is pinned to one day.
+[toolchain]
+channel = "nightly-2026-12-27"
+profile = "minimal"
+components = ["rustfmt"]

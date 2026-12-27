@@ -109,6 +109,7 @@ Details and known limits are in [docs/threat-model.md](docs/threat-model.md). To
 | `ui` | The user interface, written with Angular and Tailwind CSS |
 | `crates/probe`, `crates/light` | The command line tools |
 | `packaging/linux` | The udev rule and the scripts for the Debian package |
+| `fuzz` | Fuzz targets for what a device sends and for the file of the lighting |
 | `assets/icon` | The Chrylux icon in the common formats and sizes |
 
 ## Development
@@ -121,7 +122,9 @@ cargo test --workspace
 
 These commands build the application as well, so the user interface has to be built before, as shown under "Getting started". In `ui`, `npm run format:check` checks the format of the user interface.
 
-CI runs the same checks on Windows and Linux, builds the Debian package, and audits the dependencies.
+CI runs the same checks on Windows and Linux, builds the Debian package, audits the dependencies, and runs the fuzz targets for a short time.
+
+The fuzz targets for everything that reads what a device or a file holds are in [fuzz](fuzz/README.md).
 
 ## Contributing
 

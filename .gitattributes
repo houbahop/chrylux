@@ -2,3 +2,5 @@
 *.png binary
 *.ico binary
 *.icns binary
+# Seed inputs of the fuzz targets are bytes, also where they hold text.
+fuzz/seeds/** binary
