@@ -11,7 +11,9 @@
 
 On Windows there is a choice between the two. Both hold the same application, and neither asks for administrator rights. The application needs the WebView2 runtime of Windows, which is a part of Windows 11.
 
-The zip archive is unpacked, and `chrylux.exe` is started from where it was unpacked. Nothing runs when it is unpacked, and nothing is written outside its folder.
+The zip archive is unpacked, and `chrylux.exe` is started from where it was unpacked. Unpacking runs nothing and writes nothing outside that folder.
+
+Chrylux itself, from the archive as from the installer, keeps its data in `%LOCALAPPDATA%\io.github.houbahop.chrylux`: the settings, the file that marks the running instance, and the data of the web view. That folder stays when the unpacked folder is deleted.
 
 The installer is the one that the application framework builds. It runs with the rights of the user who starts it and installs for that user: it copies the three files to `%LOCALAPPDATA%\Chrylux` unless another folder is chosen, adds Chrylux to the start menu and to the list of installed programs, and writes an uninstaller. A shortcut on the desktop and a start of Chrylux at the end are offered. It loads nothing from the network, and it does not install the WebView2 runtime. A Chrylux that runs from that folder is closed first, after a question. `/S` installs without a window and without that question, and then puts the shortcut on the desktop. The uninstaller removes the files and the entries. It leaves the settings of Chrylux and a key in the registry that names the folder, and deletes both only when that is chosen.
 
