@@ -29,6 +29,15 @@
     "active": true,
     "targets": ["nsis"],
     "license": "GPL-3.0-or-later",
+    "publisher": "houbahop",
+    "homepage": "https://github.com/houbahop/chrylux",
+    "windows": {
+      "webviewInstallMode": { "type": "skip" },
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "../../assets/icon/chrylux.ico"
+      }
+    },
     "icon": [
       "../../assets/icon/png/chrylux-32.png",
       "../../assets/icon/png/chrylux-128.png",

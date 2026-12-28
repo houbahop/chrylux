@@ -109,7 +109,7 @@ Details and known limits are in [docs/threat-model.md](docs/threat-model.md). To
 | `ui` | The user interface, written with Angular and Tailwind CSS |
 | `crates/probe`, `crates/light` | The command line tools |
 | `packaging/linux` | The udev rule and the scripts for the Debian package |
-| `packaging/windows` | The scripts for the package for Windows |
+| `packaging/windows` | The scripts for the package and the installer for Windows |
 | `fuzz` | Fuzz targets for what a device sends and for the file of the lighting |
 | `assets/icon` | The Chrylux icon in the common formats and sizes |
 

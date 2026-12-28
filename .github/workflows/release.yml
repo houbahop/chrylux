@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 name: Release
 
-# A tag of the form v1.2.3 builds the packages, signs them and makes the
-# draft of a release. A person looks at the draft and publishes it.
+# A tag of the form v1.2.3 builds the packages and signs them. They go into
+# the draft of a release, which a person looks at and publishes, or into
+# the release that a person made on GitHub together with the tag.
 # Started by hand, the workflow builds the packages, keeps them with the
 # run and makes no release.
 on:
@@ -22,6 +23,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_ABOUT_VERSION: 0.9.3
+  # The packaging tool of the application framework, which builds the
+  # installer for Windows. It goes with the version of the framework in
+  # Cargo.lock.
+  TAURI_CLI_VERSION: 2.13.1
 
 jobs:
   check:
@@ -51,7 +56,7 @@ jobs:
           fi
 
   windows:
-    name: Package for Windows
+    name: Package and installer for Windows
     needs: check
     runs-on: windows-2025
     steps:
@@ -75,10 +80,21 @@ jobs:
         run: ./packaging/windows/build-zip.ps1
       - name: Check what the package holds
         run: ./packaging/windows/check-zip.ps1 (Get-Item target/package/*.zip).FullName
+      - name: Install the packaging tool of the framework
+        run: cargo install tauri-cli --locked --version $env:TAURI_CLI_VERSION
+      - name: Build the installer
+        run: ./packaging/windows/build-installer.ps1 (Get-Item target/package/*.zip).FullName
+      - name: Check what the installer holds
+        run: >
+          ./packaging/windows/check-installer.ps1
+          -Installer (Get-Item target/package/*_setup.exe).FullName
+          -Package (Get-Item target/package/*.zip).FullName
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows
-          path: target/package/*.zip
+          path: |
+            target/package/*.zip
+            target/package/*_setup.exe
           if-no-files-found: error
 
   linux:
@@ -119,13 +135,13 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Draft of the release
+    name: Release
     # Only for a tag that was pushed, not for a start by hand.
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [windows, linux]
     runs-on: ubuntu-24.04
     permissions:
-      # To make the draft of the release.
+      # To make the draft of the release, or to add files to a release.
       contents: write
       # To sign the attestation as this workflow, and to store it.
       id-token: write
@@ -138,7 +154,7 @@ jobs:
       - name: Write the checksums
         working-directory: packages
         run: |
-          sha256sum -- *.zip *.deb > SHA256SUMS
+          sha256sum -- *.zip *.exe *.deb > SHA256SUMS
           cat SHA256SUMS
       # The attestation says which workflow built a file with this
       # checksum, from which commit. It is signed with a key that exists
@@ -146,11 +162,18 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-checksums: packages/SHA256SUMS
-      - name: Make the draft of the release
+      # A release that a person made on GitHub together with the tag
+      # exists by now and gets the files. A tag alone gets a draft.
+      # A file that a release holds already is not replaced.
+      - name: Add the packages to the release, or make the draft of one
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" packages/* --draft --verify-tag \
-            --title "Chrylux ${TAG#v}" --generate-notes
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" packages/*
+          else
+            gh release create "$TAG" packages/* --draft --verify-tag \
+              --title "Chrylux ${TAG#v}" --generate-notes
+          fi

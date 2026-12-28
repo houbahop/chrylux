@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "../../target/package/installer-files/LICENSE.txt": "LICENSE.txt",
+      "../../target/package/installer-files/THIRD-PARTY-LICENSES.txt": "THIRD-PARTY-LICENSES.txt"
+    }
+  }
+}
