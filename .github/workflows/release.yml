@@ -1,0 +1,179 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Release
+
+# A tag of the form v1.2.3 builds the packages and signs them. They go into
+# the draft of a release, which a person looks at and publishes, or into
+# the release that a person made on GitHub together with the tag.
+# Started by hand, the workflow builds the packages, keeps them with the
+# run and makes no release.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+
+# The jobs that build read the repository and get nothing else. Only the
+# job that publishes gets more, and it runs no code of this repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_ABOUT_VERSION: 0.9.3
+  # The packaging tool of the application framework, which builds the
+  # installer for Windows. It goes with the version of the framework in
+  # Cargo.lock.
+  TAURI_CLI_VERSION: 2.13.1
+
+jobs:
+  check:
+    name: Check the tag
+    runs-on: ubuntu-24.04
+    steps:
+      # Third-party actions are pinned to a commit, the comment names the release.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # A release is what main holds, under the version that main names.
+      - name: Check that the tag names the version and a commit of main
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if [ "$TAG" != "v$version" ]; then
+            echo "The tag $TAG does not name the version $version of Cargo.toml." >&2
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+            echo "The commit of the tag $TAG is not on main." >&2
+            exit 1
+          fi
+
+  windows:
+    name: Package and installer for Windows
+    needs: check
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ui/.nvmrc
+      - name: Install the packages of the user interface
+        working-directory: ui
+        run: npm ci
+      - name: Build the user interface
+        working-directory: ui
+        run: npm run build
+      - name: Install cargo-about
+        run: cargo install cargo-about --locked --features cli --version $env:CARGO_ABOUT_VERSION
+      - name: Build the package
+        run: ./packaging/windows/build-zip.ps1
+      - name: Check what the package holds
+        run: ./packaging/windows/check-zip.ps1 (Get-Item target/package/*.zip).FullName
+      - name: Install the packaging tool of the framework
+        run: cargo install tauri-cli --locked --version $env:TAURI_CLI_VERSION
+      - name: Build the installer
+        run: ./packaging/windows/build-installer.ps1 (Get-Item target/package/*.zip).FullName
+      - name: Check what the installer holds
+        run: >
+          ./packaging/windows/check-installer.ps1
+          -Installer (Get-Item target/package/*_setup.exe).FullName
+          -Package (Get-Item target/package/*.zip).FullName
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: |
+            target/package/*.zip
+            target/package/*_setup.exe
+          if-no-files-found: error
+
+  linux:
+    name: Package for Linux
+    needs: check
+    # The package depends on the libraries of this system, under the names
+    # this system gives them.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install the libraries of the web view and the tools for the package
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev dpkg-dev
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ui/.nvmrc
+      - name: Install the packages of the user interface
+        working-directory: ui
+        run: npm ci
+      - name: Build the user interface
+        working-directory: ui
+        run: npm run build
+      - name: Install cargo-about
+        run: cargo install cargo-about --locked --features cli --version "$CARGO_ABOUT_VERSION"
+      - name: Build the package
+        run: sh packaging/linux/build-deb.sh
+      - name: Check what the package holds
+        run: sh packaging/linux/check-deb.sh target/package/*.deb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: target/package/*.deb
+          if-no-files-found: error
+
+  publish:
+    name: Release
+    # Only for a tag that was pushed, not for a start by hand.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [windows, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      # To make the draft of the release, or to add files to a release.
+      contents: write
+      # To sign the attestation as this workflow, and to store it.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Write the checksums
+        working-directory: packages
+        run: |
+          sha256sum -- *.zip *.exe *.deb > SHA256SUMS
+          cat SHA256SUMS
+      # The attestation says which workflow built a file with this
+      # checksum, from which commit. It is signed with a key that exists
+      # for this run only, and it is kept by GitHub and in a public log.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: packages/SHA256SUMS
+      # A release that a person made on GitHub together with the tag
+      # exists by now and gets the files. A tag alone gets a draft.
+      # A file that a release holds already is not replaced.
+      - name: Add the packages to the release, or make the draft of one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" packages/*
+          else
+            gh release create "$TAG" packages/* --draft --verify-tag \
+              --title "Chrylux ${TAG#v}" --generate-notes
+          fi

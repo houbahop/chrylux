@@ -87,6 +87,9 @@ jobs:
       - name: Build the user interface
         working-directory: ui
         run: npm run build
+      # It collects the licenses of the crates in the binary for the package.
+      - name: Install cargo-about
+        run: cargo install cargo-about --locked --features cli --version 0.9.3
       - name: Build the package
         run: sh packaging/linux/build-deb.sh
       # The package holds the files that are expected and no others, and

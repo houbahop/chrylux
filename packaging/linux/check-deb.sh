@@ -37,6 +37,7 @@ files=$(
     echo "-rwxr-xr-x 0/0 ./usr/bin/chrylux"
     echo "-rw-r--r-- 0/0 ./usr/lib/udev/rules.d/70-chrylux.rules"
     echo "-rw-r--r-- 0/0 ./usr/share/applications/chrylux.desktop"
+    echo "-rw-r--r-- 0/0 ./usr/share/doc/chrylux/THIRD-PARTY-LICENSES.txt"
     echo "-rw-r--r-- 0/0 ./usr/share/doc/chrylux/copyright"
     (cd "$root/assets/icon/hicolor" && find . -type f) |
         sed 's|^\./|-rw-r--r-- 0/0 ./usr/share/icons/hicolor/|'

@@ -1,0 +1,23 @@
+Licenses of the software in Chrylux
+
+Chrylux is under the GNU General Public License, version 3 or later, see
+LICENSE. Its binary holds the crates named below, each under the license
+that follows its name. The packages in the user interface come after them.
+
+{{#each overview}}
+{{{name}}} ({{{count}}})
+{{/each}}
+
+{{#each licenses}}
+==============================================================================
+{{{name}}}
+==============================================================================
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

@@ -18,7 +18,7 @@ The rule applies to a device when it is connected, so a receiver that was plugge
 
 ## Debian package
 
-The Debian package installs the application, its entry for the desktop, its icons and that rule. It runs nothing at installation. It is built on the kind of system it is for, after the user interface, and needs `dpkg-dev` and `binutils` besides what building the application needs:
+The Debian package installs the application, its entry for the desktop, its icons and that rule. It also holds the licenses of what is compiled into the application. It runs nothing at installation. It is built on the kind of system it is for, after the user interface, and needs `dpkg-dev`, `binutils` and [cargo-about](https://github.com/EmbarkStudios/cargo-about) besides what building the application needs:
 
 ```
 sh packaging/linux/build-deb.sh
