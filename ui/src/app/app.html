@@ -316,7 +316,31 @@
                 <dt class="text-ink-400">Battery</dt>
                 <dd>
                   @if (told.battery; as battery) {
-                    {{ batteryText(battery) }}
+                    <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <div
+                        class="flex items-center"
+                        role="img"
+                        [attr.aria-label]="batteryLevelLabel(battery)"
+                        [title]="batteryLevelLabel(battery)"
+                      >
+                        <div
+                          class="relative h-5 w-20 overflow-hidden rounded border border-ink-400 bg-ink-900"
+                        >
+                          <div
+                            class="absolute inset-y-0 left-0"
+                            [class]="batteryFill(battery)"
+                            [style.width.%]="batteryPercent(battery) ?? 0"
+                          ></div>
+                          <span
+                            class="absolute inset-0 grid place-items-center text-[0.6875rem] leading-none font-semibold"
+                          >
+                            {{ batteryLevel(battery) }}
+                          </span>
+                        </div>
+                        <div class="h-2 w-0.5 rounded-r-sm bg-ink-400"></div>
+                      </div>
+                      <span>{{ batteryText(battery) }}</span>
+                    </div>
                   } @else {
                     Not reported by this device
                   }
@@ -332,8 +356,8 @@
                 }
               </dl>
               <p class="text-xs text-ink-400">
-                Read at {{ aboutReadAt() }}. The device reports the voltage of its battery, not how
-                full it is.
+                Read at {{ aboutReadAt() }}. The device reports the voltage of its battery. How full
+                it is, is an estimate from that voltage, and there is none while it is charged.
               </p>
             } @else if (aboutFailure() === null) {
               <p class="text-sm text-ink-400">Reading.</p>

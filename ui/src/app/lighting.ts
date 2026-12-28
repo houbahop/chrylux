@@ -74,6 +74,11 @@ export interface Device {
 /** What a device reports about its battery. */
 export interface Battery {
   readonly millivolts: number;
+  /**
+   * How full the battery is, in percent: an estimate that the core works
+   * out from the voltage. `null` while the battery is being charged.
+   */
+  readonly percent: number | null;
   /** Where the device takes its power from. All but `battery` mean power from outside. */
   readonly supply: 'battery' | 'charging' | 'full' | 'notCharging' | 'unknown';
 }

@@ -30,7 +30,7 @@ The window uses the width it has: the profiles and what the device reports about
 
 ## Battery and firmware
 
-Under "Battery and firmware" the window shows the voltage of the battery of the device, whether the battery is being charged, and the versions of its firmware. A device of this kind reports the voltage and not how full its battery is, and Chrylux shows what the device reports. This is read when the device is opened and with "Read again", not on a timer, because a wireless device stays awake while it is asked. Nothing of it is kept, and the serial number of a device is not read.
+Under "Battery and firmware" the window shows the voltage of the battery of the device, whether the battery is being charged, and the versions of its firmware. A device of this kind reports the voltage and not how full its battery is. The bar next to the voltage is therefore an estimate: Chrylux reads it off a general curve of a lithium cell, which is not the curve of this one battery, so it can be several percent away from what the software of the maker shows. While the battery is being charged its voltage says little about its charge, and the bar shows no figure. A battery that the device calls full is shown as full. This is read when the device is opened and with "Read again", not on a timer, because a wireless device stays awake while it is asked. Nothing of it is kept, and the serial number of a device is not read.
 
 ## Closing and quitting
 

@@ -164,6 +164,10 @@ pub struct AboutView {
 pub struct BatteryView {
     /// The voltage in millivolts.
     pub millivolts: u16,
+    /// An estimate of how full the battery is, in percent, worked out from
+    /// the voltage. `None` while the battery is being charged, when the
+    /// voltage does not say it.
+    pub percent: Option<u8>,
     /// Where the device takes its power from: `battery`, `charging`,
     /// `full`, `notCharging` or `unknown`. The last four mean power from
     /// outside.
@@ -198,6 +202,7 @@ impl From<Battery> for BatteryView {
     fn from(battery: Battery) -> Self {
         Self {
             millivolts: battery.millivolts,
+            percent: battery.estimated_percent(),
             supply: match battery.supply {
                 Supply::Battery => "battery",
                 Supply::Charging => "charging",
@@ -582,7 +587,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&AboutView::from(about)).unwrap(),
             concat!(
-                r#"{"battery":{"millivolts":3785,"supply":"battery"},"firmware":["#,
+                r#"{"battery":{"millivolts":3785,"percent":35,"supply":"battery"},"firmware":["#,
                 r#"{"kind":"application","version":"MPK 09.04, build 0042","active":true},"#,
                 r#"{"kind":"other","version":"build 00a9","active":false}]}"#
             )
@@ -591,17 +596,24 @@ mod tests {
             serde_json::to_string(&AboutView::from(About::default())).unwrap(),
             r#"{"battery":null,"firmware":[]}"#
         );
-        let supply = |supply| {
+        let view = |supply| {
             BatteryView::from(Battery {
                 millivolts: 4000,
                 supply,
             })
-            .supply
         };
+        let supply = |supply| view(supply).supply;
         assert_eq!(supply(Supply::Charging), "charging");
         assert_eq!(supply(Supply::Full), "full");
         assert_eq!(supply(Supply::NotCharging), "notCharging");
         assert_eq!(supply(Supply::Unknown), "unknown");
+        // Without an estimate the field is there and empty.
+        assert_eq!(view(Supply::Full).percent, Some(100));
+        assert_eq!(view(Supply::Charging).percent, None);
+        assert_eq!(
+            serde_json::to_string(&view(Supply::Charging)).unwrap(),
+            r#"{"millivolts":4000,"percent":null,"supply":"charging"}"#
+        );
     }
 
     #[test]
