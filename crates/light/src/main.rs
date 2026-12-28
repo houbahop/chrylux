@@ -379,7 +379,9 @@ fn info(device: &mut Handle<'_>) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The battery as one line of text, such as `3.785 V, on battery`.
+/// The battery as one line of text, such as
+/// `3.785 V, about 35 % full, on battery`. How full it is, is an estimate
+/// from the voltage, and is left out where there is none.
 fn battery_text(battery: Battery) -> String {
     let supply = match battery.supply {
         Supply::Battery => "on battery",
@@ -388,8 +390,12 @@ fn battery_text(battery: Battery) -> String {
         Supply::NotCharging => "on power from outside, not charging",
         _ => "on power from outside",
     };
+    let estimate = match (battery.supply, battery.estimated_percent()) {
+        (Supply::Battery, Some(percent)) => format!("about {percent} % full, "),
+        _ => String::new(),
+    };
     format!(
-        "{}.{:03} V, {supply}",
+        "{}.{:03} V, {estimate}{supply}",
         battery.millivolts / 1000,
         battery.millivolts % 1000
     )
@@ -569,7 +575,11 @@ mod tests {
         let battery = |millivolts, supply| Battery { millivolts, supply };
         assert_eq!(
             battery_text(battery(3785, Supply::Battery)),
-            "3.785 V, on battery"
+            "3.785 V, about 35 % full, on battery"
+        );
+        assert_eq!(
+            battery_text(battery(4180, Supply::Full)),
+            "4.180 V, full, on power from outside"
         );
         assert_eq!(
             battery_text(battery(4005, Supply::Charging)),

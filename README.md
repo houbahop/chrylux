@@ -26,7 +26,7 @@ Chrylux speaks HID++ 2.0 to the device directly. It does not need Logitech G HUB
 - **A color for each key.** Keys are colored one by one on a picture of the keyboard, in the ANSI and the ISO shape.
 - **Profiles.** What a device shows is kept under a name and shown again with one click. The profile that the device shows is marked as active.
 - **Lighting that comes back.** A wireless keyboard wakes up with its own lighting. Chrylux shows the chosen lighting again, also while its window is closed.
-- **Battery and firmware.** The voltage of the battery, whether it is being charged, and the versions of the firmware.
+- **Battery and firmware.** The voltage of the battery, an estimate of how full it is, whether it is being charged, and the versions of the firmware.
 - **System tray.** Closing the window leaves Chrylux running behind its icon. Quitting hands the lighting back to the device.
 - **Nothing stored in the device.** Effects are sent with the request not to store them, so the device keeps its own lighting for when Chrylux hands back.
 - **Command line tools.** One lists the HID++ features of connected devices, one sets the lighting.

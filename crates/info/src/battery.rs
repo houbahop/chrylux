@@ -3,9 +3,12 @@
 //! The battery of a device, HID++ feature `0x1001`.
 //!
 //! The device reports the voltage of its battery and whether it is being
-//! charged. It does not report how full the battery is, and no such figure
-//! is worked out here: how the voltage falls as a battery empties differs
-//! from one device to the next.
+//! charged. It does not report how full the battery is. That figure is
+//! estimated here from the voltage, along a general curve of a lithium
+//! cell. How the voltage falls as a battery empties differs from one
+//! device to the next, so the estimate is a rough one, and it is not made
+//! while the battery is being charged, when the voltage is above what the
+//! charge alone would give.
 
 use chrylux_device::Device;
 use chrylux_policy::FeatureId;
@@ -23,6 +26,47 @@ const EXTERNAL_POWER: u8 = 0x80;
 
 /// The part of the status byte that says what the charger does.
 const CHARGE_STATE: u8 = 0x07;
+
+/// How full a lithium cell is at a voltage, as millivolts and percent: a
+/// general curve of such a cell that is drained slowly, from the voltage
+/// of a full cell down to one at which devices switch off. Between two
+/// points the curve is taken as a straight line.
+const CURVE: [(u16, u8); 12] = [
+    (3500, 0),
+    (3610, 5),
+    (3690, 10),
+    (3730, 20),
+    (3770, 30),
+    (3800, 40),
+    (3840, 50),
+    (3870, 60),
+    (3950, 70),
+    (4020, 80),
+    (4110, 90),
+    (4200, 100),
+];
+
+/// How full a cell with this voltage is along [`CURVE`], in percent.
+fn percent_at(millivolts: u16) -> u8 {
+    let mut points = CURVE.iter().copied();
+    let Some((mut low, mut from)) = points.next() else {
+        return 0;
+    };
+    if millivolts <= low {
+        return from;
+    }
+    for (high, to) in points {
+        if millivolts <= high {
+            let span = u32::from(high - low);
+            let gained = u32::from(millivolts - low) * u32::from(to - from);
+            // Rounded to the nearest percent.
+            let step = u8::try_from((gained + span / 2) / span).unwrap_or(to - from);
+            return from + step;
+        }
+        (low, from) = (high, to);
+    }
+    from
+}
 
 /// Where a device takes its power from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +110,24 @@ pub struct Battery {
     pub millivolts: u16,
     /// Where the device takes its power from.
     pub supply: Supply,
+}
+
+impl Battery {
+    /// An estimate of how full the battery is, in percent.
+    ///
+    /// On battery it is read off a general curve of a lithium cell at the
+    /// voltage the device reports. A battery that the device calls full
+    /// is at 100. There is no estimate while the device has power from
+    /// outside otherwise: the voltage of a battery that is being charged
+    /// says little about its charge.
+    #[must_use]
+    pub fn estimated_percent(&self) -> Option<u8> {
+        match self.supply {
+            Supply::Battery => Some(percent_at(self.millivolts)),
+            Supply::Full => Some(100),
+            _ => None,
+        }
+    }
 }
 
 /// Reads the battery of the device.
@@ -123,6 +185,50 @@ mod tests {
         assert_eq!(Supply::from_status(0x87), Supply::Unknown);
         // Bits outside the two parts do not change the reading.
         assert_eq!(Supply::from_status(0x98), Supply::Charging);
+    }
+
+    #[test]
+    fn curve_rises_from_empty_to_full() {
+        assert_eq!(CURVE.first(), Some(&(3500, 0)));
+        assert_eq!(CURVE.last(), Some(&(4200, 100)));
+        for pair in CURVE.windows(2) {
+            assert!(pair[0].0 < pair[1].0 && pair[0].1 < pair[1].1, "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn percent_follows_the_curve() {
+        for (millivolts, percent) in CURVE {
+            assert_eq!(percent_at(millivolts), percent);
+        }
+        // Outside the curve the figure stays at its ends.
+        assert_eq!(percent_at(1), 0);
+        assert_eq!(percent_at(3499), 0);
+        assert_eq!(percent_at(4201), 100);
+        assert_eq!(percent_at(u16::MAX), 100);
+        // Between two points, rounded to the nearest percent.
+        assert_eq!(percent_at(3785), 35);
+        assert_eq!(percent_at(3501), 0);
+        assert_eq!(percent_at(3599), 5);
+        assert_eq!(percent_at(4155), 95);
+        // A higher voltage never gives a lower figure.
+        let mut last = 0;
+        for millivolts in 0..=u16::MAX {
+            let percent = percent_at(millivolts);
+            assert!(percent >= last && percent <= 100, "{millivolts}");
+            last = percent;
+        }
+    }
+
+    #[test]
+    fn estimate_is_made_on_battery_and_for_a_full_battery_only() {
+        let battery = |millivolts, supply| Battery { millivolts, supply };
+        assert_eq!(battery(3785, Supply::Battery).estimated_percent(), Some(35));
+        // The device says that the battery is full, whatever the voltage.
+        assert_eq!(battery(4100, Supply::Full).estimated_percent(), Some(100));
+        assert_eq!(battery(4100, Supply::Charging).estimated_percent(), None);
+        assert_eq!(battery(4100, Supply::NotCharging).estimated_percent(), None);
+        assert_eq!(battery(4100, Supply::Unknown).estimated_percent(), None);
     }
 
     #[test]

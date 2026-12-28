@@ -446,6 +446,52 @@ export class App {
     }
   }
 
+  /**
+   * How full a battery is, in whole percent from 0 to 100, or `null` where
+   * the core gave no estimate.
+   */
+  protected batteryPercent({ percent }: Battery): number | null {
+    if (typeof percent !== 'number' || !Number.isFinite(percent)) {
+      return null;
+    }
+    return Math.round(Math.min(100, Math.max(0, percent)));
+  }
+
+  /** What is written into the bar of a battery. */
+  protected batteryLevel(battery: Battery): string {
+    const percent = this.batteryPercent(battery);
+    if (battery.supply === 'full') {
+      return 'Full';
+    }
+    if (percent !== null) {
+      return `${percent} %`;
+    }
+    return battery.supply === 'charging' ? 'Charging' : 'No estimate';
+  }
+
+  /** The bar of a battery in words, for a screen reader and as its tooltip. */
+  protected batteryLevelLabel(battery: Battery): string {
+    const percent = this.batteryPercent(battery);
+    if (battery.supply === 'full') {
+      return 'Battery full';
+    }
+    if (percent !== null) {
+      return `Battery about ${percent} % full, estimated from its voltage`;
+    }
+    return battery.supply === 'charging'
+      ? 'Battery charging, no estimate of how full it is'
+      : 'No estimate of how full the battery is';
+  }
+
+  /** The color of the filled part of the bar: by how much is left. */
+  protected batteryFill(battery: Battery): string {
+    const percent = this.batteryPercent(battery) ?? 0;
+    if (percent < 15) {
+      return 'bg-red-700';
+    }
+    return percent <= 30 ? 'bg-amber-700' : 'bg-green-700';
+  }
+
   /** A battery as text, such as `3.79 V, on battery`. */
   protected batteryText({ millivolts, supply }: Battery): string {
     const supplies: Record<Battery['supply'], string> = {
