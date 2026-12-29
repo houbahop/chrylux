@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-There are no released versions. Security fixes go into the `main` branch.
+The latest release is the supported version. Security fixes go into the `main` branch, and a new release carries them.
 
 ## Reporting a vulnerability
 

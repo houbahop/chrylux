@@ -35,4 +35,4 @@ Apart from `release`, each command works on the first connected device that has 
 
 A color is six hexadecimal digits. A zone is an ID from the list that `info` prints. An effect the device does not list, a zone it does not have and a value outside its range are refused before anything is sent.
 
-Tested on Windows with a G915 keyboard connected through its LIGHTSPEED receiver: the static color and the key colors were shown, and the keyboard's own lighting came back afterwards. On that keyboard the zones 1 to 4 are the keys A to D.
+Tested on Windows with a G915 keyboard connected through its LIGHTSPEED receiver: the static color and the key colors were shown, and the keyboard's own lighting came back afterwards. With the keyboard on its USB cable, the probe, `info` and the static color were tried. On that keyboard the zones 1 to 4 are the keys A to D.

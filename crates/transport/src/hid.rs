@@ -63,6 +63,29 @@ pub struct HidInterface {
     paths: Vec<CString>,
 }
 
+/// Where an interface is connected.
+///
+/// Two snapshots give the same value for an interface that stayed connected
+/// in between. The product name is left out on purpose: an operating system
+/// can read it differently from one snapshot to the next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connection {
+    product_id: u16,
+    interface_number: i32,
+    paths: Vec<CString>,
+}
+
+impl HidInterface {
+    /// Where this interface is connected, to compare two snapshots.
+    pub fn connection(&self) -> Connection {
+        Connection {
+            product_id: self.product_id,
+            interface_number: self.interface_number,
+            paths: self.paths.clone(),
+        }
+    }
+}
+
 /// One top-level collection as the operating system lists it.
 #[derive(Debug, Clone)]
 struct Entry {
@@ -78,6 +101,12 @@ pub struct HidEnumerator {
     api: HidApi,
 }
 
+impl std::fmt::Debug for HidEnumerator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HidEnumerator").finish_non_exhaustive()
+    }
+}
+
 impl HidEnumerator {
     /// Takes a snapshot of the connected HID devices.
     ///
@@ -86,6 +115,18 @@ impl HidEnumerator {
     pub fn new() -> Result<Self, TransportError> {
         let api = HidApi::new().map_err(io_error)?;
         Ok(Self { api })
+    }
+
+    /// Takes the snapshot again, of the Logitech devices only.
+    ///
+    /// This is cheaper than a new enumerator, which lists the HID devices of
+    /// every vendor, and it is meant for looking often at what is connected.
+    /// It opens no device for reading or writing either.
+    pub fn look_again(&mut self) -> Result<(), TransportError> {
+        self.api.reset_devices().map_err(io_error)?;
+        self.api
+            .add_devices(LOGITECH_VENDOR_ID, 0)
+            .map_err(io_error)
     }
 
     /// Lists the interfaces that have at least one vendor-defined collection.
@@ -411,6 +452,34 @@ mod tests {
     const WIN_B_COL2: &str = r"\\?\HID#VID_046D&PID_C541&MI_02&Col02#8&22222222&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}";
     const WIN_A_KEYBOARD: &str =
         r"\\?\HID#VID_046D&PID_C541&MI_00#8&33333333&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+
+    #[test]
+    fn connection_is_the_same_whatever_the_product_is_read_as() {
+        let read = |product: &str| {
+            let mut col1 = entry(0xC541, 2, 0xFF00, WIN_A_COL1);
+            col1.product = Some(product.to_owned());
+            group_interfaces(&[col1, entry(0xC541, 2, 0xFF00, WIN_A_COL2)], |_| true)
+        };
+        let first = read("Example");
+        let second = read("Ex\u{5a45}mple");
+
+        assert_ne!(first, second);
+        assert_eq!(first[0].connection(), second[0].connection());
+    }
+
+    #[test]
+    fn connection_differs_between_two_devices_of_one_model() {
+        let interfaces = group_interfaces(
+            &[
+                entry(0xC541, 2, 0xFF00, WIN_A_COL1),
+                entry(0xC541, 2, 0xFF00, WIN_B_COL1),
+            ],
+            |_| true,
+        );
+
+        assert_eq!(interfaces.len(), 2);
+        assert_ne!(interfaces[0].connection(), interfaces[1].connection());
+    }
 
     #[test]
     fn windows_collections_of_one_interface_form_one_group() {

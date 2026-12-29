@@ -33,15 +33,17 @@ Chrylux speaks HID++ 2.0 to the device directly. It does not need Logitech G HUB
 
 ## Supported devices
 
-Chrylux has been used with one device: a Logitech G915 keyboard connected through its LIGHTSPEED receiver, on Windows.
+Chrylux has been used with one device: a Logitech G915 keyboard, connected through its LIGHTSPEED receiver and by its USB cable, on Windows.
 
 It goes by the features a device reports and not by its model, so another device with the same HID++ 2.0 lighting features can work. None has been tried.
 
-On Linux, Chrylux has been run without a device only, and its udev rule names the LIGHTSPEED receiver of the G915 alone. See [docs/linux.md](docs/linux.md).
+On Linux, Chrylux has been run without a device only, and its udev rule names the G915 on its cable and the LIGHTSPEED receiver of the G915, and nothing else. See [docs/linux.md](docs/linux.md).
 
 ## Getting started
 
-There are no released builds. Chrylux is built from source, which needs:
+Packages are on the [releases page](https://github.com/houbahop/chrylux/releases): a zip archive and an installer for Windows, and a Debian package. What each one holds and how to check a download is in [docs/releases.md](docs/releases.md). The packages carry no signature of a code signing certificate, so Windows warns before it runs one.
+
+Building Chrylux from source needs:
 
 - [Rust](https://rustup.rs). The toolchain pinned in `rust-toolchain.toml` is installed by rustup on the first build.
 - [Node.js](https://nodejs.org) 24, for the user interface.
@@ -63,6 +65,8 @@ On Linux, a udev rule gives the logged-in user access to the device, and a scrip
 ## Usage
 
 Chrylux finds the connected devices with lighting and opens the first one. Choosing an effect or a key color puts Chrylux in control of the lighting, and "Hand back to the device" ends that.
+
+A keyboard that goes from its receiver to its cable, or back, is found again without a click.
 
 "Save what is shown" keeps the lighting as a profile, and "Show" brings a profile back. What was chosen last is kept as well, and the device shows it again when Chrylux starts.
 
@@ -87,7 +91,7 @@ Software that can write to a keyboard can also be abused to attack it, so Chrylu
 - Only typed, validated commands reach the device layer. There is no interface for raw HID data.
 - Requests are checked against a default-deny allowlist of features and functions. Firmware update, receiver pairing and host switching are refused in code, and so are the functions that change the lighting stored in the device and the one that reads the serial number of a device.
 - No macros, key remapping or "run a program" actions.
-- The window of the application can call ten lighting commands, one that reads the battery and the firmware of a device and one that ends the application, and nothing else. It has no access to files, other programs or the network, and it cannot load pages from outside the application.
+- The window of the application can call ten lighting commands, one that asks whether devices should be looked for again, one that reads the battery and the firmware of a device and one that ends the application, and nothing else. It has no access to files, other programs or the network, and it cannot load pages from outside the application.
 - No network access, no background service, no administrator rights.
 - Everything a device sends back is treated as untrusted input.
 

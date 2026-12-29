@@ -174,6 +174,14 @@ export class Lighting {
     return invoke<DeviceEntry[]>('scan_devices');
   }
 
+  /**
+   * Whether the devices should be scanned again, because the connection of
+   * a device changed since the last scan. Nothing is sent to a device.
+   */
+  scanIsDue(): Promise<boolean> {
+    return invoke<boolean>('scan_is_due');
+  }
+
   /** Opens a device of the last scan. It shows what was chosen for it last. */
   open(id: number): Promise<Device> {
     return invoke<Device>('open_device', { id });

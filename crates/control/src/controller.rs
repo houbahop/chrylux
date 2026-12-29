@@ -9,7 +9,7 @@ use chrylux_device::{Device, DeviceError, SoftwareIds};
 use chrylux_hidpp::{DEVICE_INDEX_DIRECT, ReportKind};
 use chrylux_lighting::{brightness, effects};
 use chrylux_transport::Transport;
-use chrylux_transport::hid::{HidEnumerator, HidInterface, HidTransport};
+use chrylux_transport::hid::{Connection, HidEnumerator, HidInterface, HidTransport};
 
 use crate::{ControlError, Session};
 
@@ -25,6 +25,10 @@ const SCAN_PAUSE: Duration = Duration::from_millis(500);
 
 /// Device indexes a receiver assigns to paired devices.
 const RECEIVER_SLOTS: std::ops::RangeInclusive<u8> = 1..=6;
+
+/// How many looks in a row ask an interface again that had just come and
+/// gave no answer.
+const LOOKS_AGAIN: u8 = 3;
 
 /// Shown for a device that does not report a name.
 const UNNAMED: &str = "Logitech device";
@@ -68,6 +72,14 @@ pub struct Controller {
     found: Vec<Found>,
     next_id: u32,
     open: Option<(DeviceId, Session<HidTransport>)>,
+    /// Where the interfaces were connected at the last scan or, if one was
+    /// taken since, at the last look. `None` before the first scan.
+    connected: Option<Vec<Connection>>,
+    /// Lists the interfaces for the looks between the scans.
+    watcher: Option<HidEnumerator>,
+    /// How many looks in a row left out an interface that had just come
+    /// and gave no answer yet, so that the next look asks it again.
+    looks_without_answer: u8,
     /// The software IDs of the requests of every scan and session.
     software_ids: SoftwareIds,
     /// Keeps the controller from being sent to another thread.
@@ -87,6 +99,9 @@ impl Controller {
             found: Vec::new(),
             next_id: 0,
             open: None,
+            connected: None,
+            watcher: None,
+            looks_without_answer: 0,
             software_ids: SoftwareIds::of_this_process(),
             one_thread: PhantomData,
         }
@@ -105,17 +120,22 @@ impl Controller {
         self.found.clear();
 
         let enumerator = HidEnumerator::new()?;
+        let interfaces = enumerator.interfaces();
         for attempt in 0..SCAN_ATTEMPTS {
             if attempt > 0 {
                 std::thread::sleep(SCAN_PAUSE);
             }
-            for interface in enumerator.interfaces() {
-                self.scan_interface(&enumerator, &interface);
+            for interface in &interfaces {
+                self.scan_interface(&enumerator, interface);
             }
             if !self.found.is_empty() {
                 break;
             }
         }
+
+        // What a look is compared with from now on.
+        self.connected = Some(interfaces.iter().map(HidInterface::connection).collect());
+        self.looks_without_answer = 0;
 
         Ok(self
             .found
@@ -125,6 +145,105 @@ impl Controller {
                 name: found.name.clone(),
             })
             .collect())
+    }
+
+    /// Whether there was a scan, so that [`Controller::scan_is_due`] has
+    /// something to compare with and calling it from time to time is of
+    /// use.
+    pub const fn watches(&self) -> bool {
+        self.connected.is_some()
+    }
+
+    /// Looks at which Logitech interfaces are connected, and says whether
+    /// that changed since the last scan or look in a way that a scan is
+    /// for. Before the first scan the answer is no.
+    ///
+    /// The list comes from the operating system, and nothing is sent to a
+    /// device to get it. A scan is due
+    ///
+    /// - without an open session, whenever the list changed,
+    /// - if the interface of the open session is no longer listed, and
+    /// - if an interface came on which a device with lighting answers by
+    ///   itself, as it does on a cable, under the name of the device of
+    ///   the open session: that is likely the same device, connected
+    ///   another way.
+    ///
+    /// Only for the last of these something is sent, and only to the
+    /// interfaces that came: the questions of a scan, which change
+    /// nothing. The open session is not asked anything, and it is left
+    /// alone whatever else was connected.
+    ///
+    /// A change is reported once. An interface that came and gives no
+    /// answer yet is asked again by the next looks, a few times.
+    pub fn scan_is_due(&mut self) -> Result<bool, ControlError> {
+        let Some(before) = self.connected.as_ref() else {
+            return Ok(false);
+        };
+        let enumerator = match self.watcher.take() {
+            Some(mut enumerator) => {
+                enumerator.look_again()?;
+                enumerator
+            }
+            None => HidEnumerator::new()?,
+        };
+        let interfaces = enumerator.interfaces();
+        let mut now: Vec<Connection> = interfaces.iter().map(HidInterface::connection).collect();
+        let open = self.open.as_ref().and_then(|(id, _)| {
+            self.found
+                .iter()
+                .find(|found| found.id == *id)
+                .map(|found| found.interface.connection())
+        });
+
+        let due = match change(before, &now, open.as_ref()) {
+            Change::None => false,
+            Change::Scan => true,
+            Change::Came(came) => {
+                let name = self
+                    .open
+                    .as_ref()
+                    .and_then(|(_, session)| session.reported_name());
+                let mut same_device = false;
+                let mut silent = Vec::new();
+                for interface in &interfaces {
+                    let connection = interface.connection();
+                    if !came.contains(&connection) {
+                        continue;
+                    }
+                    match self.probe_direct(&enumerator, interface) {
+                        Probe::Lighting(found) => {
+                            same_device |= name.is_some_and(|name| name == found);
+                        }
+                        Probe::Silent => silent.push(connection),
+                        Probe::NoLighting | Probe::Hidpp10 => {}
+                    }
+                }
+                if !same_device && !silent.is_empty() && self.looks_without_answer < LOOKS_AGAIN {
+                    // Left out of what was seen, so that they come again.
+                    self.looks_without_answer += 1;
+                    now.retain(|connection| !silent.contains(connection));
+                } else {
+                    self.looks_without_answer = 0;
+                }
+                same_device
+            }
+        };
+        self.connected = Some(now);
+        self.watcher = Some(enumerator);
+        Ok(due)
+    }
+
+    /// What answers at the direct index of `interface`. An interface that
+    /// cannot be opened counts as silent, and one that is not for HID++
+    /// requests as without lighting.
+    fn probe_direct(&self, enumerator: &HidEnumerator, interface: &HidInterface) -> Probe {
+        match enumerator.open(interface) {
+            Ok(Some(mut transport)) if transport.supports(ReportKind::Long) => {
+                probe(&mut transport, DEVICE_INDEX_DIRECT, &self.software_ids)
+            }
+            Ok(_) => Probe::NoLighting,
+            Err(_) => Probe::Silent,
+        }
     }
 
     /// Adds the devices with lighting behind one interface to the list.
@@ -256,11 +375,44 @@ impl Controller {
     }
 }
 
+/// What a look at the connected interfaces found.
+#[derive(Debug, PartialEq, Eq)]
+enum Change<I> {
+    /// Nothing a scan is for.
+    None,
+    /// A scan is due.
+    Scan,
+    /// These interfaces came, and the one of the open session is still
+    /// listed.
+    Came(Vec<I>),
+}
+
+/// Compares the interfaces of the last scan or look with the ones that
+/// are connected now. `open` is the interface of the open session.
+fn change<I: PartialEq + Clone>(before: &[I], now: &[I], open: Option<&I>) -> Change<I> {
+    if before == now {
+        return Change::None;
+    }
+    if !open.is_some_and(|open| now.contains(open)) {
+        return Change::Scan;
+    }
+    let came: Vec<I> = now
+        .iter()
+        .filter(|interface| !before.contains(interface))
+        .cloned()
+        .collect();
+    if came.is_empty() {
+        Change::None
+    } else {
+        Change::Came(came)
+    }
+}
+
 /// What one device index answered during a scan.
 enum Probe {
     /// A HID++ 2.0 device with lighting, and its name.
     Lighting(String),
-    /// A HID++ 2.0 device without lighting.
+    /// A HID++ 2.0 device without lighting, or nothing to ask.
     NoLighting,
     /// A HID++ 1.0 error: a receiver, or a slot it cannot reach.
     Hidpp10,
@@ -410,5 +562,39 @@ mod tests {
         assert!(!controller.wants_attention());
         assert_eq!(controller.attend(Instant::now), Ok(false));
         assert_eq!(controller.close(), Ok(()));
+        // Nothing was scanned, so there is nothing to compare a look with.
+        assert_eq!(controller.scan_is_due(), Ok(false));
+    }
+
+    #[test]
+    fn same_interfaces_are_no_change() {
+        assert_eq!(change(&[1, 2], &[1, 2], None), Change::None);
+        assert_eq!(change(&[1, 2], &[1, 2], Some(&1)), Change::None);
+        assert_eq!(change::<u8>(&[], &[], None), Change::None);
+    }
+
+    #[test]
+    fn any_change_is_for_a_scan_without_an_open_session() {
+        assert_eq!(change(&[1], &[1, 2], None), Change::Scan);
+        assert_eq!(change(&[1, 2], &[1], None), Change::Scan);
+        assert_eq!(change(&[], &[1], None), Change::Scan);
+    }
+
+    #[test]
+    fn interface_of_the_open_session_that_went_is_for_a_scan() {
+        assert_eq!(change(&[1, 2], &[2], Some(&1)), Change::Scan);
+        // Also if another one came at the same time.
+        assert_eq!(change(&[1], &[2], Some(&1)), Change::Scan);
+    }
+
+    #[test]
+    fn interfaces_that_came_are_named_while_the_open_one_stays() {
+        assert_eq!(change(&[1], &[1, 2, 3], Some(&1)), Change::Came(vec![2, 3]));
+        assert_eq!(change(&[1, 4], &[1, 2], Some(&1)), Change::Came(vec![2]));
+    }
+
+    #[test]
+    fn interface_that_went_leaves_the_open_session_alone() {
+        assert_eq!(change(&[1, 2], &[1], Some(&1)), Change::None);
     }
 }
