@@ -22,7 +22,7 @@ The Debian package installs the application, its entry for the desktop, its icon
 
 ```
 sh packaging/linux/build-deb.sh
-sudo apt install ./target/package/chrylux_0.1.0_amd64.deb
+sudo apt install ./target/package/chrylux_0.0.0_amd64.deb
 ```
 
 `packaging/linux/check-deb.sh` checks a package: that it holds every file and directory this repository puts into it and no other, each owned by root and with the mode it is meant to have, and no script. CI builds the package and runs that check.

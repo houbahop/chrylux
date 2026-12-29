@@ -77,7 +77,7 @@ jobs:
         run: |
           udevadm verify packaging/linux/70-chrylux.rules
           desktop-file-validate packaging/linux/chrylux.desktop
-          shellcheck packaging/linux/build-deb.sh packaging/linux/check-deb.sh
+          shellcheck packaging/linux/build-deb.sh packaging/linux/check-deb.sh packaging/set-version.sh
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ui/.nvmrc
@@ -96,6 +96,25 @@ jobs:
       # nothing that runs at installation.
       - name: Check what the package holds
         run: sh packaging/linux/check-deb.sh target/package/*.deb
+      # A release sets its version with this script, from the name of its
+      # tag. It has to refuse what is not a version, and to leave the lock
+      # file fitting. It comes last, because it changes the checkout.
+      - name: Check the script that sets the version of a release
+        run: |
+          for bad in "" 1.2 v1.2.3 1.2.3-rc1 01.2.3 "1.2.3 x" 1.2.3.4 99999.0.0; do
+            if sh packaging/set-version.sh "$bad" 2> /dev/null; then
+              echo "The version '$bad' was not refused." >&2
+              exit 1
+            fi
+          done
+          git diff --exit-code -- Cargo.toml Cargo.lock
+          sh packaging/set-version.sh 12.34.56
+          cargo metadata --locked --format-version 1 > /dev/null
+          versions=$(cargo metadata --locked --no-deps --format-version 1 | grep -o '"version":"[^"]*"' | sort -u)
+          if [ "$versions" != '"version":"12.34.56"' ]; then
+            echo "Not every crate of the workspace has the version that was set: $versions" >&2
+            exit 1
+          fi
 
   supply-chain:
     name: Dependency audit
