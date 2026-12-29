@@ -37,24 +37,32 @@ The packages carry no signature of a code signing certificate. Windows therefore
 
 ## How a release is made
 
-1. The version in `Cargo.toml` is the one to release, on `main`.
-2. A tag `v<version>` on that commit is pushed.
-3. The workflow in `.github/workflows/release.yml` checks that the tag names the version of `Cargo.toml` and a commit of `main`, builds the packages, checks what they hold, writes the checksums, attests the packages and makes the draft of a release.
-4. A person looks at the draft and publishes it.
+A release is made on GitHub, with a new tag `v<version>` on `main`, such as `v1.2.3`. Nothing else is needed: no file is changed and nothing is committed for a release.
 
-A release can be made on GitHub as well, with a new tag `v<version>` on `main`. Publishing it makes the tag, the workflow runs as above, and it adds the packages to that release in place of making a draft. Such a release is public before the workflow has checked the tag, and it has no packages until the workflow is through.
+1. Publishing the release makes the tag.
+2. The workflow in `.github/workflows/release.yml` checks that the tag names a version and a commit of `main`.
+3. It sets that version in its checkout with `packaging/set-version.sh`, builds the packages, checks what they hold, writes the checksums and attests the packages.
+4. It adds the packages to the release.
+
+Such a release is public before the workflow has checked the tag, and it has no packages until the workflow is through. A tag that is pushed without a release gets the draft of a release in place of step 4, which a person looks at and publishes.
+
+The version of a release is the one its tag names, and the tag is the one place where it is kept. The repository carries the version `0.0.0`, in `Cargo.toml` and with it in the lock files, so a build from a checkout names itself `0.0.0`. The script takes a version of three numbers and nothing else, and it writes it into `Cargo.toml` and `Cargo.lock`. To build what a release holds from its source, the tag is checked out and the script is called with its version first:
+
+```
+sh packaging/set-version.sh 1.2.3
+```
 
 The jobs that build the packages can read the repository and nothing else. The job that attests and makes the draft is the only one with more rights, and it runs no code of this repository: it takes the packages the other jobs built.
 
-Started by hand, the workflow builds the packages and keeps them with the run. It attests nothing and makes no release.
+Started by hand, the workflow builds the packages with the version `0.0.0` and keeps them with the run. It attests nothing and makes no release.
 
 The zip archive for Windows is built by `packaging/windows/build-zip.ps1` and checked by `packaging/windows/check-zip.ps1`. The Debian package is built and checked by the scripts in `packaging/linux`. All of them run on a developer's computer as well, after the user interface was built, and need [cargo-about](https://github.com/EmbarkStudios/cargo-about) for the licenses of the crates in the binary.
 
 The installer is built after the zip archive, on Windows:
 
 ```
-./packaging/windows/build-installer.ps1 target/package/chrylux_0.1.0_windows_x64.zip
-./packaging/windows/check-installer.ps1 -Installer target/package/chrylux_0.1.0_windows_x64_setup.exe -Package target/package/chrylux_0.1.0_windows_x64.zip
+./packaging/windows/build-installer.ps1 target/package/chrylux_0.0.0_windows_x64.zip
+./packaging/windows/check-installer.ps1 -Installer target/package/chrylux_0.0.0_windows_x64_setup.exe -Package target/package/chrylux_0.0.0_windows_x64.zip
 ```
 
 The first script runs the packaging tool of the framework, `cargo tauri bundle`, which is installed with `cargo install tauri-cli` in the version that the release workflow names. At its first run the tool loads NSIS and one plugin from GitHub and checks them against the checksums in its source. What the installer is told is in the bundle section of `crates/app/tauri.conf.json` and in `packaging/windows/installer.json`. The second script needs 7-Zip. It unpacks the installer and compares each file in it with the file of the archive.

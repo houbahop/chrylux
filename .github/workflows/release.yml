@@ -2,10 +2,12 @@
 name: Release
 
 # A tag of the form v1.2.3 builds the packages and signs them. They go into
-# the draft of a release, which a person looks at and publishes, or into
-# the release that a person made on GitHub together with the tag.
-# Started by hand, the workflow builds the packages, keeps them with the
-# run and makes no release.
+# the release that a person made on GitHub together with the tag, or into
+# the draft of a release if the tag was pushed alone.
+# The version of the packages is the one the tag names. The repository
+# carries the version 0.0.0, and nothing is committed for a release.
+# Started by hand, the workflow builds the packages with that version,
+# keeps them with the run and makes no release.
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
@@ -38,17 +40,15 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      # A release is what main holds, under the version that main names.
-      - name: Check that the tag names the version and a commit of main
+      # A release is what main holds, under the version that its tag names.
+      # The script refuses a name that is not a version, before the jobs
+      # that build write it into the files of their checkout.
+      - name: Check that the tag names a version and a commit of main
         if: github.ref_type == 'tag'
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
-          if [ "$TAG" != "v$version" ]; then
-            echo "The tag $TAG does not name the version $version of Cargo.toml." >&2
-            exit 1
-          fi
+          sh packaging/set-version.sh "${TAG#v}"
           git fetch --no-tags origin main
           if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
             echo "The commit of the tag $TAG is not on main." >&2
@@ -63,6 +63,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The version of a release is the one its tag names. It is set in
+      # the checkout of this job, and nothing is committed.
+      - name: Set the version that the tag names
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: sh packaging/set-version.sh "${TAG#v}"
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -107,6 +115,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The version of a release is the one its tag names. It is set in
+      # the checkout of this job, and nothing is committed.
+      - name: Set the version that the tag names
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: sh packaging/set-version.sh "${TAG#v}"
       - name: Install the toolchain pinned in rust-toolchain.toml
         run: rustup toolchain install
       - name: Install the libraries of the web view and the tools for the package
