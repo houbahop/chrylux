@@ -26,8 +26,8 @@ const SCAN_PAUSE: Duration = Duration::from_millis(500);
 /// Device indexes a receiver assigns to paired devices.
 const RECEIVER_SLOTS: std::ops::RangeInclusive<u8> = 1..=6;
 
-/// How many looks in a row ask an interface again that had just come and
-/// gave no answer.
+/// How many further looks ask an interface again that had just come and
+/// gave no certain answer.
 const LOOKS_AGAIN: u8 = 3;
 
 /// Shown for a device that does not report a name.
@@ -77,9 +77,10 @@ pub struct Controller {
     connected: Option<Vec<Connection>>,
     /// Lists the interfaces for the looks between the scans.
     watcher: Option<HidEnumerator>,
-    /// How many looks in a row left out an interface that had just come
-    /// and gave no answer yet, so that the next look asks it again.
-    looks_without_answer: u8,
+    /// The interfaces that came and gave no certain answer yet, each with
+    /// the number of looks that asked it again. They are left out of
+    /// `connected`, so that the next look takes them as having just come.
+    asked_again: Vec<(Connection, u8)>,
     /// The software IDs of the requests of every scan and session.
     software_ids: SoftwareIds,
     /// Keeps the controller from being sent to another thread.
@@ -101,7 +102,7 @@ impl Controller {
             open: None,
             connected: None,
             watcher: None,
-            looks_without_answer: 0,
+            asked_again: Vec::new(),
             software_ids: SoftwareIds::of_this_process(),
             one_thread: PhantomData,
         }
@@ -126,7 +127,7 @@ impl Controller {
                 // session is closed. Whatever the next look finds counts
                 // as a change, so that a scan follows it.
                 self.connected = Some(Vec::new());
-                self.looks_without_answer = 0;
+                self.asked_again.clear();
                 return Err(error.into());
             }
         };
@@ -145,7 +146,7 @@ impl Controller {
 
         // What a look is compared with from now on.
         self.connected = Some(interfaces.iter().map(HidInterface::connection).collect());
-        self.looks_without_answer = 0;
+        self.asked_again.clear();
 
         Ok(self
             .found
@@ -185,7 +186,8 @@ impl Controller {
     ///
     /// A change is reported once. An interface that came and gives no
     /// answer yet, or not to every question, is asked again by the next
-    /// looks, a few times.
+    /// looks, a few times. Each interface has its own count for that,
+    /// which starts again when the interface went and came.
     ///
     /// After a scan that could not list the devices, the first look that
     /// can says that a scan is due if anything is connected.
@@ -202,6 +204,9 @@ impl Controller {
         };
         let interfaces = enumerator.interfaces();
         let mut now: Vec<Connection> = interfaces.iter().map(HidInterface::connection).collect();
+        // An interface that went is not waited for any longer.
+        self.asked_again
+            .retain(|(connection, _)| now.contains(connection));
         let open = self.open.as_ref().and_then(|(id, _)| {
             self.found
                 .iter()
@@ -232,12 +237,18 @@ impl Controller {
                         (Probe::NoLighting | Probe::Hidpp10, true) => {}
                     }
                 }
-                if !same_device && !unsure.is_empty() && self.looks_without_answer < LOOKS_AGAIN {
-                    // Left out of what was seen, so that they come again.
-                    self.looks_without_answer += 1;
-                    now.retain(|connection| !unsure.contains(connection));
+                if same_device {
+                    // The scan asks every interface itself.
+                    self.asked_again.clear();
                 } else {
-                    self.looks_without_answer = 0;
+                    self.asked_again = ask_again(&self.asked_again, &unsure);
+                    // Left out of what was seen, so that they come again.
+                    now.retain(|connection| {
+                        !self
+                            .asked_again
+                            .iter()
+                            .any(|(again, _)| again == connection)
+                    });
                 }
                 same_device
             }
@@ -421,6 +432,22 @@ fn change<I: PartialEq + Clone>(before: &[I], now: &[I], open: Option<&I>) -> Ch
     } else {
         Change::Came(came)
     }
+}
+
+/// Which of the interfaces that gave no certain answer the next look asks
+/// again: each one that was asked again fewer than [`LOOKS_AGAIN`] times.
+/// `asked` holds the ones that an earlier look had, with their count.
+fn ask_again<I: PartialEq + Clone>(asked: &[(I, u8)], unsure: &[I]) -> Vec<(I, u8)> {
+    unsure
+        .iter()
+        .filter_map(|interface| {
+            let times = asked
+                .iter()
+                .find(|(earlier, _)| earlier == interface)
+                .map_or(0, |(_, times)| *times);
+            (times < LOOKS_AGAIN).then(|| (interface.clone(), times + 1))
+        })
+        .collect()
 }
 
 /// What one device index answered during a scan.
@@ -700,6 +727,29 @@ mod tests {
     fn interfaces_that_came_are_named_while_the_open_one_stays() {
         assert_eq!(change(&[1], &[1, 2, 3], Some(&1)), Change::Came(vec![2, 3]));
         assert_eq!(change(&[1, 4], &[1, 2], Some(&1)), Change::Came(vec![2]));
+    }
+
+    #[test]
+    fn interface_without_a_certain_answer_is_asked_again_three_times() {
+        let first = ask_again(&[], &[7]);
+        assert_eq!(first, vec![(7, 1)]);
+        let second = ask_again(&first, &[7]);
+        let third = ask_again(&second, &[7]);
+        assert_eq!(third, vec![(7, LOOKS_AGAIN)]);
+        assert_eq!(ask_again(&third, &[7]), vec![]);
+    }
+
+    #[test]
+    fn each_interface_is_asked_again_as_often_whenever_it_came() {
+        // One was asked again as often as it is, and another one came.
+        assert_eq!(ask_again(&[(7, LOOKS_AGAIN)], &[7, 8]), vec![(8, 1)]);
+        assert_eq!(ask_again(&[(7, 2)], &[7, 8]), vec![(7, 3), (8, 1)]);
+    }
+
+    #[test]
+    fn interface_that_answered_is_no_longer_asked_again() {
+        assert_eq!(ask_again(&[(7, 1), (8, 1)], &[8]), vec![(8, 2)]);
+        assert_eq!(ask_again(&[(7, 1)], &[]), Vec::<(u8, u8)>::new());
     }
 
     #[test]
