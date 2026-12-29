@@ -2,6 +2,7 @@
 
 import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
 import { ClusterCard } from './cluster-card';
+import { DeviceRow, DevicesCard } from './devices-card';
 import { ClusterSettings, effectOf, settingsOf } from './effect-controls';
 import { KeysCard } from './keys-card';
 import {
@@ -12,6 +13,7 @@ import {
   DeviceEntry,
   DeviceState,
   FirmwarePart,
+  KnownDevice,
   Lighting,
   ShownLighting,
   toCommandError,
@@ -45,7 +47,7 @@ interface Wish {
   readonly settled?: () => void;
 }
 
-/** The controls a wish can be for, besides the effect of each cluster. */
+/** The controls a wish can be for. The functions name one for each profile, device or cluster. */
 const DEVICE = 'device';
 const CONTROL = 'control';
 const BRIGHTNESS = 'brightness';
@@ -54,6 +56,8 @@ const SHOW_PROFILE = 'show profile';
 const ABOUT = 'about';
 const saveOf = (profile: string) => `save profile ${profile}`;
 const deleteOf = (profile: string) => `delete profile ${profile}`;
+const FORGET = 'forget device ';
+const forgetOf = (device: string) => `${FORGET}${device}`;
 const effectOn = (cluster: number) => `effect ${cluster}`;
 
 const DEFAULT_COLOR = '#ffd23f';
@@ -61,7 +65,7 @@ const DEFAULT_PERIOD_MS = 5000;
 
 @Component({
   selector: 'app-root',
-  imports: [ClusterCard, KeysCard],
+  imports: [ClusterCard, DevicesCard, KeysCard],
   templateUrl: './app.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: {
@@ -74,6 +78,8 @@ export class App {
   protected readonly phase = signal<Phase>('scanning');
   protected readonly devices = signal<readonly DeviceEntry[]>([]);
   protected readonly selectedId = signal<number | null>(null);
+  /** The devices that lighting or profiles are kept for, connected or not. */
+  private readonly known = signal<readonly KnownDevice[]>([]);
   /**
    * The device the application core has open, as far as the window knows.
    * The window can show none of it while another device is being opened.
@@ -108,7 +114,6 @@ export class App {
    * settings above run ahead of it while a choice waits to be sent.
    */
   private readonly confirmed = new Map<number, ClusterSettings>();
-  /** The key colors that the device confirmed last. */
   private confirmedKeyColors: ReadonlyMap<number, string> = new Map();
 
   /** What waits to be sent, by control, in the order it was asked for. */
@@ -126,6 +131,29 @@ export class App {
     return phase === 'scanning' || phase === 'opening';
   });
 
+  /**
+   * The list of devices: the ones of the last scan first, then the ones
+   * that are not connected and have lighting or profiles kept for them.
+   */
+  protected readonly deviceRows = computed<readonly DeviceRow[]>(() => {
+    const devices = this.devices();
+    const known = this.known();
+    const connected = devices.map(({ id, name }) => {
+      const kept = known.find((device) => device.name === name);
+      return {
+        key: `id ${id}`,
+        name,
+        id,
+        hasLighting: kept?.hasLighting ?? false,
+        profiles: kept?.profiles ?? 0,
+      };
+    });
+    const others = known
+      .filter(({ name }) => !devices.some((device) => device.name === name))
+      .map((device) => ({ ...device, key: `name ${device.name}`, id: null }));
+    return [...connected, ...others];
+  });
+
   protected readonly hostInControl = computed(() => this.state()?.hostInControl ?? false);
   protected readonly suspended = computed(() => this.state()?.suspended ?? false);
 
@@ -138,7 +166,7 @@ export class App {
     () => this.device()?.clusters.find((cluster) => cluster.location === 'primary') ?? null,
   );
 
-  /** The index of the cluster that holds the keys, if the device has one. */
+  /** The index of that cluster, or `null`. */
   protected readonly keysCluster = computed(() => this.keys()?.index ?? null);
 
   /** Whether the keys take a color each, and so get the picture of the keyboard. */
@@ -240,12 +268,17 @@ export class App {
     this.opened = null;
     this.device.set(null);
     this.state.set(null);
-    // What still waits was meant for the device that was open until now.
-    this.wishes.clear();
+    this.dropDeviceWishes();
     await this.ask(DEVICE, {
       send: async () => {
-        const devices = await this.lighting.scan();
-        this.devices.set(devices);
+        let devices: DeviceEntry[] = [];
+        try {
+          devices = await this.lighting.scan();
+        } finally {
+          // After a scan that failed, no device counts as connected.
+          this.devices.set(devices);
+          await this.readKnown();
+        }
         const first = devices[0];
         if (first === undefined) {
           this.selectedId.set(null);
@@ -258,10 +291,36 @@ export class App {
     this.readAboutOfOpened();
   }
 
+  /**
+   * Reads which devices have lighting or profiles kept for them. If that
+   * fails, the list stays as it was: it says nothing about a device.
+   *
+   * Read after every command, not only after a scan: keeping lighting for
+   * one more device can cost the oldest one its place in the file.
+   */
+  private async readKnown(): Promise<void> {
+    try {
+      this.known.set(await this.lighting.knownDevices());
+    } catch {
+      // Read again after the next command.
+    }
+  }
+
+  /**
+   * Gives up what is kept for a device that is not connected. The core
+   * refuses a device that the last scan found.
+   */
+  protected forgetDevice(name: string): void {
+    void this.ask(forgetOf(name), {
+      send: async () => {
+        this.known.set(await this.lighting.forgetDevice(name));
+      },
+    });
+  }
+
   /** Opens another device of the last scan. */
-  protected async select(text: string): Promise<void> {
-    const id = Number.parseInt(text, 10);
-    if (!Number.isFinite(id) || id === this.selectedId()) {
+  protected async select(id: number): Promise<void> {
+    if (!Number.isFinite(id) || id === this.selectedId() || this.searching()) {
       return;
     }
     // The controls of the device that was open go away at once, so that
@@ -270,7 +329,7 @@ export class App {
     this.device.set(null);
     this.state.set(null);
     this.selectedId.set(id);
-    this.wishes.clear();
+    this.dropDeviceWishes();
     await this.ask(DEVICE, {
       send: async () => {
         try {
@@ -281,7 +340,6 @@ export class App {
             // still is: its controls come back.
             this.devices.set(this.devices().filter((entry) => entry.id !== id));
             this.device.set(this.opened?.device ?? null);
-            this.selectedId.set(this.opened?.id ?? null);
           }
           throw reason;
         }
@@ -472,7 +530,6 @@ export class App {
     });
   }
 
-  /** Reads the battery and the firmware once a device was opened. */
   private readAboutOfOpened(): void {
     if (this.device() !== null) {
       this.readAbout();
@@ -596,7 +653,20 @@ export class App {
       if (toCommandError(reason).code !== UNKNOWN_DEVICE) {
         this.opened = null;
       }
+      // The device that did not open is not the selected one, so that it
+      // can be chosen once more.
+      this.selectedId.set(this.opened?.id ?? null);
       throw reason;
+    }
+    // A scan that could not read the name of a device lists it under a
+    // general one. From here on it goes by the name it reported, which is
+    // the one that lighting and profiles are kept under, until the next
+    // scan: also while another device is open. A device that reported no
+    // name this time has no profiles, and keeps the name it is listed with.
+    if (device.profiles !== null) {
+      this.devices.update((entries) =>
+        entries.map((entry) => (entry.id === id ? { ...entry, name: device.name } : entry)),
+      );
     }
     // What was chosen belongs to the device that was open before. This
     // one starts with what it shows: the core kept what was chosen for it
@@ -709,6 +779,20 @@ export class App {
     return this.sending;
   }
 
+  /**
+   * Drops the wishes that still wait and were meant for the device that
+   * was open until now. A wish to give up what is kept for a device that
+   * is not connected stays: it does not depend on which device is open,
+   * and the user confirmed it.
+   */
+  private dropDeviceWishes(): void {
+    for (const control of [...this.wishes.keys()]) {
+      if (!control.startsWith(FORGET)) {
+        this.wishes.delete(control);
+      }
+    }
+  }
+
   /** Sends the wishes one by one until none is left, and shows their errors. */
   private async sendAll(): Promise<void> {
     this.busy = true;
@@ -726,6 +810,7 @@ export class App {
             wish.settled?.();
           }
         }
+        await this.readKnown();
       }
     } finally {
       this.busy = false;
@@ -791,7 +876,7 @@ export class App {
       this.devices.set([]);
       this.selectedId.set(null);
       if (this.phase() === 'ready') {
-        this.wishes.clear();
+        this.dropDeviceWishes();
         this.phase.set('empty');
       }
     }

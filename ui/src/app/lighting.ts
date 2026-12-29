@@ -13,6 +13,16 @@ export interface DeviceEntry {
   readonly name: string;
 }
 
+/** One device that lighting or profiles are kept for, connected or not. */
+export interface KnownDevice {
+  /** The name the device reports. What is kept goes by it. */
+  readonly name: string;
+  /** Whether lighting is kept to be shown again on the device. */
+  readonly hasLighting: boolean;
+  /** How many profiles the device has. */
+  readonly profiles: number;
+}
+
 /** The brightness values a device accepts. */
 export interface BrightnessRange {
   readonly min: number;
@@ -76,7 +86,7 @@ export interface Battery {
   readonly millivolts: number;
   /**
    * How full the battery is, in percent: an estimate that the core works
-   * out from the voltage. `null` while the battery is being charged.
+   * out from the voltage. `null` on power from outside, unless it is full.
    */
   readonly percent: number | null;
   /** Where the device takes its power from. All but `battery` mean power from outside. */
@@ -160,9 +170,9 @@ export function toCommandError(reason: unknown): CommandError {
 }
 
 /**
- * The twelve commands of the application core: ten for the lighting, one
- * that reads the battery and the firmware of a device and one that ends
- * the application.
+ * The fifteen commands of the application core: eleven for the lighting,
+ * two for what is kept for each device, one that reads the battery and
+ * the firmware of a device and one that ends the application.
  *
  * This is everything the user interface can ask for. Each call is checked
  * again in the core, which never takes bytes or device paths from here.
@@ -180,6 +190,20 @@ export class Lighting {
    */
   scanIsDue(): Promise<boolean> {
     return invoke<boolean>('scan_is_due');
+  }
+
+  /** The devices that lighting or profiles are kept for. */
+  knownDevices(): Promise<KnownDevice[]> {
+    return invoke<KnownDevice[]>('known_devices');
+  }
+
+  /**
+   * Gives up the lighting and the profiles that are kept for a device
+   * which the last scan did not find. Returns the devices that something
+   * is kept for then.
+   */
+  forgetDevice(name: string): Promise<KnownDevice[]> {
+    return invoke<KnownDevice[]>('forget_device', { name });
   }
 
   /** Opens a device of the last scan. It shows what was chosen for it last. */

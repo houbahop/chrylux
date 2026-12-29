@@ -32,7 +32,8 @@ const MAX_NAME_CHARS: usize = 255;
 /// The longest name of a profile.
 const MAX_PROFILE_NAME_CHARS: usize = 40;
 
-/// A device has at most this many clusters, by its protocol.
+/// One effect per cluster. `chrylux_lighting::effects` reads at most this
+/// many clusters from a device.
 const MAX_EFFECTS: usize = 16;
 
 /// A zone is named by one byte.
@@ -41,7 +42,7 @@ const MAX_KEY_COLORS: usize = 256;
 /// The version of the form that is written.
 const VERSION: u32 = 2;
 
-/// The version before profiles, which is still read.
+/// The version without profiles, which is read as well.
 const VERSION_WITHOUT_PROFILES: u32 = 1;
 
 /// What is kept for one device.
@@ -66,6 +67,17 @@ impl Device {
     fn is_empty(&self) -> bool {
         self.lighting.is_empty() && self.profiles.is_empty()
     }
+}
+
+/// One device that something is kept for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptDevice<'a> {
+    /// The name the device reports.
+    pub name: &'a str,
+    /// Whether lighting is kept to be shown again on the device.
+    pub has_lighting: bool,
+    /// How many profiles the device has.
+    pub profiles: usize,
 }
 
 /// The lighting the user chose for each device, and the profiles of each
@@ -106,17 +118,38 @@ impl SavedLighting {
         }
     }
 
-    /// The lighting that is kept to be shown again on the device with the
-    /// name `device`.
+    /// The devices something is kept for. The device whose lighting
+    /// changed last comes first.
+    pub fn devices(&self) -> impl Iterator<Item = KeptDevice<'_>> {
+        self.devices.iter().map(|kept| KeptDevice {
+            name: &kept.name,
+            has_lighting: !kept.lighting.is_empty(),
+            profiles: kept.profiles.len(),
+        })
+    }
+
+    /// Gives up everything that is kept for the device named `device`: its
+    /// lighting and its profiles. Returns whether there was anything.
+    pub fn forget(&mut self, device: &str) -> bool {
+        match self.place(device) {
+            Some(place) => {
+                self.devices.remove(place);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The lighting kept to be shown again on the device named `device`.
     pub fn of(&self, device: &str) -> Option<&Lighting> {
         self.device(device)
             .map(|kept| &kept.lighting)
             .filter(|lighting| !lighting.is_empty())
     }
 
-    /// Keeps `lighting` to be shown again on the device with the name
-    /// `device`, in place of what was kept for that. Returns whether that
-    /// changed anything. The profiles of the device stay as they are.
+    /// Keeps `lighting` to be shown again on the device named `device`, in
+    /// place of what was kept for that. Returns whether that changed
+    /// anything. The profiles of the device stay as they are.
     ///
     /// Lighting that is empty is not kept: the device has nothing to show
     /// again then. The same holds for a name or lighting that is beyond
@@ -150,16 +183,14 @@ impl SavedLighting {
         changed
     }
 
-    /// The names of the profiles of the device with the name `device`, in
-    /// their order.
+    /// The names of the profiles of the device named `device`, in order.
     pub fn profiles(&self, device: &str) -> impl Iterator<Item = &str> {
         self.device(device)
             .into_iter()
             .flat_map(|kept| kept.profiles.iter().map(|(name, _)| name.as_str()))
     }
 
-    /// The lighting of the profile `name` of the device with the name
-    /// `device`.
+    /// The lighting of the profile `name` of the device named `device`.
     pub fn profile(&self, device: &str, name: &str) -> Option<&Lighting> {
         self.device(device)?
             .profiles
@@ -168,9 +199,9 @@ impl SavedLighting {
             .map(|(_, lighting)| lighting)
     }
 
-    /// Keeps `lighting` as the profile `name` of the device with the name
-    /// `device`, in place of a profile of that name. Returns whether that
-    /// changed anything.
+    /// Keeps `lighting` as the profile `name` of the device named `device`,
+    /// in place of a profile of that name. Returns whether that changed
+    /// anything.
     pub fn set_profile(
         &mut self,
         device: &str,
@@ -227,8 +258,8 @@ impl SavedLighting {
         }
     }
 
-    /// Gives up the profile `name` of the device with the name `device`.
-    /// Returns whether there was one.
+    /// Gives up the profile `name` of the device named `device`. Returns
+    /// whether there was one.
     pub fn remove_profile(&mut self, device: &str, name: &str) -> bool {
         let Some(place) = self.place(device) else {
             return false;
@@ -245,8 +276,8 @@ impl SavedLighting {
         removed
     }
 
-    /// Reads what [`SavedLighting::to_json`] wrote, also in the form it
-    /// had before there were profiles.
+    /// Reads what [`SavedLighting::to_json`] writes, and the form of
+    /// version 1, which has no profiles.
     ///
     /// Everything else is refused as a whole: nothing is taken from a file
     /// of which a part is not understood.
@@ -443,7 +474,7 @@ struct ProfileEntry {
     keys: Vec<Object<KeyEntry>>,
 }
 
-/// The whole file in the form before there were profiles.
+/// The whole file in the form of version 1, without profiles.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DocumentWithoutProfiles {
@@ -490,7 +521,6 @@ struct EffectEntry {
     effect: Object<SavedEffect>,
 }
 
-/// An effect with its settings.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum SavedEffect {
@@ -739,6 +769,38 @@ pub(crate) mod tests {
     }
 
     const STATIC: &str = r##"{"cluster":0,"effect":{"kind":"static","color":"#ff0000"}}"##;
+
+    #[test]
+    fn devices_are_listed_with_what_is_kept_for_them_and_can_be_forgotten() {
+        let mut saved = SavedLighting::default();
+        assert_eq!(saved.devices().count(), 0);
+        saved.set_profile("Mouse", "Work", &static_red()).unwrap();
+        saved.set_profile("Mouse", "Play", &static_red()).unwrap();
+        saved.set("Kb", &static_red());
+        let kept = |name, has_lighting, profiles| KeptDevice {
+            name,
+            has_lighting,
+            profiles,
+        };
+        // The device whose lighting changed last comes first.
+        assert_eq!(
+            saved.devices().collect::<Vec<_>>(),
+            [kept("Kb", true, 0), kept("Mouse", false, 2)]
+        );
+
+        // A device that is not kept leaves everything as it is.
+        assert!(!saved.forget("Other"));
+        assert_eq!(saved.devices().count(), 2);
+
+        assert!(saved.forget("Mouse"));
+        assert_eq!(saved.devices().collect::<Vec<_>>(), [kept("Kb", true, 0)]);
+        assert_eq!(saved.profiles("Mouse").count(), 0);
+        assert_eq!(saved.of("Kb"), Some(&static_red()));
+        // What is written holds nothing of the forgotten device.
+        let written = String::from_utf8(saved.to_json().unwrap()).unwrap();
+        assert!(!written.contains("Mouse"));
+        assert_eq!(read(&written), Ok(saved));
+    }
 
     #[test]
     fn lighting_is_written_in_a_fixed_form_and_read_back() {
@@ -1045,7 +1107,7 @@ pub(crate) mod tests {
             one_device(STATIC, "")
         );
 
-        // It is as strict as it was.
+        // This form is read as strictly as the form of version 2.
         for json in [
             r#"{"version":1,"devices":[{"name":"Kb","effects":[],"keys":[]}]}"#.to_owned(),
             format!(r#"{{"version":1,"devices":[{{"name":"Kb","effects":[{STATIC}]}}]}}"#),
@@ -1076,14 +1138,15 @@ pub(crate) mod tests {
         assert!(saved.set("A", &static_red()));
         assert!(!saved.set("A", &static_red()));
         assert!(saved.set("B", &off));
-        // The same lighting, and the device is no longer the last one.
+        // The same lighting, but B was set since: A is the one that
+        // changed last again.
         assert!(saved.set("A", &static_red()));
         assert!(saved.set("A", &off));
         assert_eq!(saved.of("A"), Some(&off));
         assert_eq!(saved.of("B"), Some(&off));
         assert_eq!(saved.devices.len(), 2);
 
-        // Nothing to show again: the device is no longer kept.
+        // Nothing to show again: the device is dropped.
         assert!(saved.set("A", &Lighting::default()));
         assert!(!saved.set("A", &Lighting::default()));
         assert_eq!(saved.of("A"), None);

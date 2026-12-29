@@ -7,19 +7,26 @@
 //! there and waits for the result without blocking the window. Commands are
 //! therefore handled one after the other, in the order they arrive.
 //!
-//! While a device shows lighting of the host, the worker also looks a few
-//! times a second whether the device sent an event, and shows the lighting
-//! again if the device took it back. No command is needed for that, so it
-//! also happens while the window is closed.
+//! Between commands the worker does by itself what needs no command, so
+//! that it also happens while the window is closed:
 //!
-//! Every few seconds the worker also looks at which interfaces are
-//! connected, without sending anything for it. If the connection of the
-//! open device went, or the device came on another one, it notes that a
-//! scan is due, and the user interface asks for that note. A device that
-//! goes from its receiver to a cable is found again that way.
-//!
-//! The worker also keeps what the user chose for each device, see
-//! [`crate::kept`], and writes it to its file when no command waits.
+//! - While a device shows lighting of the host, it looks a few times a
+//!   second whether the device sent an event, and shows the lighting again
+//!   if the device took it back.
+//! - Every few seconds it looks at which interfaces are connected, see
+//!   [`Controller::scan_is_due`]. If the connection of the open device
+//!   went, or the device came on another one, it notes that a scan is due,
+//!   and the user interface asks for that note. A device that goes from
+//!   its receiver to a cable is found again that way.
+//! - After a scan that found no device it listens to the interfaces,
+//!   without sending anything. A wireless device that wakes up changes
+//!   nothing in the connected interfaces, but its receiver says on its own
+//!   when a device links to it. The worker then looks for devices, and
+//!   notes that a scan is due if it finds one. It also looks a few times
+//!   without having heard anything, for a device that linked while a scan
+//!   was reading.
+//! - It writes what the user chose for each device to its file, see
+//!   [`crate::kept`].
 //!
 //! Only a few commands can wait for the worker. The user interface sends
 //! one at a time, so more than that is not its normal use, and a command
@@ -33,15 +40,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use chrylux_control::{Controller, DeviceId, Session};
+use chrylux_control::{ControlError, Controller, DeviceId, DeviceSummary, Session};
 use chrylux_store::LightingFile;
 use chrylux_transport::Transport;
 use tauri::State;
 use tauri::async_runtime::Receiver;
 
 use crate::dto::{
-    AboutView, CommandError, DeviceEntry, DeviceView, EffectSettings, KeyColorInput, LightingView,
-    ProfileMarks, ProfileShownView, ShownView, StateView, key_colors,
+    AboutView, CommandError, DeviceEntry, DeviceView, EffectSettings, KeyColorInput,
+    KnownDeviceView, LightingView, ProfileMarks, ProfileShownView, ShownView, StateView,
+    key_colors,
 };
 use crate::kept::Kept;
 
@@ -56,6 +64,77 @@ const ATTEND_EVERY: Duration = Duration::from_millis(250);
 /// connected.
 const LOOK_EVERY: Duration = Duration::from_secs(3);
 
+/// How long the worker waits for a command before it reads what the
+/// interfaces sent that it listens to.
+const LISTEN_EVERY: Duration = Duration::from_millis(500);
+
+/// How long after a scan that found no device the worker looks for
+/// devices again by itself. Before each further time it waits twice as
+/// long as before the last.
+const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(1);
+
+/// How many times the worker looks for devices again by itself after a
+/// scan that found none: after 1, 3, 7, 15 and 31 seconds.
+const LOOKS_AGAIN: u8 = 5;
+
+/// How many times it looks at least after a receiver said that a device
+/// linked to it: after 1 and 3 seconds.
+const LOOKS_AFTER_LINK: u8 = 2;
+
+/// When the worker looks for devices again by itself, if it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Again(Option<NextLook>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NextLook {
+    at: Instant,
+    /// How long the wait for this look is.
+    wait: Duration,
+    /// How many looks are left, this one among them.
+    left: u8,
+}
+
+impl Again {
+    /// After a scan that found no device.
+    fn begin(now: Instant) -> Self {
+        Self(Some(NextLook {
+            at: now + LOOK_AGAIN_AFTER,
+            wait: LOOK_AGAIN_AFTER,
+            left: LOOKS_AGAIN,
+        }))
+    }
+
+    /// How long until the next look, if there is one.
+    fn due_in(self, now: Instant) -> Option<Duration> {
+        self.0.map(|next| next.at.saturating_duration_since(now))
+    }
+
+    fn is_due(self, now: Instant) -> bool {
+        self.due_in(now) == Some(Duration::ZERO)
+    }
+
+    /// After a receiver said that a device linked to it: the waits start
+    /// anew, and there are at least the looks for that.
+    fn hurry(self, now: Instant) -> Self {
+        let left = self.0.map_or(0, |next| next.left);
+        Self(Some(NextLook {
+            at: now + LOOK_AGAIN_AFTER,
+            wait: LOOK_AGAIN_AFTER,
+            left: left.max(LOOKS_AFTER_LINK),
+        }))
+    }
+
+    /// After a look that found no device either: the next one comes after
+    /// twice the wait, unless this was the last.
+    fn later(self, now: Instant) -> Self {
+        Self(self.0.filter(|next| next.left > 1).map(|next| NextLook {
+            at: now + next.wait * 2,
+            wait: next.wait * 2,
+            left: next.left - 1,
+        }))
+    }
+}
+
 /// What the worker owns: the devices, and what is kept of their lighting.
 #[derive(Debug)]
 struct Core {
@@ -69,6 +148,57 @@ struct Core {
     look_at: Instant,
     /// Set when a look found that a scan is due, until the next scan.
     scan_due: Arc<AtomicBool>,
+    connected: Connected,
+    again: Again,
+}
+
+/// The names of the devices that the last scan found.
+///
+/// A scan that could not read the name of a device lists it under a
+/// general one, and what is kept for a device goes by the name it reported
+/// when it was opened. Both names count for a device, until the next scan.
+#[derive(Debug, Default)]
+struct Connected(Vec<ConnectedDevice>);
+
+#[derive(Debug)]
+struct ConnectedDevice {
+    id: DeviceId,
+    /// The name the scan listed the device with.
+    listed: String,
+    /// The name the device reported when it was opened last, if it was
+    /// opened and reported one.
+    reported: Option<String>,
+}
+
+impl Connected {
+    fn of(found: &[DeviceSummary]) -> Self {
+        Self(
+            found
+                .iter()
+                .map(|device| ConnectedDevice {
+                    id: device.id,
+                    listed: device.name.clone(),
+                    reported: None,
+                })
+                .collect(),
+        )
+    }
+
+    /// Notes the name that the device `id` of the scan reported when it
+    /// was opened.
+    fn opened(&mut self, id: DeviceId, reported: Option<&str>) {
+        let device = self.0.iter_mut().find(|device| device.id == id);
+        if let (Some(device), Some(name)) = (device, reported) {
+            device.reported = Some(name.to_owned());
+        }
+    }
+
+    /// Whether a device of the scan has the name `name`.
+    fn has(&self, name: &str) -> bool {
+        self.0
+            .iter()
+            .any(|device| device.listed == name || device.reported.as_deref() == Some(name))
+    }
 }
 
 /// One piece of work for the worker.
@@ -124,6 +254,8 @@ impl AppState {
                     last_profile: None,
                     look_at: Instant::now(),
                     scan_due: due,
+                    connected: Connected::default(),
+                    again: Again::default(),
                 };
                 // Leaving the loop drops the work that still waits.
                 while let Some(job) = next_job(&inbox, core.wait(Instant::now())) {
@@ -144,6 +276,8 @@ impl AppState {
                         job(&mut core);
                     }
                     core.look(Instant::now());
+                    core.listen(Instant::now());
+                    core.look_again(Instant::now());
                     core.kept.save_if_due(Instant::now());
                 }
                 // The application is ending. The file comes first: handing
@@ -236,20 +370,25 @@ impl AppState {
 }
 
 impl Core {
-    /// How long the worker waits for a command at most, if it has
-    /// something to do without one: looking for events of a device that
-    /// shows lighting of the host, writing what is kept, and looking at
-    /// which interfaces are connected.
+    /// How long the worker waits for a command at most. `None` if it has
+    /// nothing to do without one.
     fn wait(&self, now: Instant) -> Option<Duration> {
         let attend = self.controller.wants_attention().then_some(ATTEND_EVERY);
+        let listen = self.controller.listens().then_some(LISTEN_EVERY);
         let look = self
             .controller
             .watches()
             .then(|| self.look_at.saturating_duration_since(now));
-        [attend, self.kept.due_in(now), look]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            attend,
+            listen,
+            self.kept.due_in(now),
+            look,
+            self.again.due_in(now),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Looks at which interfaces are connected if it is time for that, and
@@ -269,15 +408,65 @@ impl Core {
         }
     }
 
+    /// Reads what the interfaces sent that are listened to. If a receiver
+    /// said that a device linked to it, the worker looks for devices in a
+    /// moment: the device may need that long to answer.
+    fn listen(&mut self, now: Instant) {
+        if self.controller.heard_a_device() {
+            self.again = self.again.hurry(now);
+        }
+    }
+
+    /// Looks for devices again if a scan found none and it is time for
+    /// that, and notes that a scan is due if there is one now: the user
+    /// interface scans then, and opens the device.
+    ///
+    /// Only while no device is open, because a scan closes the open one.
+    /// Not while a scan is due anyway: that one starts this anew if it
+    /// finds no device.
+    fn look_again(&mut self, now: Instant) {
+        if !self.again.is_due(now) {
+            return;
+        }
+        if self.controller.open_device().is_some() || self.scan_due.load(Ordering::Acquire) {
+            self.again = Again::default();
+            return;
+        }
+        match self.find() {
+            Ok(found) if !found.is_empty() => {
+                self.again = Again::default();
+                self.scan_due.store(true, Ordering::Release);
+            }
+            // Nothing yet, or the devices could not be listed this time.
+            Ok(_) | Err(_) => self.again = self.again.later(Instant::now()),
+        }
+    }
+
     /// Looks for connected devices with lighting, which closes the open
-    /// one. A scan that was due is this one.
-    fn scan(&mut self) -> Result<Vec<DeviceEntry>, CommandError> {
-        self.last_profile = None;
-        self.scan_due.store(false, Ordering::Release);
+    /// one, and keeps their names.
+    fn find(&mut self) -> Result<Vec<DeviceSummary>, ControlError> {
+        // A scan that fails found no device.
+        self.connected = Connected::default();
         let found = self.controller.scan();
         // The scan took its own look at what is connected.
         self.look_at = Instant::now() + LOOK_EVERY;
-        Ok(found?.into_iter().map(DeviceEntry::from).collect())
+        let found = found?;
+        self.connected = Connected::of(&found);
+        Ok(found)
+    }
+
+    /// The scan of a command, see [`Core::find`]. A scan that was due is
+    /// this one. If it finds no device, the worker looks again by itself
+    /// a few times.
+    fn scan(&mut self) -> Result<Vec<DeviceEntry>, CommandError> {
+        self.last_profile = None;
+        self.scan_due.store(false, Ordering::Release);
+        self.again = Again::default();
+        let found = self.find()?;
+        if found.is_empty() {
+            self.again = Again::begin(Instant::now());
+        }
+        Ok(found.into_iter().map(DeviceEntry::from).collect())
     }
 
     /// Keeps what the open device shows as what the user chose for it.
@@ -348,6 +537,35 @@ fn profile_marks<T: Transport>(
     }
 }
 
+/// The devices that lighting or profiles are kept for, in the order of
+/// their names.
+fn known_views(kept: &Kept) -> Vec<KnownDeviceView> {
+    let mut known: Vec<_> = kept.devices().map(KnownDeviceView::from).collect();
+    known.sort_by(|a, b| a.name.cmp(&b.name));
+    known
+}
+
+/// Gives up everything that is kept for the device with the name `name`,
+/// and returns the devices something is kept for then. A name nothing is
+/// kept for changes nothing.
+///
+/// A device of the last scan is refused, by the names in `connected`: it
+/// may be the open one, which shows what is kept for it, and its next
+/// change would keep that again. Its lighting is given up by handing it
+/// back, and its profiles one by one.
+fn forget_known_device(
+    kept: &mut Kept,
+    connected: &Connected,
+    name: &str,
+    now: Instant,
+) -> Result<Vec<KnownDeviceView>, CommandError> {
+    if connected.has(name) {
+        return Err(CommandError::device_connected());
+    }
+    kept.forget(name, now);
+    Ok(known_views(kept))
+}
+
 /// Waits for the next piece of work. `None` means that the application is
 /// ending.
 ///
@@ -391,6 +609,33 @@ pub fn scan_is_due(state: State<'_, AppState>) -> bool {
     state.scan_due.load(Ordering::Acquire)
 }
 
+/// The devices that lighting or profiles are kept for, connected or not.
+/// Nothing is sent to a device.
+#[tauri::command]
+pub async fn known_devices(
+    state: State<'_, AppState>,
+) -> Result<Vec<KnownDeviceView>, CommandError> {
+    state.run(|core| Ok(known_views(&core.kept))).await
+}
+
+/// Gives up the lighting and the profiles that are kept for the device
+/// with the name `name`, which the last scan did not find. Returns the
+/// devices something is kept for then. Nothing is sent to a device.
+///
+/// The name is compared with the names that are kept and used for nothing
+/// else.
+#[tauri::command]
+pub async fn forget_device(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<Vec<KnownDeviceView>, CommandError> {
+    state
+        .run(move |core| {
+            forget_known_device(&mut core.kept, &core.connected, &name, Instant::now())
+        })
+        .await
+}
+
 /// Opens a device of the last scan and returns what it can do and what it
 /// shows.
 ///
@@ -403,6 +648,7 @@ pub async fn open_device(state: State<'_, AppState>, id: u32) -> Result<DeviceVi
             // Another device may be open from here on.
             core.last_profile = None;
             let session = core.controller.open(DeviceId(id))?;
+            core.connected.opened(DeviceId(id), session.reported_name());
             let kept = session.reported_name().and_then(|name| core.kept.of(name));
             if let Some(lighting) = kept {
                 match session.show_lighting(lighting) {
@@ -626,7 +872,6 @@ pub async fn delete_profile(
 /// bring it back: without it, such a desktop would have no way to quit.
 #[tauri::command]
 pub fn quit(app: tauri::AppHandle) {
-    // Ends the event loop, which hands the lighting back.
     app.exit(0);
 }
 
@@ -724,6 +969,136 @@ mod tests {
     fn on_both(color: Rgb) -> Lighting {
         let effect = Effect::Static { color };
         Lighting::new(BTreeMap::from([(0, effect), (1, effect)]), BTreeMap::new())
+    }
+
+    #[test]
+    fn worker_looks_again_five_times_with_twice_the_wait_each_time() {
+        let start = Instant::now();
+        assert_eq!(Again::default().due_in(start), None);
+        assert!(!Again::default().is_due(start));
+
+        let mut again = Again::begin(start);
+        let mut now = start;
+        let mut waits = Vec::new();
+        while let Some(wait) = again.due_in(now) {
+            assert!(!again.is_due(now));
+            now += wait;
+            assert!(again.is_due(now));
+            waits.push(wait.as_secs());
+            again = again.later(now);
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16]);
+        assert_eq!(again, Again::default());
+        // A look that is late does not bring the next one closer.
+        let late = Again::begin(start).later(start + Duration::from_secs(10));
+        assert_eq!(
+            late.due_in(start + Duration::from_secs(10)),
+            Some(Duration::from_secs(2))
+        );
+    }
+
+    #[test]
+    fn worker_looks_in_a_moment_and_twice_at_least_after_a_device_linked() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        // No look was due: two looks, after 1 and 3 seconds.
+        let again = Again::default().hurry(start);
+        assert_eq!(again.due_in(start), Some(second));
+        let again = again.later(start + second);
+        assert_eq!(again.due_in(start + second), Some(2 * second));
+        assert_eq!(again.later(start + 3 * second), Again::default());
+
+        // Looks that were due later come earlier, and none is lost.
+        let waiting = Again::begin(start).later(start).later(start).later(start);
+        assert_eq!(waiting.due_in(start), Some(8 * second));
+        let hurried = waiting.hurry(start);
+        assert_eq!(hurried.due_in(start), Some(second));
+        assert_eq!(hurried.later(start).later(start), Again::default());
+        let all = Again::begin(start).hurry(start + second);
+        assert_eq!(all, Again::begin(start + second));
+    }
+
+    #[test]
+    fn known_devices_say_what_is_kept_for_each_in_the_order_of_the_names() {
+        let now = Instant::now();
+        let mut kept = Kept::load(None);
+        assert_eq!(known_views(&kept), []);
+        kept.save_profile("Mouse", "Work", &lighting(RED), now)
+            .unwrap();
+        kept.note(Some("Kb"), &lighting(RED), now);
+        kept.note(Some("Headset"), &lighting(RED), now);
+        let view = |name: &str, has_lighting, profiles| KnownDeviceView {
+            name: name.to_owned(),
+            has_lighting,
+            profiles,
+        };
+
+        assert_eq!(
+            known_views(&kept),
+            [
+                view("Headset", true, 0),
+                view("Kb", true, 0),
+                view("Mouse", false, 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn device_that_is_not_connected_is_forgotten_and_a_connected_one_is_not() {
+        let directory = TestDirectory::new("forget");
+        let now = Instant::now();
+        let mut kept = Kept::load(Some(directory.file()));
+        kept.save_profile("Mouse", "Work", &lighting(RED), now)
+            .unwrap();
+        kept.note(Some("Kb"), &lighting(RED), now);
+        kept.save();
+        let found = |id, name: &str| DeviceSummary {
+            id: DeviceId(id),
+            name: name.to_owned(),
+        };
+        let connected = Connected::of(&[found(1, "Kb")]);
+
+        // The connected device keeps everything.
+        let refused = forget_known_device(&mut kept, &connected, "Kb", now).unwrap_err();
+        assert_eq!(refused.code, "device_connected");
+        assert_eq!(kept.of("Kb"), Some(&lighting(RED)));
+        assert_eq!(kept.due_in(now), None);
+
+        // A scan that could not read the name of the keyboard lists it
+        // under a general one. Nothing says yet that it is this one.
+        let mut unread = Connected::of(&[found(1, "Logitech device"), found(2, "Pad")]);
+        assert!(!unread.has("Kb"));
+        // Opened, it reported its name, and keeps everything from then on,
+        // also while another device is open and after one without a name.
+        unread.opened(DeviceId(1), Some("Kb"));
+        unread.opened(DeviceId(2), Some("Pad"));
+        unread.opened(DeviceId(1), None);
+        let refused = forget_known_device(&mut kept, &unread, "Kb", now).unwrap_err();
+        assert_eq!(refused.code, "device_connected");
+        assert!(unread.has("Logitech device"));
+        assert_eq!(kept.of("Kb"), Some(&lighting(RED)));
+        assert_eq!(kept.due_in(now), None);
+        // A device that is not one of the scan adds no name.
+        unread.opened(DeviceId(3), Some("Mouse"));
+        assert!(!unread.has("Mouse"));
+
+        // A name nothing is kept for changes nothing.
+        let known = forget_known_device(&mut kept, &connected, "Other", now).unwrap();
+        assert_eq!(known.len(), 2);
+        assert_eq!(kept.due_in(now), None);
+
+        let known = forget_known_device(&mut kept, &connected, "Mouse", now).unwrap();
+        assert_eq!(
+            known.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(),
+            ["Kb"]
+        );
+        assert!(kept.profiles("Mouse").is_empty());
+        // The file follows, and the next start reads it without the device.
+        assert!(kept.due_in(now).is_some());
+        kept.save();
+        let read = Kept::load(Some(directory.file()));
+        assert_eq!(read.devices().count(), 1);
+        assert_eq!(read.of("Kb"), Some(&lighting(RED)));
     }
 
     #[test]

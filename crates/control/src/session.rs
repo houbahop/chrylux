@@ -85,9 +85,8 @@ pub struct Shown {
     /// Whether the host took control of the lighting for this effect.
     ///
     /// It does for the first effect, and again after the device took the
-    /// lighting back on its own, as it does when no key was pressed for
-    /// some time. Effects shown before that are gone then, on every
-    /// cluster.
+    /// lighting back on its own. Effects shown before that are gone then,
+    /// on every cluster.
     pub took_control: bool,
 }
 
@@ -112,10 +111,8 @@ pub struct State {
 /// [`Session::show_lighting`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Lighting {
-    /// The effect of each cluster, by the index of the cluster.
     effects: BTreeMap<u8, Effect>,
-    /// The colors of single keys, by zone. Empty while the keys show an
-    /// effect.
+    /// Empty while the keys show an effect.
     key_colors: BTreeMap<u8, Rgb>,
 }
 
@@ -192,15 +189,13 @@ pub struct Session<T: Transport> {
     look_again: Option<Instant>,
     /// Until when no events are taken, after the transport failed.
     listen_from: Option<Instant>,
-    /// Whether the device sent an event since its name was last compared.
-    /// A device sends one when it is in reach again, and by then it can be
-    /// another device.
+    /// Whether the name is compared before the next request. The device
+    /// can be another one once it sent an event, as it does when it is in
+    /// reach again, or once a request to it failed.
     in_doubt: bool,
-    /// Whether another device answered in place of the one the session
-    /// was opened with. Nothing is sent from then on.
+    /// See [`Session::is_gone`].
     gone: bool,
     /// The parts of the device that have a version, once they were read.
-    /// They are read again after the device was out of reach.
     firmware: Option<Vec<Part>>,
     /// Whether the session was closed. Dropping it sends nothing then.
     closed: bool,
@@ -262,10 +257,10 @@ impl<T: Transport> Session<T> {
 
     /// Reads the state of the device.
     ///
-    /// A device can take the lighting back on its own, for example when it
-    /// is switched off and on. The session notices that here and no longer
-    /// counts the host as in control. What was shown is not shown again
-    /// then: whoever asked knows from the answer that it is gone.
+    /// If the device took the lighting back on its own, for example when
+    /// it was switched off and on, the host stops counting as in control
+    /// here. What was shown is not shown again then: whoever asked knows
+    /// from the answer that it is gone.
     pub fn state(&mut self) -> Result<State, ControlError> {
         self.verify()?;
         Self::notice_lost_control(&mut self.device, &mut self.before)?;
@@ -334,9 +329,8 @@ impl<T: Transport> Session<T> {
     ///
     /// The host takes control of the lighting first, unless it has it
     /// already. Whether it still has it, and whether the device still shows
-    /// what it is sent, is asked from the device each time, because a
-    /// device can take the lighting back on its own. A cluster
-    /// the device does not have, an effect the cluster does not list and a
+    /// what it is sent, is asked from the device each time. A cluster the
+    /// device does not have, an effect the cluster does not list and a
     /// period outside the limits are refused before anything is sent,
     /// control included.
     pub fn show_effect(&mut self, cluster: u8, effect: Effect) -> Result<Shown, ControlError> {
@@ -358,10 +352,8 @@ impl<T: Transport> Session<T> {
         };
         let shown = effects::set_effect(&mut self.device, target, effect);
         let on_keys = target.location() == Location::Primary;
-        // An effect on the keys takes the place of their colors. Not so if
-        // the device answered with a refusal, or if the effect was not
-        // sent: then the keys are as before. After any other failure the
-        // effect may be shown all the same.
+        // An effect on the keys takes the place of their colors, unless
+        // the request left the keys as they were.
         if on_keys && !was_refused(&shown) {
             self.key_colors_shown = false;
         }
@@ -386,9 +378,8 @@ impl<T: Transport> Session<T> {
     /// keyboard shows key colors on top of a static effect and not on top
     /// of a moving one, so the keys are made dark first unless they show
     /// key colors already. From then on, zones that are not named keep
-    /// what they show. A zone the device does
-    /// not have and a zone that is named twice are refused before anything
-    /// is sent, control included.
+    /// what they show. A zone the device does not have and a zone that is
+    /// named twice are refused before anything is sent, control included.
     pub fn show_key_colors(&mut self, colors: &[(u8, Rgb)]) -> Result<Shown, ControlError> {
         self.put_key_colors(colors, false)
     }
@@ -426,8 +417,8 @@ impl<T: Transport> Session<T> {
                 });
             if let Some(keys) = keys {
                 let shown = effects::set_effect(&mut self.device, keys, dark);
-                // The keys keep their colors only if the device refused
-                // the effect or if it was not sent.
+                // Like any effect on the keys, the dark one takes the place
+                // of their colors.
                 if !was_refused(&shown) {
                     self.key_colors_shown = false;
                 }
@@ -492,10 +483,9 @@ impl<T: Transport> Session<T> {
     /// `wanted` has none afterwards. On a keyboard whose keys have no
     /// static effect they cannot be made dark, and keys that had a color
     /// keep it: `wanted` is not shown in full then either. A cluster that
-    /// `wanted` does not name
-    /// keeps what it shows. So do the keys, with their colors, if `wanted`
-    /// has neither an effect nor colors for them, or if a part of `wanted`
-    /// fails before their turn.
+    /// `wanted` does not name keeps what it shows. So do the keys, with
+    /// their colors, if `wanted` has neither an effect nor colors for them,
+    /// or if a part of `wanted` fails before their turn.
     ///
     /// The lighting can come from a file, so all of it is checked against
     /// what the device reported before anything is sent: if the device
@@ -692,8 +682,7 @@ impl<T: Transport> Session<T> {
         Ok(true)
     }
 
-    /// Whether the device shows its own lighting although the host is in
-    /// control.
+    /// Asks the device for what [`State::suspended`] says.
     fn suspended(&mut self) -> Result<bool, ControlError> {
         Ok(self.before.is_some()
             && self.capabilities.power
@@ -710,12 +699,12 @@ impl<T: Transport> Session<T> {
     /// Makes sure that the device is still the one the session was opened
     /// with, before anything is asked of it or written to it.
     ///
-    /// Nothing is asked unless the device sent an event since its name was
-    /// last compared. Then the feature indexes are looked up again, because
-    /// another device has its own, and the name is read. With another name
-    /// or none, the session is gone: it gives up the lighting and the
-    /// control state it had saved, and fails with
-    /// [`ControlError::DeviceChanged`] from then on.
+    /// Nothing is asked unless the device sent an event, or a request to it
+    /// failed, since its name was last compared. Then the feature indexes
+    /// are looked up again, because another device has its own, and the
+    /// name is read. With another name or none, the session is gone: it
+    /// gives up the lighting and the control state it had saved, and fails
+    /// with [`ControlError::DeviceChanged`] from then on.
     ///
     /// A device that reported no name to begin with cannot be compared.
     fn verify(&mut self) -> Result<(), ControlError> {

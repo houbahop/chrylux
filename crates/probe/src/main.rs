@@ -189,7 +189,8 @@ fn probe_interface(transport: &mut HidTransport) {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
-    /// HID++ 2.0 or later: the feature table was printed.
+    /// HID++ 2.0 or later: the name and the feature table were printed,
+    /// as far as the device gave them.
     FeatureSet,
     /// The device speaks HID++ 1.0 only.
     Hidpp10,

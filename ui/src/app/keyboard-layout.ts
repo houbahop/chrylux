@@ -289,7 +289,6 @@ export function nameOf(zone: number): string | undefined {
   return NAMES.get(zone);
 }
 
-/** The keys of a keyboard of the given shape. */
 export function keysOf(shape: Shape): readonly Key[] {
   return [...SHARED, ...(shape === 'iso' ? ISO : ANSI)];
 }

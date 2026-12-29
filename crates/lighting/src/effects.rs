@@ -6,10 +6,8 @@
 //! Each cluster has its own list of effects. An effect is set by its
 //! position in that list, so the list is read from the device first.
 //!
-//! The host sets effects while it is in control of the lighting.
-//! [`HostControl::take`] reads the control state the device is in and
-//! switches to host control. The returned guard puts the device back into
-//! that state when it is released or dropped.
+//! The host sets effects while it is in control of the lighting, see
+//! [`HostControl`].
 
 use chrylux_device::{Device, DeviceError};
 use chrylux_hidpp::Hidpp20Error;
@@ -163,7 +161,6 @@ impl Effect {
         }
     }
 
-    /// The ten parameter bytes of the effect.
     fn params(&self) -> Result<[u8; 10], LightingError> {
         let mut params = [0u8; 10];
         match *self {
@@ -449,9 +446,7 @@ pub struct HostControl<'a, T: Transport> {
 }
 
 impl<'a, T: Transport> HostControl<'a, T> {
-    /// Reads the control state of the device, then puts the host in control.
-    ///
-    /// Fails like [`take_control`], which does the work.
+    /// Takes control as [`take_control`] does, and fails like it.
     pub fn take(device: &'a mut Device<T>) -> Result<Self, LightingError> {
         let previous = take_control(device)?;
         Ok(Self {

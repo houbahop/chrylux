@@ -221,12 +221,10 @@ export class KeysCard {
     }
   }
 
-  /** Gives one key the chosen color. */
   protected paintKey(zone: number): void {
     this.emit((current) => (current === zone ? this.paint() : null));
   }
 
-  /** Gives every key the chosen color. */
   protected paintAll(): void {
     this.emit(() => this.paint());
   }

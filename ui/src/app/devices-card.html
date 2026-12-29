@@ -1,0 +1,99 @@
+<section class="flex min-w-0 flex-col gap-4 rounded-2xl border border-ink-700 bg-ink-900 p-5">
+  <h2 class="text-sm font-semibold tracking-wide text-ink-200 uppercase">Devices</h2>
+  <ul class="flex flex-col gap-2">
+    @for (row of rows(); track row.key) {
+      <li
+        class="flex min-h-14 flex-col justify-center gap-2 rounded-xl border px-3 py-2"
+        [class.border-sun-400]="row.id !== null && row.id === selectedId()"
+        [class.bg-ink-800]="row.id !== null && row.id === selectedId()"
+        [class.border-ink-700]="row.id === null || row.id !== selectedId()"
+        [attr.aria-current]="row.id !== null && row.id === selectedId() ? 'true' : null"
+      >
+        <div class="flex items-center gap-2">
+          <div class="mr-auto min-w-0">
+            <p
+              class="line-clamp-2 text-sm font-semibold break-words"
+              [class.text-ink-400]="row.id === null"
+              [attr.title]="row.name"
+            >
+              {{ row.name }}
+            </p>
+            <p class="flex items-baseline gap-1.5 text-xs text-ink-400">
+              <span
+                class="h-1.5 w-1.5 shrink-0 -translate-y-px rounded-full"
+                [class.bg-emerald-400]="row.id !== null"
+                [class.bg-ink-600]="row.id === null"
+                aria-hidden="true"
+              ></span>
+              @if (row.id !== null) {
+                Connected
+              } @else {
+                Not connected, {{ keptText(row) }}
+              }
+            </p>
+          </div>
+          @if (row.id !== null) {
+            @if (row.id === selectedId()) {
+              <span
+                class="shrink-0 rounded-full bg-sun-400 px-3 py-1 text-xs font-bold text-ink-950"
+              >
+                Selected
+              </span>
+            } @else {
+              <button
+                type="button"
+                class="shrink-0 rounded-lg border border-ink-600 px-3 py-1.5 text-sm font-medium hover:bg-ink-700 disabled:opacity-40"
+                [attr.aria-label]="'Select ' + row.name"
+                [disabled]="disabled()"
+                (click)="selected.emit(row.id)"
+              >
+                Select
+              </button>
+            }
+          } @else if (confirming() !== row.key) {
+            <button
+              type="button"
+              class="shrink-0 rounded-lg px-2 py-1.5 text-sm text-ink-400 hover:bg-ink-700 hover:text-ink-50 disabled:opacity-40"
+              [attr.aria-label]="'Remove ' + row.name"
+              [disabled]="disabled()"
+              (click)="askToRemove(row)"
+            >
+              Remove
+            </button>
+          }
+        </div>
+        @if (confirming() === row.key) {
+          <div class="flex flex-col gap-2" role="group">
+            <p class="text-xs text-ink-200">
+              Remove the {{ keptText(row) }} of this device? This cannot be undone.
+            </p>
+            <div class="flex justify-end gap-2">
+              <button
+                type="button"
+                class="rounded-lg border border-red-500/60 px-3 py-1.5 text-sm font-medium text-red-100 hover:bg-red-500/20 disabled:opacity-40"
+                [attr.aria-label]="'Remove ' + row.name + ' for good'"
+                [disabled]="disabled()"
+                (click)="remove(row)"
+              >
+                Remove
+              </button>
+              <button
+                type="button"
+                class="rounded-lg border border-ink-600 px-3 py-1.5 text-sm font-medium hover:bg-ink-700"
+                (click)="keep()"
+              >
+                Keep
+              </button>
+            </div>
+          </div>
+        }
+      </li>
+    }
+  </ul>
+  @if (someNotConnected()) {
+    <p class="text-xs text-ink-400">
+      A device with saved lighting or profiles stays in this list while it is not connected. A
+      wireless device that is asleep counts as not connected until it answers a scan.
+    </p>
+  }
+</section>

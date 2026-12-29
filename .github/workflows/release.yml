@@ -63,8 +63,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The version of a release is the one its tag names. It is set in
-      # the checkout of this job, and nothing is committed.
       - name: Set the version that the tag names
         if: github.ref_type == 'tag'
         shell: bash
@@ -115,8 +113,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The version of a release is the one its tag names. It is set in
-      # the checkout of this job, and nothing is committed.
       - name: Set the version that the tag names
         if: github.ref_type == 'tag'
         shell: bash

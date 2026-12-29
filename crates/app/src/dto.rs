@@ -11,7 +11,7 @@ use chrylux_info::battery::{Battery, Supply};
 use chrylux_info::firmware::{Kind, Part};
 use chrylux_lighting::Rgb;
 use chrylux_lighting::effects::{Cluster, Effect, Location, MAX_PERIOD_MS, MIN_PERIOD_MS};
-use chrylux_store::ProfileError;
+use chrylux_store::{KeptDevice, ProfileError};
 use serde::{Deserialize, Serialize};
 
 /// One device with lighting that a scan found.
@@ -20,7 +20,6 @@ pub struct DeviceEntry {
     /// The ID to open the device with. It names a device of the last scan
     /// and nothing outside the application.
     pub id: u32,
-    /// Name of the device.
     pub name: String,
 }
 
@@ -33,12 +32,32 @@ impl From<DeviceSummary> for DeviceEntry {
     }
 }
 
+/// One device that lighting or profiles are kept for, connected or not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownDeviceView {
+    /// The name the device reports. What is kept goes by it.
+    pub name: String,
+    /// Whether lighting is kept to be shown again on the device.
+    pub has_lighting: bool,
+    /// How many profiles the device has.
+    pub profiles: usize,
+}
+
+impl From<KeptDevice<'_>> for KnownDeviceView {
+    fn from(kept: KeptDevice<'_>) -> Self {
+        Self {
+            name: kept.name.to_owned(),
+            has_lighting: kept.has_lighting,
+            profiles: kept.profiles,
+        }
+    }
+}
+
 /// The brightness values a device accepts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrightnessView {
-    /// Lowest brightness.
     pub min: u16,
-    /// Highest brightness.
     pub max: u16,
     /// The values the device tells apart, lowest first. Empty if it does
     /// not report any: then every value of the range can be asked for.
@@ -131,12 +150,11 @@ pub struct StateView {
 pub struct ProfileMarks {
     /// The profile that the device shows.
     pub active: Option<String>,
-    /// The profile that was shown or saved last and is no longer shown.
+    /// The profile that was shown or saved last, if the device shows none.
     pub changed: Option<String>,
 }
 
 impl StateView {
-    /// The view of the state of a device and of the marks of its profiles.
     pub fn new(state: State, marks: ProfileMarks) -> Self {
         Self {
             host_in_control: state.host_in_control,
@@ -162,11 +180,10 @@ pub struct AboutView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatteryView {
-    /// The voltage in millivolts.
     pub millivolts: u16,
     /// An estimate of how full the battery is, in percent, worked out from
-    /// the voltage. `None` while the battery is being charged, when the
-    /// voltage does not say it.
+    /// the voltage. `None` on power from outside, unless the battery is
+    /// full: the voltage does not say it then.
     pub percent: Option<u8>,
     /// Where the device takes its power from: `battery`, `charging`,
     /// `full`, `notCharging` or `unknown`. The last four mean power from
@@ -250,11 +267,9 @@ impl From<Shown> for ShownView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceView {
-    /// Name of the device.
     pub name: String,
-    /// The brightness values the device accepts, if it has a brightness.
+    /// `None` for a device without a brightness.
     pub brightness: Option<BrightnessView>,
-    /// The clusters of the device.
     pub clusters: Vec<ClusterView>,
     /// The zones whose color can be set one by one: keys and other single
     /// lights. Empty if the device has none.
@@ -263,7 +278,6 @@ pub struct DeviceView {
     pub min_period_ms: u16,
     /// Longest period of an animated effect, in milliseconds.
     pub max_period_ms: u16,
-    /// The state of the device.
     pub state: StateView,
     /// What the device shows of the application: nothing, or what was kept
     /// for it and is shown again.
@@ -278,7 +292,6 @@ pub struct DeviceView {
 pub struct ClusterEffectView {
     /// The index of the cluster.
     pub cluster: u8,
-    /// The effect with its settings.
     pub effect: EffectSettings,
 }
 
@@ -326,8 +339,6 @@ impl From<&Lighting> for LightingView {
 }
 
 impl DeviceView {
-    /// The view of a device from what it reported, the state it is in,
-    /// the lighting it shows and the names of its profiles.
     pub fn new(
         capabilities: &Capabilities,
         state: StateView,
@@ -364,23 +375,21 @@ impl DeviceView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EffectSettings {
-    /// Lights off. A variant with braces, so that unknown fields are
-    /// rejected here as well.
+    /// A variant with braces, so that unknown fields are rejected here as
+    /// well.
     Off {},
-    /// One fixed color.
     Static {
-        /// The color as `#rrggbb`.
+        /// The color as `#rrggbb`. The `#` can be left out in what comes
+        /// in.
         color: String,
     },
-    /// One color fading in and out.
     Breathe {
-        /// The color as `#rrggbb`.
+        /// The color, as for `Static`.
         color: String,
         /// Length of one cycle in milliseconds.
         #[serde(rename = "periodMs")]
         period_ms: u16,
     },
-    /// All colors in turn.
     Cycle {
         /// Length of one cycle in milliseconds.
         #[serde(rename = "periodMs")]
@@ -522,7 +531,6 @@ impl From<ProfileError> for CommandError {
 }
 
 impl CommandError {
-    /// The error for a profile that the open device does not have.
     pub fn unknown_profile() -> Self {
         Self {
             code: "unknown_profile",
@@ -542,7 +550,14 @@ impl CommandError {
         }
     }
 
-    /// The error for profiles on a device that reports no name.
+    pub fn device_connected() -> Self {
+        Self {
+            code: "device_connected",
+            message: "a device of this name is connected, and what is kept for a connected device is not removed as a whole"
+                .to_owned(),
+        }
+    }
+
     pub fn no_profiles() -> Self {
         Self {
             code: "no_profiles",

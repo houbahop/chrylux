@@ -64,7 +64,7 @@ pub struct Part {
     pub number: u8,
     /// The second number of the version, as the device sent it.
     pub revision: u8,
-    /// The build.
+    /// The build number of the firmware.
     pub build: u16,
     /// Whether this is the firmware the device runs at the moment.
     pub active: bool,

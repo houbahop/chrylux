@@ -15,6 +15,9 @@
 //! the open device shows, and never from what the user interface sends,
 //! which is the name alone.
 //!
+//! The user can also give up everything that is kept for a device, by its
+//! name: see the command that forgets a device.
+//!
 //! The file is written a moment after a change and not with each one, so
 //! that a color that is dragged does not write a file many times a second.
 //! It is written once more when the application ends.
@@ -22,7 +25,7 @@
 use std::time::{Duration, Instant};
 
 use chrylux_control::Lighting;
-use chrylux_store::{LightingFile, ProfileError, SavedLighting};
+use chrylux_store::{KeptDevice, LightingFile, ProfileError, SavedLighting};
 
 /// How long a change waits to be written, for more changes to come.
 const SAVE_AFTER: Duration = Duration::from_secs(1);
@@ -80,12 +83,10 @@ impl Kept {
         }
     }
 
-    /// The names of the profiles of the device with the name `device`.
     pub fn profiles(&self, device: &str) -> Vec<String> {
         self.saved.profiles(device).map(str::to_owned).collect()
     }
 
-    /// The lighting of the profile `name` of the device.
     pub fn profile(&self, device: &str, name: &str) -> Option<&Lighting> {
         self.saved.profile(device, name)
     }
@@ -108,6 +109,19 @@ impl Kept {
     /// Gives up the profile `name` of the device, if there is one.
     pub fn delete_profile(&mut self, device: &str, name: &str, now: Instant) {
         if self.saved.remove_profile(device, name) {
+            self.unsaved_since.get_or_insert(now);
+        }
+    }
+
+    /// The devices something is kept for.
+    pub fn devices(&self) -> impl Iterator<Item = KeptDevice<'_>> {
+        self.saved.devices()
+    }
+
+    /// Gives up everything that is kept for the device with the name
+    /// `device`: its lighting and its profiles.
+    pub fn forget(&mut self, device: &str, now: Instant) {
+        if self.saved.forget(device) {
             self.unsaved_since.get_or_insert(now);
         }
     }

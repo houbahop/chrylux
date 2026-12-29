@@ -29,9 +29,9 @@ use chrylux_hidpp::{ErrorReply, Frame, FrameError, Hidpp20Error, ReportKind};
 use chrylux_policy::{DenyReason, FeatureId, Verdict, evaluate};
 use chrylux_transport::{Transport, TransportError};
 
-/// Software ID a device handle puts into its requests to recognize its own
-/// replies, until a request stays without a reply, unless it was given
-/// [`SoftwareIds`] to take its IDs from.
+/// Software ID a device handle starts with, unless it was given
+/// [`SoftwareIds`] to take its IDs from. A handle knows its own replies by
+/// the ID of the request.
 pub const SOFTWARE_ID: u8 = 0x0D;
 
 /// Lowest software ID a device handle uses. 0 marks events, and 1 is the ID
@@ -121,7 +121,6 @@ impl SoftwareIds {
             .clone()
     }
 
-    /// The ID of the next request.
     fn current(&self) -> u8 {
         self.shared.current.load(Ordering::Relaxed)
     }
@@ -144,7 +143,6 @@ impl SoftwareIds {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// How many requests stayed without a reply so far.
     fn unanswered(&self) -> u32 {
         self.shared.unanswered.load(Ordering::Relaxed)
     }
@@ -243,11 +241,11 @@ impl FeatureFlags {
 pub struct FeatureEntry {
     /// Index the device assigned to the feature.
     pub index: u8,
-    /// Feature ID.
+    /// ID that names the feature on every device.
     pub id: FeatureId,
     /// Flags reported for the feature.
     pub flags: FeatureFlags,
-    /// Version of the feature.
+    /// Version of the feature, 0 if the reply was too short to carry one.
     pub version: u8,
 }
 
@@ -376,9 +374,9 @@ impl<T: Transport> Device<T> {
     /// Takes the software IDs of the requests from `ids`, which the handle
     /// shares with every other handle that was given the same ones.
     ///
-    /// A reply to one of those handles can still be on its way. The handle
-    /// therefore starts like one with an unanswered request: it pings the
-    /// device before its first request, unless that is a ping itself.
+    /// A reply to one of those handles can still be on its way, so the handle
+    /// pings the device before its first request, unless that is a ping
+    /// itself.
     pub fn with_software_ids(mut self, ids: &SoftwareIds) -> Self {
         self.software_ids = ids.clone();
         self.in_step_at = None;
@@ -444,8 +442,9 @@ impl<T: Transport> Device<T> {
         std::mem::take(&mut self.out_of_reach)
     }
 
-    /// Notes that the device that answers next can be another one, and
-    /// forgets the feature indexes, which that device assigns on its own.
+    /// Notes that the device that answers next can be another one, for
+    /// example one that was paired to the same receiver slot, and forgets
+    /// the feature indexes, which that device assigns on its own.
     fn note_out_of_reach(&mut self) {
         self.indexes.clear();
         self.out_of_reach = true;
@@ -608,10 +607,10 @@ impl<T: Transport> Device<T> {
 
     /// Sends one request and returns its reply.
     ///
-    /// If a request stayed without a reply since the device last echoed a
-    /// ping of this handle, the device is pinged first. That holds for the
-    /// requests of every handle with the same software IDs. Nothing else
-    /// is sent until a ping was answered.
+    /// If a request of any handle with the same software IDs stayed without
+    /// a reply since the device last echoed a ping of this handle, the
+    /// device is pinged first, and nothing else is sent until a ping was
+    /// answered.
     fn exchange(
         &mut self,
         feature_index: u8,
@@ -629,12 +628,8 @@ impl<T: Transport> Device<T> {
         self.round_trip(feature_index, function, params, belongs)
     }
 
-    /// Notes that a request may be out without its reply having been seen.
-    ///
-    /// The feature indexes learned so far are forgotten as well. While a
-    /// device is out of reach, another device can take its place, for
-    /// example by being paired to the same receiver slot, and that device
-    /// assigns its own indexes.
+    /// Notes that a request with `software_id` may be out without its reply
+    /// having been seen.
     fn mark_unanswered(&mut self, software_id: u8) {
         self.in_step_at = None;
         self.software_ids.retire(software_id);
@@ -667,11 +662,10 @@ impl<T: Transport> Device<T> {
         // that fails leaves no request without its reply.
         match self.skip_waiting() {
             Ok(true) => {}
-            // Some still wait, and a reply to this request can be among
-            // them. The next request reads on.
+            // Some still wait, and one that looks like the reply to this
+            // request can be among them. The next request reads on.
             Ok(false) => return Err(DeviceError::TooManyReports),
-            // A transport that failed can come back with another device,
-            // which assigns its own feature indexes.
+            // A transport that failed can come back with another device.
             Err(error) => {
                 self.note_out_of_reach();
                 return Err(error);
@@ -721,8 +715,7 @@ impl<T: Transport> Device<T> {
                 Some(ErrorReply::Hidpp10 { code, .. }) => {
                     // A HID++ 1.0 error comes from a receiver that cannot
                     // reach the device, or from a device without features.
-                    // The device that answers next may be another one, so
-                    // the indexes learned so far are forgotten.
+                    // The device that answers next may be another one.
                     self.note_out_of_reach();
                     return Err(DeviceError::Hidpp10(code));
                 }
@@ -1253,7 +1246,7 @@ mod tests {
         ids.retire(first);
         let second = SoftwareIds::of_this_process().current();
         assert_eq!(second, next_software_id(first));
-        // An ID that is no longer in use is not retired once more.
+        // Retiring an ID that is not the current one changes nothing.
         ids.retire(first);
         assert_eq!(ids.current(), second);
 

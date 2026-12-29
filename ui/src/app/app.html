@@ -53,21 +53,6 @@
         Hand back to the device
       </button>
     }
-    @if (devices().length > 1) {
-      <select
-        #chooser
-        class="rounded-lg border border-ink-700 bg-ink-900 px-3 py-2 text-sm disabled:opacity-50"
-        aria-label="Device"
-        [disabled]="searching()"
-        (change)="select(chooser.value)"
-      >
-        @for (entry of devices(); track entry.id) {
-          <option [value]="entry.id" [selected]="entry.id === selectedId()">
-            {{ entry.name }}
-          </option>
-        }
-      </select>
-    }
     <button
       type="button"
       class="rounded-lg border border-ink-700 bg-ink-900 px-4 py-2 text-sm font-medium hover:bg-ink-700 disabled:opacity-50"
@@ -126,18 +111,36 @@
       >
         <p class="font-medium">No device with lighting answered.</p>
         <p class="mt-2 text-sm text-ink-400">
-          A wireless keyboard that is asleep does not answer. Press a key on it, then scan again.
+          A wireless keyboard that is asleep does not answer. Press a key on it: Chrylux then finds
+          it by itself, or with "Scan again".
         </p>
       </div>
+      @if (deviceRows().length > 0) {
+        <app-devices-card
+          class="mx-auto block w-full max-w-3xl"
+          [rows]="deviceRows()"
+          [selectedId]="selectedId()"
+          (selected)="select($event)"
+          (removed)="forgetDevice($event)"
+        />
+      }
     }
     @case ('ready') {
       @if (device(); as open) {
         <div
-          class="grid items-start gap-5 wide:grid-cols-[23rem_minmax(0,1fr)] wide:grid-rows-[auto_1fr]"
+          class="grid items-start gap-5 wide:grid-cols-[23rem_minmax(0,1fr)] wide:grid-rows-[auto_auto_1fr]"
         >
+          <app-devices-card
+            class="block min-w-0 wide:col-start-1 wide:row-start-1"
+            [rows]="deviceRows()"
+            [selectedId]="selectedId()"
+            (selected)="select($event)"
+            (removed)="forgetDevice($event)"
+          />
+
           @if (profiles(); as names) {
             <section
-              class="flex min-w-0 flex-col gap-4 rounded-2xl border border-ink-700 bg-ink-900 p-5 wide:col-start-1 wide:row-start-1"
+              class="flex min-w-0 flex-col gap-4 rounded-2xl border border-ink-700 bg-ink-900 p-5 wide:col-start-1 wide:row-start-2"
             >
               <h2 class="text-sm font-semibold tracking-wide text-ink-200 uppercase">Profiles</h2>
               @if (names.length > 0) {
@@ -215,7 +218,7 @@
           }
 
           <div
-            class="flex min-w-0 flex-col gap-5 wide:col-start-2 wide:row-span-2 wide:row-start-1"
+            class="flex min-w-0 flex-col gap-5 wide:col-start-2 wide:row-span-3 wide:row-start-1"
           >
             @if (keysPictured()) {
               <app-keys-card
@@ -296,8 +299,8 @@
 
           <section
             class="flex min-w-0 flex-col gap-4 rounded-2xl border border-ink-700 bg-ink-900 p-5 wide:col-start-1"
-            [class.wide:row-start-2]="profiles() !== null"
-            [class.wide:row-start-1]="profiles() === null"
+            [class.wide:row-start-3]="profiles() !== null"
+            [class.wide:row-start-2]="profiles() === null"
           >
             <div class="flex flex-wrap items-center justify-between gap-3">
               <h2 class="text-sm font-semibold tracking-wide text-ink-200 uppercase">

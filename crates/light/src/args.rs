@@ -20,28 +20,24 @@ const DEFAULT_PERIOD_MS: u16 = 5_000;
 /// What the tool is asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Print the help text.
     Help,
-    /// Print the version.
     Version,
-    /// Print what the device reports about its lighting.
+    /// Print what the device reports about its lighting, its battery and
+    /// its firmware.
     Info,
     /// Print the brightness, or set it.
     Brightness(Option<u16>),
     /// Show an effect on every cluster that has it.
     Effect {
-        /// The effect.
         effect: Effect,
         /// How long it stays.
         hold: Duration,
     },
-    /// Hand the lighting back to the device.
+    /// Hand the lighting back to every connected device with effects.
     Release,
     /// Light single zones in one color and leave the others dark.
     Keys {
-        /// The color.
         color: Rgb,
-        /// The zone IDs.
         zones: Vec<u8>,
         /// How long they stay lit.
         hold: Duration,

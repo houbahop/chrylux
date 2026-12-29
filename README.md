@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshot.png" width="900" alt="The Chrylux window: three profiles, a color for each key, the effect of the logo, the brightness, and the battery and firmware of the keyboard">
+  <img src="docs/screenshot.png" width="900" alt="The Chrylux window: the list of devices, three profiles, a color for each key, the effect of the logo, the brightness, and the battery and firmware of the keyboard">
 </p>
 
 Chrylux speaks HID++ 2.0 to the device directly. It does not need Logitech G HUB and does not use the Logitech SDK.
@@ -66,7 +66,9 @@ On Linux, a udev rule gives the logged-in user access to the device, and a scrip
 
 Chrylux finds the connected devices with lighting and opens the first one. Choosing an effect or a key color puts Chrylux in control of the lighting, and "Hand back to the device" ends that.
 
-A keyboard that goes from its receiver to its cable, or back, is found again without a click.
+A keyboard that goes from its receiver to its cable, or back, is found again without a click, and so is a wireless keyboard that was asleep when Chrylux looked for devices and wakes up with a key.
+
+The list of devices shows the connected ones and, as not connected, every device that has saved lighting or profiles. "Select" opens another connected device, and "Remove" gives up what is saved for one that is not connected.
 
 "Save what is shown" keeps the lighting as a profile, and "Show" brings a profile back. What was chosen last is kept as well, and the device shows it again when Chrylux starts.
 
@@ -91,7 +93,7 @@ Software that can write to a keyboard can also be abused to attack it, so Chrylu
 - Only typed, validated commands reach the device layer. There is no interface for raw HID data.
 - Requests are checked against a default-deny allowlist of features and functions. Firmware update, receiver pairing and host switching are refused in code, and so are the functions that change the lighting stored in the device and the one that reads the serial number of a device.
 - No macros, key remapping or "run a program" actions.
-- The window of the application can call ten lighting commands, one that asks whether devices should be looked for again, one that reads the battery and the firmware of a device and one that ends the application, and nothing else. It has no access to files, other programs or the network, and it cannot load pages from outside the application.
+- The window of the application can call ten lighting commands, one that asks whether devices should be looked for again, two for what is kept for each device, one that reads the battery and the firmware of a device and one that ends the application, and nothing else. It has no access to files, other programs or the network, and it cannot load pages from outside the application.
 - No network access, no background service, no administrator rights.
 - Everything a device sends back is treated as untrusted input.
 

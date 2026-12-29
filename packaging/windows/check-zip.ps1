@@ -39,7 +39,6 @@ if ($empty.Count -ne 0) {
     throw "check-zip: empty in the package: $($empty -join ', ')"
 }
 
-# The name of the package carries the version of the workspace.
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $inPackage = $false
 $version = $null
