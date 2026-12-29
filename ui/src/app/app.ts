@@ -56,7 +56,8 @@ const SHOW_PROFILE = 'show profile';
 const ABOUT = 'about';
 const saveOf = (profile: string) => `save profile ${profile}`;
 const deleteOf = (profile: string) => `delete profile ${profile}`;
-const forgetOf = (device: string) => `forget device ${device}`;
+const FORGET = 'forget device ';
+const forgetOf = (device: string) => `${FORGET}${device}`;
 const effectOn = (cluster: number) => `effect ${cluster}`;
 
 const DEFAULT_COLOR = '#ffd23f';
@@ -133,9 +134,17 @@ export class App {
   /**
    * The list of devices: the ones of the last scan first, then the ones
    * that are not connected and have lighting or profiles kept for them.
+   *
+   * The open device goes by the name it reported when it was opened. A
+   * scan that could not read that name lists the device under another
+   * one, and what is kept for it would stand next to it as not connected.
    */
   protected readonly deviceRows = computed<readonly DeviceRow[]>(() => {
-    const devices = this.devices();
+    const open = this.device();
+    const selected = this.selectedId();
+    const devices = this.devices().map((entry) =>
+      open !== null && entry.id === selected ? { ...entry, name: open.name } : entry,
+    );
     const known = this.known();
     const connected = devices.map(({ id, name }) => {
       const kept = known.find((device) => device.name === name);
@@ -267,8 +276,7 @@ export class App {
     this.opened = null;
     this.device.set(null);
     this.state.set(null);
-    // What still waits was meant for the device that was open until now.
-    this.wishes.clear();
+    this.dropDeviceWishes();
     await this.ask(DEVICE, {
       send: async () => {
         let devices: DeviceEntry[] = [];
@@ -294,18 +302,21 @@ export class App {
   /**
    * Reads which devices have lighting or profiles kept for them. If that
    * fails, the list stays as it was: it says nothing about a device.
+   *
+   * Read after every command, not only after a scan: keeping lighting for
+   * one more device can cost the oldest one its place in the file.
    */
   private async readKnown(): Promise<void> {
     try {
       this.known.set(await this.lighting.knownDevices());
     } catch {
-      // Read again with the next scan.
+      // Read again after the next command.
     }
   }
 
   /**
    * Gives up what is kept for a device that is not connected. The core
-   * refuses a device that the last scan found.
+   * refuses a device that the last scan found, and the open one.
    */
   protected forgetDevice(name: string): void {
     void this.ask(forgetOf(name), {
@@ -326,7 +337,7 @@ export class App {
     this.device.set(null);
     this.state.set(null);
     this.selectedId.set(id);
-    this.wishes.clear();
+    this.dropDeviceWishes();
     await this.ask(DEVICE, {
       send: async () => {
         try {
@@ -764,6 +775,20 @@ export class App {
     return this.sending;
   }
 
+  /**
+   * Drops the wishes that still wait and were meant for the device that
+   * was open until now. A wish to give up what is kept for a device that
+   * is not connected stays: it does not depend on which device is open,
+   * and the user confirmed it.
+   */
+  private dropDeviceWishes(): void {
+    for (const control of [...this.wishes.keys()]) {
+      if (!control.startsWith(FORGET)) {
+        this.wishes.delete(control);
+      }
+    }
+  }
+
   /** Sends the wishes one by one until none is left, and shows their errors. */
   private async sendAll(): Promise<void> {
     this.busy = true;
@@ -781,6 +806,7 @@ export class App {
             wish.settled?.();
           }
         }
+        await this.readKnown();
       }
     } finally {
       this.busy = false;
@@ -846,7 +872,7 @@ export class App {
       this.devices.set([]);
       this.selectedId.set(null);
       if (this.phase() === 'ready') {
-        this.wishes.clear();
+        this.dropDeviceWishes();
         this.phase.set('empty');
       }
     }

@@ -553,7 +553,7 @@ impl CommandError {
     pub fn device_connected() -> Self {
         Self {
             code: "device_connected",
-            message: "the last scan found a device of this name, and what is kept for a connected device is not removed as a whole"
+            message: "a device of this name is connected, and what is kept for a connected device is not removed as a whole"
                 .to_owned(),
         }
     }
