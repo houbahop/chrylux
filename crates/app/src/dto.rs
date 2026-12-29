@@ -532,11 +532,13 @@ impl CommandError {
 
     /// The error for a profile of which the device shows a part: it took
     /// the lighting back while the profile was shown, and what was sent
-    /// before that is gone.
+    /// before that is gone, or its keys could not be made dark and keep
+    /// colors that the profile does not have.
     pub fn profile_in_part() -> Self {
         Self {
             code: "profile_shown_in_part",
-            message: "the device took the lighting back and shows a part of the profile".to_owned(),
+            message: "the device shows a part of the profile: it took the lighting back, or its keys keep colors from before"
+                .to_owned(),
         }
     }
 

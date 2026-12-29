@@ -585,8 +585,8 @@ fn show_kept_profile<T: Transport>(
     }
     let failure = match shown {
         Ok(true) => None,
-        // The device took the lighting back in between. It shows what was
-        // sent after that, and the session holds no more than that.
+        // The device took the lighting back in between, or its keys keep
+        // colors from before. The session holds what the device shows.
         Ok(false) => Some(CommandError::profile_in_part()),
         Err(error) => Some(CommandError::from(error)),
     };
