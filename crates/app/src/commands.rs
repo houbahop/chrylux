@@ -148,9 +148,57 @@ struct Core {
     look_at: Instant,
     /// Set when a look found that a scan is due, until the next scan.
     scan_due: Arc<AtomicBool>,
-    /// The names of the devices that the last scan found.
-    connected: Vec<String>,
+    connected: Connected,
     again: Again,
+}
+
+/// The names of the devices that the last scan found.
+///
+/// A scan that could not read the name of a device lists it under a
+/// general one, and what is kept for a device goes by the name it reported
+/// when it was opened. Both names count for a device, until the next scan.
+#[derive(Debug, Default)]
+struct Connected(Vec<ConnectedDevice>);
+
+#[derive(Debug)]
+struct ConnectedDevice {
+    id: DeviceId,
+    /// The name the scan listed the device with.
+    listed: String,
+    /// The name the device reported when it was opened last, if it was
+    /// opened and reported one.
+    reported: Option<String>,
+}
+
+impl Connected {
+    fn of(found: &[DeviceSummary]) -> Self {
+        Self(
+            found
+                .iter()
+                .map(|device| ConnectedDevice {
+                    id: device.id,
+                    listed: device.name.clone(),
+                    reported: None,
+                })
+                .collect(),
+        )
+    }
+
+    /// Notes the name that the device `id` of the scan reported when it
+    /// was opened.
+    fn opened(&mut self, id: DeviceId, reported: Option<&str>) {
+        let device = self.0.iter_mut().find(|device| device.id == id);
+        if let (Some(device), Some(name)) = (device, reported) {
+            device.reported = Some(name.to_owned());
+        }
+    }
+
+    /// Whether a device of the scan has the name `name`.
+    fn has(&self, name: &str) -> bool {
+        self.0
+            .iter()
+            .any(|device| device.listed == name || device.reported.as_deref() == Some(name))
+    }
 }
 
 /// One piece of work for the worker.
@@ -206,7 +254,7 @@ impl AppState {
                     last_profile: None,
                     look_at: Instant::now(),
                     scan_due: due,
-                    connected: Vec::new(),
+                    connected: Connected::default(),
                     again: Again::default(),
                 };
                 // Leaving the loop drops the work that still waits.
@@ -398,12 +446,12 @@ impl Core {
     /// one, and keeps their names.
     fn find(&mut self) -> Result<Vec<DeviceSummary>, ControlError> {
         // A scan that fails found no device.
-        self.connected.clear();
+        self.connected = Connected::default();
         let found = self.controller.scan();
         // The scan took its own look at what is connected.
         self.look_at = Instant::now() + LOOK_EVERY;
         let found = found?;
-        self.connected = found.iter().map(|device| device.name.clone()).collect();
+        self.connected = Connected::of(&found);
         Ok(found)
     }
 
@@ -505,18 +553,13 @@ fn known_views(kept: &Kept) -> Vec<KnownDeviceView> {
 /// may be the open one, which shows what is kept for it, and its next
 /// change would keep that again. Its lighting is given up by handing it
 /// back, and its profiles one by one.
-///
-/// So is the name that the open device reported, `open`. A scan that
-/// could not read the name of a device lists it under another one, and
-/// what is kept goes by the name the device reported when it was opened.
 fn forget_known_device(
     kept: &mut Kept,
-    connected: &[String],
-    open: Option<&str>,
+    connected: &Connected,
     name: &str,
     now: Instant,
 ) -> Result<Vec<KnownDeviceView>, CommandError> {
-    if open == Some(name) || connected.iter().any(|device| device == name) {
+    if connected.has(name) {
         return Err(CommandError::device_connected());
     }
     kept.forget(name, now);
@@ -576,9 +619,8 @@ pub async fn known_devices(
 }
 
 /// Gives up the lighting and the profiles that are kept for the device
-/// with the name `name`, which the last scan did not find and which is
-/// not the open one. Returns the devices something is kept for then.
-/// Nothing is sent to a device.
+/// with the name `name`, which the last scan did not find. Returns the
+/// devices something is kept for then. Nothing is sent to a device.
 ///
 /// The name is compared with the names that are kept and used for nothing
 /// else.
@@ -589,12 +631,7 @@ pub async fn forget_device(
 ) -> Result<Vec<KnownDeviceView>, CommandError> {
     state
         .run(move |core| {
-            let open = core
-                .controller
-                .session()
-                .ok()
-                .and_then(|session| session.reported_name());
-            forget_known_device(&mut core.kept, &core.connected, open, &name, Instant::now())
+            forget_known_device(&mut core.kept, &core.connected, &name, Instant::now())
         })
         .await
 }
@@ -611,6 +648,7 @@ pub async fn open_device(state: State<'_, AppState>, id: u32) -> Result<DeviceVi
             // Another device may be open from here on.
             core.last_profile = None;
             let session = core.controller.open(DeviceId(id))?;
+            core.connected.opened(DeviceId(id), session.reported_name());
             let kept = session.reported_name().and_then(|name| core.kept.of(name));
             if let Some(lighting) = kept {
                 match session.show_lighting(lighting) {
@@ -1014,28 +1052,42 @@ mod tests {
             .unwrap();
         kept.note(Some("Kb"), &lighting(RED), now);
         kept.save();
-        let connected = ["Kb".to_owned()];
+        let found = |id, name: &str| DeviceSummary {
+            id: DeviceId(id),
+            name: name.to_owned(),
+        };
+        let connected = Connected::of(&[found(1, "Kb")]);
 
         // The connected device keeps everything.
-        let refused = forget_known_device(&mut kept, &connected, None, "Kb", now).unwrap_err();
+        let refused = forget_known_device(&mut kept, &connected, "Kb", now).unwrap_err();
         assert_eq!(refused.code, "device_connected");
         assert_eq!(kept.of("Kb"), Some(&lighting(RED)));
         assert_eq!(kept.due_in(now), None);
 
-        // So does the open device, under the name it reported, if the scan
-        // could not read that name and lists the device under another one.
-        let listed = ["Logitech device".to_owned()];
-        let refused = forget_known_device(&mut kept, &listed, Some("Kb"), "Kb", now).unwrap_err();
+        // A scan that could not read the name of the keyboard lists it
+        // under a general one. Nothing says yet that it is this one.
+        let mut unread = Connected::of(&[found(1, "Logitech device"), found(2, "Pad")]);
+        assert!(!unread.has("Kb"));
+        // Opened, it reported its name, and keeps everything from then on,
+        // also while another device is open and after one without a name.
+        unread.opened(DeviceId(1), Some("Kb"));
+        unread.opened(DeviceId(2), Some("Pad"));
+        unread.opened(DeviceId(1), None);
+        let refused = forget_known_device(&mut kept, &unread, "Kb", now).unwrap_err();
         assert_eq!(refused.code, "device_connected");
+        assert!(unread.has("Logitech device"));
         assert_eq!(kept.of("Kb"), Some(&lighting(RED)));
         assert_eq!(kept.due_in(now), None);
+        // A device that is not one of the scan adds no name.
+        unread.opened(DeviceId(3), Some("Mouse"));
+        assert!(!unread.has("Mouse"));
 
         // A name nothing is kept for changes nothing.
-        let known = forget_known_device(&mut kept, &connected, Some("Kb"), "Other", now).unwrap();
+        let known = forget_known_device(&mut kept, &connected, "Other", now).unwrap();
         assert_eq!(known.len(), 2);
         assert_eq!(kept.due_in(now), None);
 
-        let known = forget_known_device(&mut kept, &connected, Some("Kb"), "Mouse", now).unwrap();
+        let known = forget_known_device(&mut kept, &connected, "Mouse", now).unwrap();
         assert_eq!(
             known.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(),
             ["Kb"]

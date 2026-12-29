@@ -134,17 +134,9 @@ export class App {
   /**
    * The list of devices: the ones of the last scan first, then the ones
    * that are not connected and have lighting or profiles kept for them.
-   *
-   * The open device goes by the name it reported when it was opened. A
-   * scan that could not read that name lists the device under another
-   * one, and what is kept for it would stand next to it as not connected.
    */
   protected readonly deviceRows = computed<readonly DeviceRow[]>(() => {
-    const open = this.device();
-    const selected = this.selectedId();
-    const devices = this.devices().map((entry) =>
-      open !== null && entry.id === selected ? { ...entry, name: open.name } : entry,
-    );
+    const devices = this.devices();
     const known = this.known();
     const connected = devices.map(({ id, name }) => {
       const kept = known.find((device) => device.name === name);
@@ -316,7 +308,7 @@ export class App {
 
   /**
    * Gives up what is kept for a device that is not connected. The core
-   * refuses a device that the last scan found, and the open one.
+   * refuses a device that the last scan found.
    */
   protected forgetDevice(name: string): void {
     void this.ask(forgetOf(name), {
@@ -348,7 +340,6 @@ export class App {
             // still is: its controls come back.
             this.devices.set(this.devices().filter((entry) => entry.id !== id));
             this.device.set(this.opened?.device ?? null);
-            this.selectedId.set(this.opened?.id ?? null);
           }
           throw reason;
         }
@@ -662,8 +653,18 @@ export class App {
       if (toCommandError(reason).code !== UNKNOWN_DEVICE) {
         this.opened = null;
       }
+      // The device that did not open is not the selected one, so that it
+      // can be chosen once more.
+      this.selectedId.set(this.opened?.id ?? null);
       throw reason;
     }
+    // A scan that could not read the name of a device lists it under a
+    // general one. From here on it goes by the name it reported, which is
+    // the one that lighting and profiles are kept under, until the next
+    // scan: also while another device is open.
+    this.devices.update((entries) =>
+      entries.map((entry) => (entry.id === id ? { ...entry, name: device.name } : entry)),
+    );
     // What was chosen belongs to the device that was open before. This
     // one starts with what it shows: the core kept what was chosen for it
     // last, and showed it again.
