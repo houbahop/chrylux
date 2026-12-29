@@ -10,9 +10,15 @@ The application finds the connected devices with lighting and opens the first on
 
 A wireless keyboard that is left alone goes to sleep and wakes up with its own lighting. The application shows its lighting again when the keyboard reports that something changed, as it does when it wakes up, also while the window is closed. If a keyboard takes its lighting back without reporting it, the window says so when it is looked at again, and the next effect or key color takes the lighting once more.
 
+## When a device is connected another way
+
+A keyboard that is put on its cable leaves its receiver and shows up as a USB device of its own, and it goes back to the receiver when the cable is pulled. The application notices both. Every three seconds it looks at the list of connected Logitech interfaces that the operating system keeps, and nothing is sent to a device for that. The window then looks for devices again by itself, opens the first one and shows what was chosen for it, in three cases: the connection of the open device is gone, a device with lighting and the name of the open one answers on a connection that came, or a connection came or went while no device was open.
+
+A device whose connection is still there is left alone, whatever else is plugged in, so a second device with lighting shows up after "Scan again" only. A wireless device that was switched off while the application looked for devices does not change that list when it is switched on, so it takes "Scan again" as well.
+
 ## What is kept
 
-The application keeps what was chosen for a device, the effect of each cluster and the colors of the keys, and the device shows it again when the application opens it: when Chrylux is started and after "Scan again". Opening such a device puts the application in control of its lighting. "Hand back to the device" ends that, and nothing is shown again on the device until the next choice. Quitting Chrylux does not end it. The brightness is not kept, because it is a setting of the device itself. What is kept goes by the name a device reports, so two devices of the same model share it. It is in the file `lighting.json`, in `%LOCALAPPDATA%\io.github.houbahop.chrylux` on Windows and in `io.github.houbahop.chrylux` below the configuration directory of the user on Linux. Removing the file removes what is kept.
+The application keeps what was chosen for a device, the effect of each cluster and the colors of the keys, and the device shows it again when the application opens it: when Chrylux is started, after "Scan again" and after the application looked for devices by itself. Opening such a device puts the application in control of its lighting. "Hand back to the device" ends that, and nothing is shown again on the device until the next choice. Quitting Chrylux does not end it. The brightness is not kept, because it is a setting of the device itself. What is kept goes by the name a device reports, so two devices of the same model share it. It is in the file `lighting.json`, in `%LOCALAPPDATA%\io.github.houbahop.chrylux` on Windows and in `io.github.houbahop.chrylux` below the configuration directory of the user on Linux. Removing the file removes what is kept.
 
 ## Profiles
 

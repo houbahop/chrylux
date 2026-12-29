@@ -9,7 +9,7 @@ use chrylux_device::{Device, DeviceError, SoftwareIds};
 use chrylux_hidpp::{DEVICE_INDEX_DIRECT, ReportKind};
 use chrylux_lighting::{brightness, effects};
 use chrylux_transport::Transport;
-use chrylux_transport::hid::{HidEnumerator, HidInterface, HidTransport};
+use chrylux_transport::hid::{Connection, HidEnumerator, HidInterface, HidTransport};
 
 use crate::{ControlError, Session};
 
@@ -25,6 +25,10 @@ const SCAN_PAUSE: Duration = Duration::from_millis(500);
 
 /// Device indexes a receiver assigns to paired devices.
 const RECEIVER_SLOTS: std::ops::RangeInclusive<u8> = 1..=6;
+
+/// How many further looks ask an interface again that had just come and
+/// gave no certain answer.
+const LOOKS_AGAIN: u8 = 3;
 
 /// Shown for a device that does not report a name.
 const UNNAMED: &str = "Logitech device";
@@ -68,6 +72,15 @@ pub struct Controller {
     found: Vec<Found>,
     next_id: u32,
     open: Option<(DeviceId, Session<HidTransport>)>,
+    /// Where the interfaces were connected at the last scan or, if one was
+    /// taken since, at the last look. `None` before the first scan.
+    connected: Option<Vec<Connection>>,
+    /// Lists the interfaces for the looks between the scans.
+    watcher: Option<HidEnumerator>,
+    /// The interfaces that came and gave no certain answer yet, each with
+    /// the number of looks that asked it again. They are left out of
+    /// `connected`, so that the next look takes them as having just come.
+    asked_again: Vec<(Connection, u8)>,
     /// The software IDs of the requests of every scan and session.
     software_ids: SoftwareIds,
     /// Keeps the controller from being sent to another thread.
@@ -87,6 +100,9 @@ impl Controller {
             found: Vec::new(),
             next_id: 0,
             open: None,
+            connected: None,
+            watcher: None,
+            asked_again: Vec::new(),
             software_ids: SoftwareIds::of_this_process(),
             one_thread: PhantomData,
         }
@@ -104,18 +120,33 @@ impl Controller {
         let _ = self.close();
         self.found.clear();
 
-        let enumerator = HidEnumerator::new()?;
+        let enumerator = match HidEnumerator::new() {
+            Ok(enumerator) => enumerator,
+            Err(error) => {
+                // Nothing is known about what is connected now, and the
+                // session is closed. Whatever the next look finds counts
+                // as a change, so that a scan follows it.
+                self.connected = Some(Vec::new());
+                self.asked_again.clear();
+                return Err(error.into());
+            }
+        };
+        let interfaces = enumerator.interfaces();
         for attempt in 0..SCAN_ATTEMPTS {
             if attempt > 0 {
                 std::thread::sleep(SCAN_PAUSE);
             }
-            for interface in enumerator.interfaces() {
-                self.scan_interface(&enumerator, &interface);
+            for interface in &interfaces {
+                self.scan_interface(&enumerator, interface);
             }
             if !self.found.is_empty() {
                 break;
             }
         }
+
+        // What a look is compared with from now on.
+        self.connected = Some(interfaces.iter().map(HidInterface::connection).collect());
+        self.asked_again.clear();
 
         Ok(self
             .found
@@ -125,6 +156,120 @@ impl Controller {
                 name: found.name.clone(),
             })
             .collect())
+    }
+
+    /// Whether there was a scan, so that [`Controller::scan_is_due`] has
+    /// something to compare with and calling it from time to time is of
+    /// use.
+    pub const fn watches(&self) -> bool {
+        self.connected.is_some()
+    }
+
+    /// Looks at which Logitech interfaces are connected, and says whether
+    /// that changed since the last scan or look in a way that a scan is
+    /// for. Before the first scan the answer is no.
+    ///
+    /// The list comes from the operating system, and nothing is sent to a
+    /// device to get it. A scan is due
+    ///
+    /// - without an open session, whenever the list changed,
+    /// - if the interface of the open session is no longer listed, and
+    /// - if an interface came on which a device with lighting answers by
+    ///   itself, as it does on a cable, under the name of the device of
+    ///   the open session: that is likely the same device, connected
+    ///   another way.
+    ///
+    /// Only for the last of these something is sent, and only to the
+    /// interfaces that came: the questions of a scan, which change
+    /// nothing. The open session is not asked anything, and it is left
+    /// alone whatever else was connected.
+    ///
+    /// A change is reported once. An interface that came and gives no
+    /// answer yet, or not to every question, is asked again by the next
+    /// looks, a few times. Each interface has its own count for that,
+    /// which starts again when the interface went and came.
+    ///
+    /// After a scan that could not list the devices, the first look that
+    /// can says that a scan is due if anything is connected.
+    pub fn scan_is_due(&mut self) -> Result<bool, ControlError> {
+        let Some(before) = self.connected.as_ref() else {
+            return Ok(false);
+        };
+        let enumerator = match self.watcher.take() {
+            Some(mut enumerator) => {
+                enumerator.look_again()?;
+                enumerator
+            }
+            None => HidEnumerator::new()?,
+        };
+        let interfaces = enumerator.interfaces();
+        let mut now: Vec<Connection> = interfaces.iter().map(HidInterface::connection).collect();
+        // An interface that went is not waited for any longer.
+        self.asked_again
+            .retain(|(connection, _)| now.contains(connection));
+        let open = self.open.as_ref().and_then(|(id, _)| {
+            self.found
+                .iter()
+                .find(|found| found.id == *id)
+                .map(|found| found.interface.connection())
+        });
+
+        let due = match change(before, &now, open.as_ref()) {
+            Change::None => false,
+            Change::Scan => true,
+            Change::Came(came) => {
+                let name = self
+                    .open
+                    .as_ref()
+                    .and_then(|(_, session)| session.reported_name());
+                let mut same_device = false;
+                let mut unsure = Vec::new();
+                for interface in &interfaces {
+                    let connection = interface.connection();
+                    if !came.contains(&connection) {
+                        continue;
+                    }
+                    match self.probe_direct(&enumerator, interface) {
+                        (Probe::Silent, _) | (_, false) => unsure.push(connection),
+                        (Probe::Lighting(found), true) => {
+                            same_device |= name.is_some_and(|name| name == found);
+                        }
+                        (Probe::NoLighting | Probe::Hidpp10, true) => {}
+                    }
+                }
+                if same_device {
+                    // The scan asks every interface itself.
+                    self.asked_again.clear();
+                } else {
+                    self.asked_again = ask_again(&self.asked_again, &unsure);
+                    // Left out of what was seen, so that they come again.
+                    now.retain(|connection| {
+                        !self
+                            .asked_again
+                            .iter()
+                            .any(|(again, _)| again == connection)
+                    });
+                }
+                same_device
+            }
+        };
+        self.connected = Some(now);
+        self.watcher = Some(enumerator);
+        Ok(due)
+    }
+
+    /// What answers at the direct index of `interface`, and whether that
+    /// is certain, see [`probe`]. An interface that cannot be opened counts
+    /// as silent, and one that is not for HID++ requests as without
+    /// lighting.
+    fn probe_direct(&self, enumerator: &HidEnumerator, interface: &HidInterface) -> (Probe, bool) {
+        match enumerator.open(interface) {
+            Ok(Some(mut transport)) if transport.supports(ReportKind::Long) => {
+                probe(&mut transport, DEVICE_INDEX_DIRECT, &self.software_ids)
+            }
+            Ok(_) => (Probe::NoLighting, true),
+            Err(_) => (Probe::Silent, true),
+        }
     }
 
     /// Adds the devices with lighting behind one interface to the list.
@@ -256,11 +401,61 @@ impl Controller {
     }
 }
 
+/// What a look at the connected interfaces found.
+#[derive(Debug, PartialEq, Eq)]
+enum Change<I> {
+    /// Nothing a scan is for.
+    None,
+    /// A scan is due.
+    Scan,
+    /// These interfaces came, and the one of the open session is still
+    /// listed.
+    Came(Vec<I>),
+}
+
+/// Compares the interfaces of the last scan or look with the ones that
+/// are connected now. `open` is the interface of the open session.
+fn change<I: PartialEq + Clone>(before: &[I], now: &[I], open: Option<&I>) -> Change<I> {
+    if before == now {
+        return Change::None;
+    }
+    if !open.is_some_and(|open| now.contains(open)) {
+        return Change::Scan;
+    }
+    let came: Vec<I> = now
+        .iter()
+        .filter(|interface| !before.contains(interface))
+        .cloned()
+        .collect();
+    if came.is_empty() {
+        Change::None
+    } else {
+        Change::Came(came)
+    }
+}
+
+/// Which of the interfaces that gave no certain answer the next look asks
+/// again: each one that was asked again fewer than [`LOOKS_AGAIN`] times.
+/// `asked` holds the ones that an earlier look had, with their count.
+fn ask_again<I: PartialEq + Clone>(asked: &[(I, u8)], unsure: &[I]) -> Vec<(I, u8)> {
+    unsure
+        .iter()
+        .filter_map(|interface| {
+            let times = asked
+                .iter()
+                .find(|(earlier, _)| earlier == interface)
+                .map_or(0, |(_, times)| *times);
+            (times < LOOKS_AGAIN).then(|| (interface.clone(), times + 1))
+        })
+        .collect()
+}
+
 /// What one device index answered during a scan.
+#[derive(Debug, PartialEq, Eq)]
 enum Probe {
     /// A HID++ 2.0 device with lighting, and its name.
     Lighting(String),
-    /// A HID++ 2.0 device without lighting.
+    /// A HID++ 2.0 device without lighting, or nothing to ask.
     NoLighting,
     /// A HID++ 1.0 error: a receiver, or a slot it cannot reach.
     Hidpp10,
@@ -275,37 +470,55 @@ enum Probe {
 /// also looked at if nothing usable comes from the direct index, because a
 /// receiver that stays silent there can still pass on what its devices say.
 fn lighting_devices<T: Transport>(transport: &mut T, ids: &SoftwareIds) -> Vec<(u8, String)> {
-    match probe(transport, DEVICE_INDEX_DIRECT, ids) {
+    match probe(transport, DEVICE_INDEX_DIRECT, ids).0 {
         Probe::Lighting(name) => return vec![(DEVICE_INDEX_DIRECT, name)],
         Probe::NoLighting => return Vec::new(),
         Probe::Hidpp10 | Probe::Silent => {}
     }
     RECEIVER_SLOTS
-        .filter_map(|device_index| match probe(transport, device_index, ids) {
+        .filter_map(|device_index| match probe(transport, device_index, ids).0 {
             Probe::Lighting(name) => Some((device_index, name)),
             _ => None,
         })
         .collect()
 }
 
-fn probe<T: Transport>(transport: &mut T, device_index: u8, ids: &SoftwareIds) -> Probe {
+/// Asks one device index what a scan wants to know. Returns what it
+/// answered, and whether that is certain.
+///
+/// It is not certain if a question after the first one failed: the device
+/// then counts as without the feature that was asked for, or as without a
+/// name. A scan lists it like that. A look at an interface that just came
+/// asks again instead, because a device can fail a question in its first
+/// moments on a connection.
+fn probe<T: Transport>(transport: &mut T, device_index: u8, ids: &SoftwareIds) -> (Probe, bool) {
     let mut device = Device::new(transport, device_index, ReportKind::Long)
         .with_timeout(SCAN_TIMEOUT)
         .with_software_ids(ids);
     match device.protocol_version() {
         Ok(_) => {}
-        Err(DeviceError::Hidpp10(_)) => return Probe::Hidpp10,
-        Err(_) => return Probe::Silent,
+        Err(DeviceError::Hidpp10(_)) => return (Probe::Hidpp10, true),
+        Err(_) => return (Probe::Silent, true),
     }
+    let mut certain = true;
     let has_lighting = [effects::FEATURE, brightness::FEATURE]
         .into_iter()
-        .any(|feature| device.supports(feature).unwrap_or(false));
+        .any(|feature| {
+            device.supports(feature).unwrap_or_else(|_| {
+                certain = false;
+                false
+            })
+        });
     if !has_lighting {
-        return Probe::NoLighting;
+        return (Probe::NoLighting, certain);
     }
     match device.name() {
-        Ok(name) if !name.trim().is_empty() => Probe::Lighting(name),
-        _ => Probe::Lighting(UNNAMED.to_owned()),
+        Ok(name) if !name.trim().is_empty() => (Probe::Lighting(name), certain),
+        // The device says that it has no name.
+        Ok(_) | Err(DeviceError::FeatureNotSupported(_)) => {
+            (Probe::Lighting(UNNAMED.to_owned()), certain)
+        }
+        Err(_) => (Probe::Lighting(UNNAMED.to_owned()), false),
     }
 }
 
@@ -394,6 +607,81 @@ mod tests {
         assert!(!used.contains(&first), "{first:#04x} in {used:02x?}");
     }
 
+    /// The reply of the device at the direct index to a request that
+    /// comes after no unanswered one.
+    fn queue_reply(transport: &mut MockTransport, feature_index: u8, function: u8, params: &[u8]) {
+        let reply = Frame::request(
+            ReportKind::Long,
+            DEVICE_INDEX_DIRECT,
+            feature_index,
+            function,
+            SOFTWARE_ID,
+            params,
+        );
+        transport.queue_report(reply.unwrap().to_bytes());
+    }
+
+    #[test]
+    fn probe_of_a_device_that_answers_everything_is_certain() {
+        let mut transport = MockTransport::new();
+        queue_keyboard(&mut transport, DEVICE_INDEX_DIRECT, 0);
+
+        assert_eq!(
+            probe(&mut transport, DEVICE_INDEX_DIRECT, &software_ids()),
+            (Probe::Lighting("Kb".to_owned()), true)
+        );
+    }
+
+    #[test]
+    fn device_that_says_it_has_no_name_is_certain() {
+        let mut transport = MockTransport::new();
+        queue_reply(&mut transport, 0, 1, &[4, 2, 1]);
+        queue_reply(&mut transport, 0, 0, &[EFFECTS]);
+        // Index 0 for the name: the device does not have that feature.
+        queue_reply(&mut transport, 0, 0, &[0]);
+
+        assert_eq!(
+            probe(&mut transport, DEVICE_INDEX_DIRECT, &software_ids()),
+            (Probe::Lighting(UNNAMED.to_owned()), true)
+        );
+    }
+
+    #[test]
+    fn name_that_could_not_be_read_is_not_certain() {
+        let mut transport = MockTransport::new();
+        queue_reply(&mut transport, 0, 1, &[4, 2, 1]);
+        queue_reply(&mut transport, 0, 0, &[EFFECTS]);
+        queue_no_answer(&mut transport);
+
+        assert_eq!(
+            probe(&mut transport, DEVICE_INDEX_DIRECT, &software_ids()),
+            (Probe::Lighting(UNNAMED.to_owned()), false)
+        );
+    }
+
+    #[test]
+    fn lighting_that_could_not_be_asked_for_is_not_certain() {
+        let mut transport = MockTransport::new();
+        queue_reply(&mut transport, 0, 1, &[4, 2, 1]);
+        queue_no_answer(&mut transport);
+
+        assert_eq!(
+            probe(&mut transport, DEVICE_INDEX_DIRECT, &software_ids()),
+            (Probe::NoLighting, false)
+        );
+    }
+
+    #[test]
+    fn silence_and_a_receiver_are_certain() {
+        let mut transport = MockTransport::new();
+        queue_no_answer(&mut transport);
+
+        assert_eq!(
+            probe(&mut transport, DEVICE_INDEX_DIRECT, &software_ids()),
+            (Probe::Silent, true)
+        );
+    }
+
     #[test]
     fn commands_without_a_scan_are_refused() {
         let mut controller = Controller::new();
@@ -410,5 +698,62 @@ mod tests {
         assert!(!controller.wants_attention());
         assert_eq!(controller.attend(Instant::now), Ok(false));
         assert_eq!(controller.close(), Ok(()));
+        // Nothing was scanned, so there is nothing to compare a look with.
+        assert_eq!(controller.scan_is_due(), Ok(false));
+    }
+
+    #[test]
+    fn same_interfaces_are_no_change() {
+        assert_eq!(change(&[1, 2], &[1, 2], None), Change::None);
+        assert_eq!(change(&[1, 2], &[1, 2], Some(&1)), Change::None);
+        assert_eq!(change::<u8>(&[], &[], None), Change::None);
+    }
+
+    #[test]
+    fn any_change_is_for_a_scan_without_an_open_session() {
+        assert_eq!(change(&[1], &[1, 2], None), Change::Scan);
+        assert_eq!(change(&[1, 2], &[1], None), Change::Scan);
+        assert_eq!(change(&[], &[1], None), Change::Scan);
+    }
+
+    #[test]
+    fn interface_of_the_open_session_that_went_is_for_a_scan() {
+        assert_eq!(change(&[1, 2], &[2], Some(&1)), Change::Scan);
+        // Also if another one came at the same time.
+        assert_eq!(change(&[1], &[2], Some(&1)), Change::Scan);
+    }
+
+    #[test]
+    fn interfaces_that_came_are_named_while_the_open_one_stays() {
+        assert_eq!(change(&[1], &[1, 2, 3], Some(&1)), Change::Came(vec![2, 3]));
+        assert_eq!(change(&[1, 4], &[1, 2], Some(&1)), Change::Came(vec![2]));
+    }
+
+    #[test]
+    fn interface_without_a_certain_answer_is_asked_again_three_times() {
+        let first = ask_again(&[], &[7]);
+        assert_eq!(first, vec![(7, 1)]);
+        let second = ask_again(&first, &[7]);
+        let third = ask_again(&second, &[7]);
+        assert_eq!(third, vec![(7, LOOKS_AGAIN)]);
+        assert_eq!(ask_again(&third, &[7]), vec![]);
+    }
+
+    #[test]
+    fn each_interface_is_asked_again_as_often_whenever_it_came() {
+        // One was asked again as often as it is, and another one came.
+        assert_eq!(ask_again(&[(7, LOOKS_AGAIN)], &[7, 8]), vec![(8, 1)]);
+        assert_eq!(ask_again(&[(7, 2)], &[7, 8]), vec![(7, 3), (8, 1)]);
+    }
+
+    #[test]
+    fn interface_that_answered_is_no_longer_asked_again() {
+        assert_eq!(ask_again(&[(7, 1), (8, 1)], &[8]), vec![(8, 2)]);
+        assert_eq!(ask_again(&[(7, 1)], &[]), Vec::<(u8, u8)>::new());
+    }
+
+    #[test]
+    fn interface_that_went_leaves_the_open_session_alone() {
+        assert_eq!(change(&[1, 2], &[1], Some(&1)), Change::None);
     }
 }

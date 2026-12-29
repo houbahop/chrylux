@@ -11,6 +11,7 @@
 /// be called at all.
 const COMMANDS: &[&str] = &[
     "scan_devices",
+    "scan_is_due",
     "open_device",
     "device_state",
     "device_about",

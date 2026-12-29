@@ -14,6 +14,9 @@
 ACTION=="remove", GOTO="chrylux_end"
 SUBSYSTEM!="hidraw", GOTO="chrylux_end"
 
+# G915 keyboard on its USB cable, interface 2.
+SUBSYSTEMS=="usb", ATTRS{modalias}=="usb:v046DpC33Ed*in02", TAG+="uaccess"
+
 # LIGHTSPEED receiver of the G915 keyboard, interface 2.
 SUBSYSTEMS=="usb", ATTRS{modalias}=="usb:v046DpC541d*in02", TAG+="uaccess"
 

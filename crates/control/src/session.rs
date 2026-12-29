@@ -483,12 +483,16 @@ impl<T: Transport> Session<T> {
 
     /// Shows `wanted`, as [`Session::show_effect`] and
     /// [`Session::show_key_colors`] do for its parts one after the other.
-    /// Returns whether the device shows all of it afterwards. It does not
-    /// if it took the lighting back in between.
+    /// Returns whether the device shows all of it afterwards, as
+    /// [`Session::shows`] says it. It does not if it took the lighting
+    /// back in between.
     ///
     /// Key colors of `wanted` take the place of the ones the keys show:
     /// the keys are made dark first, so that a key without a color in
-    /// `wanted` has none afterwards. A cluster that `wanted` does not name
+    /// `wanted` has none afterwards. On a keyboard whose keys have no
+    /// static effect they cannot be made dark, and keys that had a color
+    /// keep it: `wanted` is not shown in full then either. A cluster that
+    /// `wanted` does not name
     /// keeps what it shows. So do the keys, with their colors, if `wanted`
     /// has neither an effect nor colors for them, or if a part of `wanted`
     /// fails before their turn.
@@ -501,7 +505,10 @@ impl<T: Transport> Session<T> {
         if wanted.is_empty() {
             return Ok(true);
         }
-        self.replay(wanted, true)
+        let complete = self.replay(wanted, true)?;
+        // Every part was confirmed. What the keys showed before can still
+        // be there, if nothing could make them dark.
+        Ok(complete && self.shows(wanted))
     }
 
     /// Whether the device has every cluster, effect and zone of `wanted`.
@@ -2233,6 +2240,62 @@ mod tests {
             page[1] = number;
             transport.queue_report(long(KEYS, 0, &page));
         }
+    }
+
+    /// Replies for opening a keyboard named "Kb" whose keys have the
+    /// effects off and cycle, and so none that makes them dark below key
+    /// colors. It has the zones 1 to 7 and no power state.
+    fn queue_open_with_keys_without_static(transport: &mut MockTransport) {
+        transport.queue_report(lookup(NAME));
+        transport.queue_report(long(NAME, 0, &[2]));
+        transport.queue_report(long(NAME, 1, b"Kb"));
+        transport.queue_report(lookup(BRIGHTNESS));
+        transport.queue_report(long(BRIGHTNESS, 0, &[0x00, 0x64, 0x05, 0x03, 0x00, 0x00]));
+        transport.queue_report(lookup(EFFECTS));
+        transport.queue_report(long(EFFECTS, 0, &[0xFF, 0x00, 0x01]));
+        transport.queue_report(long(EFFECTS, 0, &[0x00, 0x00, 0x00, 0x01, 0x02]));
+        transport.queue_report(long(EFFECTS, 0, &[0x00, 0x00, 0x00, 0x00]));
+        transport.queue_report(long(EFFECTS, 0, &[0x00, 0x01, 0x00, 0x03]));
+        transport.queue_report(no_power());
+        transport.queue_report(lookup(KEYS));
+        let mut page = [0u8; 16];
+        page[2] = 0b1111_1110;
+        transport.queue_report(long(KEYS, 0, &page));
+        for number in 1..=2 {
+            let mut page = [0u8; 16];
+            page[1] = number;
+            transport.queue_report(long(KEYS, 0, &page));
+        }
+    }
+
+    #[test]
+    fn lighting_is_not_shown_in_full_over_key_colors_that_cannot_be_made_dark() {
+        let red = Rgb::new(0xFF, 0, 0);
+        let blue = Rgb::new(0, 0, 0xFF);
+        let wanted = Lighting::new(BTreeMap::new(), BTreeMap::from([(2, blue)]));
+
+        let mut transport = MockTransport::new();
+        queue_open_with_keys_without_static(&mut transport);
+        // Red on one key: control, the colors and the frame. No effect
+        // comes before them.
+        queue_take(&mut transport);
+        transport.queue_report(long(KEYS, 1, &[]));
+        transport.queue_report(long(KEYS, 7, &[]));
+        // Blue on another key, as lighting of its own.
+        transport.queue_report(long(EFFECTS, CONTROL, &HOST_HAS_IT));
+        transport.queue_report(long(KEYS, 1, &[]));
+        transport.queue_report(long(KEYS, 7, &[]));
+
+        let mut session = open(&mut transport);
+        session.show_key_colors(&[(1, red)]).unwrap();
+        // Every request was confirmed, and the first key is still red.
+        assert_eq!(session.show_lighting(&wanted), Ok(false));
+        assert!(!session.shows(&wanted));
+        assert_eq!(
+            session.lighting().key_colors(),
+            &BTreeMap::from([(1, red), (2, blue)])
+        );
+        std::mem::forget(session);
     }
 
     #[test]

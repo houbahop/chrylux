@@ -113,6 +113,7 @@ fn main() -> ExitCode {
         .on_window_event(tray::on_window_event)
         .invoke_handler(tauri::generate_handler![
             commands::scan_devices,
+            commands::scan_is_due,
             commands::open_device,
             commands::device_state,
             commands::device_about,

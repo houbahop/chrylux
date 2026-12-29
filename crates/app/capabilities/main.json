@@ -6,6 +6,7 @@
   "windows": ["main"],
   "permissions": [
     "allow-scan-devices",
+    "allow-scan-is-due",
     "allow-open-device",
     "allow-device-state",
     "allow-device-about",

@@ -23,6 +23,9 @@ const GONE: ReadonlySet<string> = new Set(['device_changed', 'no_device_open']);
 /** The error for a device that the last scan no longer vouches for. */
 const UNKNOWN_DEVICE = 'unknown_device';
 
+/** How often the window asks whether a scan is due, in milliseconds. */
+const ASK_FOR_SCAN_EVERY = 2000;
+
 /** The most brightness levels that are offered as a button each. */
 const MOST_STEPS = 8;
 
@@ -62,7 +65,7 @@ const DEFAULT_PERIOD_MS = 5000;
   templateUrl: './app.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: {
-    '(window:focus)': 'refresh()',
+    '(window:focus)': 'onFocus()',
   },
 })
 export class App {
@@ -198,6 +201,36 @@ export class App {
 
   constructor() {
     void this.scan();
+    // For as long as the window lives, which is as long as the application.
+    setInterval(() => void this.scanIfDue(), ASK_FOR_SCAN_EVERY);
+  }
+
+  /** The window is in front again: what it shows may be old. */
+  protected async onFocus(): Promise<void> {
+    if (!(await this.scanIfDue())) {
+      await this.refresh();
+    }
+  }
+
+  /**
+   * Scans if the core says that the connection of a device changed, for
+   * example from its receiver to a cable. Returns whether it did. Not
+   * while something is being sent: that is asked again a moment later.
+   */
+  private async scanIfDue(): Promise<boolean> {
+    if (this.busy || this.searching()) {
+      return false;
+    }
+    try {
+      if (!(await this.lighting.scanIsDue()) || this.busy || this.searching()) {
+        return false;
+      }
+    } catch {
+      // Asked again a moment later. An error of the scan itself is shown.
+      return false;
+    }
+    await this.scan();
+    return true;
   }
 
   /** Looks for devices and opens the first one. */

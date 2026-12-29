@@ -12,6 +12,12 @@
 //! again if the device took it back. No command is needed for that, so it
 //! also happens while the window is closed.
 //!
+//! Every few seconds the worker also looks at which interfaces are
+//! connected, without sending anything for it. If the connection of the
+//! open device went, or the device came on another one, it notes that a
+//! scan is due, and the user interface asks for that note. A device that
+//! goes from its receiver to a cable is found again that way.
+//!
 //! The worker also keeps what the user chose for each device, see
 //! [`crate::kept`], and writes it to its file when no command waits.
 //!
@@ -46,6 +52,10 @@ const QUEUE: usize = 16;
 /// a device that shows lighting of the host.
 const ATTEND_EVERY: Duration = Duration::from_millis(250);
 
+/// How long the worker waits before it looks again at which interfaces are
+/// connected.
+const LOOK_EVERY: Duration = Duration::from_secs(3);
+
 /// What the worker owns: the devices, and what is kept of their lighting.
 #[derive(Debug)]
 struct Core {
@@ -55,6 +65,10 @@ struct Core {
     /// last, for as long as the device shows lighting of the host. It is
     /// not kept for the next start.
     last_profile: Option<String>,
+    /// When the connected interfaces are looked at next.
+    look_at: Instant,
+    /// Set when a look found that a scan is due, until the next scan.
+    scan_due: Arc<AtomicBool>,
 }
 
 /// One piece of work for the worker.
@@ -74,6 +88,8 @@ struct Worker {
 pub struct AppState {
     /// `None` once the application is ending.
     worker: Mutex<Option<Worker>>,
+    /// Set by the worker when a scan is due, until the next scan.
+    scan_due: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -96,6 +112,8 @@ impl AppState {
         let (jobs, inbox) = mpsc::sync_channel::<Job>(QUEUE);
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopping);
+        let scan_due = Arc::new(AtomicBool::new(false));
+        let due = Arc::clone(&scan_due);
         let thread = thread::Builder::new()
             .name("chrylux-device".to_owned())
             .spawn(move || {
@@ -104,6 +122,8 @@ impl AppState {
                     controller: Controller::new(),
                     kept: Kept::load(file),
                     last_profile: None,
+                    look_at: Instant::now(),
+                    scan_due: due,
                 };
                 // Leaving the loop drops the work that still waits.
                 while let Some(job) = next_job(&inbox, core.wait(Instant::now())) {
@@ -123,6 +143,7 @@ impl AppState {
                     if let Some(job) = job {
                         job(&mut core);
                     }
+                    core.look(Instant::now());
                     core.kept.save_if_due(Instant::now());
                 }
                 // The application is ending. The file comes first: handing
@@ -138,6 +159,7 @@ impl AppState {
                 stopping,
                 thread,
             })),
+            scan_due,
         })
     }
 
@@ -216,13 +238,46 @@ impl AppState {
 impl Core {
     /// How long the worker waits for a command at most, if it has
     /// something to do without one: looking for events of a device that
-    /// shows lighting of the host, and writing what is kept.
+    /// shows lighting of the host, writing what is kept, and looking at
+    /// which interfaces are connected.
     fn wait(&self, now: Instant) -> Option<Duration> {
         let attend = self.controller.wants_attention().then_some(ATTEND_EVERY);
-        match (attend, self.kept.due_in(now)) {
-            (Some(attend), Some(save)) => Some(attend.min(save)),
-            (attend, save) => attend.or(save),
+        let look = self
+            .controller
+            .watches()
+            .then(|| self.look_at.saturating_duration_since(now));
+        [attend, self.kept.due_in(now), look]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Looks at which interfaces are connected if it is time for that, and
+    /// notes if a scan is due. Not before the first scan: there is nothing
+    /// to compare with then.
+    fn look(&mut self, now: Instant) {
+        if !self.controller.watches() || now < self.look_at {
+            return;
         }
+        self.look_at = now + LOOK_EVERY;
+        match self.controller.scan_is_due() {
+            Ok(true) => self.scan_due.store(true, Ordering::Release),
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("chrylux: the connected devices could not be looked at: {error}");
+            }
+        }
+    }
+
+    /// Looks for connected devices with lighting, which closes the open
+    /// one. A scan that was due is this one.
+    fn scan(&mut self) -> Result<Vec<DeviceEntry>, CommandError> {
+        self.last_profile = None;
+        self.scan_due.store(false, Ordering::Release);
+        let found = self.controller.scan();
+        // The scan took its own look at what is connected.
+        self.look_at = Instant::now() + LOOK_EVERY;
+        Ok(found?.into_iter().map(DeviceEntry::from).collect())
     }
 
     /// Keeps what the open device shows as what the user chose for it.
@@ -322,13 +377,18 @@ fn stopped() -> CommandError {
 /// An open device is closed first, which hands its lighting back.
 #[tauri::command]
 pub async fn scan_devices(state: State<'_, AppState>) -> Result<Vec<DeviceEntry>, CommandError> {
-    state
-        .run(|core| {
-            core.last_profile = None;
-            let found = core.controller.scan()?;
-            Ok(found.into_iter().map(DeviceEntry::from).collect())
-        })
-        .await
+    state.run(Core::scan).await
+}
+
+/// Whether the devices should be scanned again: the connection of the open
+/// device went, a device that is likely the open one came on another
+/// connection, or what is connected changed while no device was open.
+///
+/// The worker finds that out by itself, see [`Controller::scan_is_due`],
+/// and this command only reads its note. Nothing is sent to a device.
+#[tauri::command]
+pub fn scan_is_due(state: State<'_, AppState>) -> bool {
+    state.scan_due.load(Ordering::Acquire)
 }
 
 /// Opens a device of the last scan and returns what it can do and what it
@@ -525,8 +585,8 @@ fn show_kept_profile<T: Transport>(
     }
     let failure = match shown {
         Ok(true) => None,
-        // The device took the lighting back in between. It shows what was
-        // sent after that, and the session holds no more than that.
+        // The device took the lighting back in between, or its keys keep
+        // colors from before. The session holds what the device shows.
         Ok(false) => Some(CommandError::profile_in_part()),
         Err(error) => Some(CommandError::from(error)),
     };
