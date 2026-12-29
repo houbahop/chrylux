@@ -661,10 +661,13 @@ export class App {
     // A scan that could not read the name of a device lists it under a
     // general one. From here on it goes by the name it reported, which is
     // the one that lighting and profiles are kept under, until the next
-    // scan: also while another device is open.
-    this.devices.update((entries) =>
-      entries.map((entry) => (entry.id === id ? { ...entry, name: device.name } : entry)),
-    );
+    // scan: also while another device is open. A device that reported no
+    // name this time has no profiles, and keeps the name it is listed with.
+    if (device.profiles !== null) {
+      this.devices.update((entries) =>
+        entries.map((entry) => (entry.id === id ? { ...entry, name: device.name } : entry)),
+      );
+    }
     // What was chosen belongs to the device that was open before. This
     // one starts with what it shows: the core kept what was chosen for it
     // last, and showed it again.
