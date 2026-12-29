@@ -66,8 +66,9 @@ pub struct HidInterface {
 /// Where an interface is connected.
 ///
 /// Two snapshots give the same value for an interface that stayed connected
-/// in between. The product name is left out on purpose: an operating system
-/// can read it differently from one snapshot to the next.
+/// in between, in whatever order the operating system lists its collections.
+/// The product name is left out on purpose: an operating system can read it
+/// differently from one snapshot to the next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Connection {
     product_id: u16,
@@ -78,10 +79,12 @@ pub struct Connection {
 impl HidInterface {
     /// Where this interface is connected, to compare two snapshots.
     pub fn connection(&self) -> Connection {
+        let mut paths = self.paths.clone();
+        paths.sort();
         Connection {
             product_id: self.product_id,
             interface_number: self.interface_number,
-            paths: self.paths.clone(),
+            paths,
         }
     }
 }
@@ -464,6 +467,17 @@ mod tests {
         let second = read("Ex\u{5a45}mple");
 
         assert_ne!(first, second);
+        assert_eq!(first[0].connection(), second[0].connection());
+    }
+
+    #[test]
+    fn connection_is_the_same_in_whatever_order_the_collections_are_listed() {
+        let col1 = || entry(0xC541, 2, 0xFF00, WIN_A_COL1);
+        let col2 = || entry(0xC541, 2, 0xFF00, WIN_A_COL2);
+        let first = group_interfaces(&[col1(), col2()], |_| true);
+        let second = group_interfaces(&[col2(), col1()], |_| true);
+
+        assert_ne!(paths(&first[0]), paths(&second[0]));
         assert_eq!(first[0].connection(), second[0].connection());
     }
 

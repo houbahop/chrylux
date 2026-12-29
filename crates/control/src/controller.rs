@@ -119,7 +119,17 @@ impl Controller {
         let _ = self.close();
         self.found.clear();
 
-        let enumerator = HidEnumerator::new()?;
+        let enumerator = match HidEnumerator::new() {
+            Ok(enumerator) => enumerator,
+            Err(error) => {
+                // Nothing is known about what is connected now, and the
+                // session is closed. Whatever the next look finds counts
+                // as a change, so that a scan follows it.
+                self.connected = Some(Vec::new());
+                self.looks_without_answer = 0;
+                return Err(error.into());
+            }
+        };
         let interfaces = enumerator.interfaces();
         for attempt in 0..SCAN_ATTEMPTS {
             if attempt > 0 {
@@ -174,7 +184,11 @@ impl Controller {
     /// alone whatever else was connected.
     ///
     /// A change is reported once. An interface that came and gives no
-    /// answer yet is asked again by the next looks, a few times.
+    /// answer yet, or not to every question, is asked again by the next
+    /// looks, a few times.
+    ///
+    /// After a scan that could not list the devices, the first look that
+    /// can says that a scan is due if anything is connected.
     pub fn scan_is_due(&mut self) -> Result<bool, ControlError> {
         let Some(before) = self.connected.as_ref() else {
             return Ok(false);
@@ -204,24 +218,24 @@ impl Controller {
                     .as_ref()
                     .and_then(|(_, session)| session.reported_name());
                 let mut same_device = false;
-                let mut silent = Vec::new();
+                let mut unsure = Vec::new();
                 for interface in &interfaces {
                     let connection = interface.connection();
                     if !came.contains(&connection) {
                         continue;
                     }
                     match self.probe_direct(&enumerator, interface) {
-                        Probe::Lighting(found) => {
+                        (Probe::Silent, _) | (_, false) => unsure.push(connection),
+                        (Probe::Lighting(found), true) => {
                             same_device |= name.is_some_and(|name| name == found);
                         }
-                        Probe::Silent => silent.push(connection),
-                        Probe::NoLighting | Probe::Hidpp10 => {}
+                        (Probe::NoLighting | Probe::Hidpp10, true) => {}
                     }
                 }
-                if !same_device && !silent.is_empty() && self.looks_without_answer < LOOKS_AGAIN {
+                if !same_device && !unsure.is_empty() && self.looks_without_answer < LOOKS_AGAIN {
                     // Left out of what was seen, so that they come again.
                     self.looks_without_answer += 1;
-                    now.retain(|connection| !silent.contains(connection));
+                    now.retain(|connection| !unsure.contains(connection));
                 } else {
                     self.looks_without_answer = 0;
                 }
@@ -233,16 +247,17 @@ impl Controller {
         Ok(due)
     }
 
-    /// What answers at the direct index of `interface`. An interface that
-    /// cannot be opened counts as silent, and one that is not for HID++
-    /// requests as without lighting.
-    fn probe_direct(&self, enumerator: &HidEnumerator, interface: &HidInterface) -> Probe {
+    /// What answers at the direct index of `interface`, and whether that
+    /// is certain, see [`probe`]. An interface that cannot be opened counts
+    /// as silent, and one that is not for HID++ requests as without
+    /// lighting.
+    fn probe_direct(&self, enumerator: &HidEnumerator, interface: &HidInterface) -> (Probe, bool) {
         match enumerator.open(interface) {
             Ok(Some(mut transport)) if transport.supports(ReportKind::Long) => {
                 probe(&mut transport, DEVICE_INDEX_DIRECT, &self.software_ids)
             }
-            Ok(_) => Probe::NoLighting,
-            Err(_) => Probe::Silent,
+            Ok(_) => (Probe::NoLighting, true),
+            Err(_) => (Probe::Silent, true),
         }
     }
 
@@ -409,6 +424,7 @@ fn change<I: PartialEq + Clone>(before: &[I], now: &[I], open: Option<&I>) -> Ch
 }
 
 /// What one device index answered during a scan.
+#[derive(Debug, PartialEq, Eq)]
 enum Probe {
     /// A HID++ 2.0 device with lighting, and its name.
     Lighting(String),
@@ -427,37 +443,55 @@ enum Probe {
 /// also looked at if nothing usable comes from the direct index, because a
 /// receiver that stays silent there can still pass on what its devices say.
 fn lighting_devices<T: Transport>(transport: &mut T, ids: &SoftwareIds) -> Vec<(u8, String)> {
-    match probe(transport, DEVICE_INDEX_DIRECT, ids) {
+    match probe(transport, DEVICE_INDEX_DIRECT, ids).0 {
         Probe::Lighting(name) => return vec![(DEVICE_INDEX_DIRECT, name)],
         Probe::NoLighting => return Vec::new(),
         Probe::Hidpp10 | Probe::Silent => {}
     }
     RECEIVER_SLOTS
-        .filter_map(|device_index| match probe(transport, device_index, ids) {
+        .filter_map(|device_index| match probe(transport, device_index, ids).0 {
             Probe::Lighting(name) => Some((device_index, name)),
             _ => None,
         })
         .collect()
 }
 
-fn probe<T: Transport>(transport: &mut T, device_index: u8, ids: &SoftwareIds) -> Probe {
+/// Asks one device index what a scan wants to know. Returns what it
+/// answered, and whether that is certain.
+///
+/// It is not certain if a question after the first one failed: the device
+/// then counts as without the feature that was asked for, or as without a
+/// name. A scan lists it like that. A look at an interface that just came
+/// asks again instead, because a device can fail a question in its first
+/// moments on a connection.
+fn probe<T: Transport>(transport: &mut T, device_index: u8, ids: &SoftwareIds) -> (Probe, bool) {
     let mut device = Device::new(transport, device_index, ReportKind::Long)
         .with_timeout(SCAN_TIMEOUT)
         .with_software_ids(ids);
     match device.protocol_version() {
         Ok(_) => {}
-        Err(DeviceError::Hidpp10(_)) => return Probe::Hidpp10,
-        Err(_) => return Probe::Silent,
+        Err(DeviceError::Hidpp10(_)) => return (Probe::Hidpp10, true),
+        Err(_) => return (Probe::Silent, true),
     }
+    let mut certain = true;
     let has_lighting = [effects::FEATURE, brightness::FEATURE]
         .into_iter()
-        .any(|feature| device.supports(feature).unwrap_or(false));
+        .any(|feature| {
+            device.supports(feature).unwrap_or_else(|_| {
+                certain = false;
+                false
+            })
+        });
     if !has_lighting {
-        return Probe::NoLighting;
+        return (Probe::NoLighting, certain);
     }
     match device.name() {
-        Ok(name) if !name.trim().is_empty() => Probe::Lighting(name),
-        _ => Probe::Lighting(UNNAMED.to_owned()),
+        Ok(name) if !name.trim().is_empty() => (Probe::Lighting(name), certain),
+        // The device says that it has no name.
+        Ok(_) | Err(DeviceError::FeatureNotSupported(_)) => {
+            (Probe::Lighting(UNNAMED.to_owned()), certain)
+        }
+        Err(_) => (Probe::Lighting(UNNAMED.to_owned()), false),
     }
 }
 
@@ -544,6 +578,81 @@ mod tests {
         assert!(device.protocol_version().is_err());
         let first = next.written()[0][3] & 0x0F;
         assert!(!used.contains(&first), "{first:#04x} in {used:02x?}");
+    }
+
+    /// The reply of the device at the direct index to a request that
+    /// comes after no unanswered one.
+    fn queue_reply(transport: &mut MockTransport, feature_index: u8, function: u8, params: &[u8]) {
+        let reply = Frame::request(
+            ReportKind::Long,
+            DEVICE_INDEX_DIRECT,
+            feature_index,
+            function,
+            SOFTWARE_ID,
+            params,
+        );
+        transport.queue_report(reply.unwrap().to_bytes());
+    }
+
+    #[test]
+    fn probe_of_a_device_that_answers_everything_is_certain() {
+        let mut transport = MockTransport::new();
+        queue_keyboard(&mut transport, DEVICE_INDEX_DIRECT, 0);
+
+        assert_eq!(
+            probe(&mut transport, DEVICE_INDEX_DIRECT, &software_ids()),
+            (Probe::Lighting("Kb".to_owned()), true)
+        );
+    }
+
+    #[test]
+    fn device_that_says_it_has_no_name_is_certain() {
+        let mut transport = MockTransport::new();
+        queue_reply(&mut transport, 0, 1, &[4, 2, 1]);
+        queue_reply(&mut transport, 0, 0, &[EFFECTS]);
+        // Index 0 for the name: the device does not have that feature.
+        queue_reply(&mut transport, 0, 0, &[0]);
+
+        assert_eq!(
+            probe(&mut transport, DEVICE_INDEX_DIRECT, &software_ids()),
+            (Probe::Lighting(UNNAMED.to_owned()), true)
+        );
+    }
+
+    #[test]
+    fn name_that_could_not_be_read_is_not_certain() {
+        let mut transport = MockTransport::new();
+        queue_reply(&mut transport, 0, 1, &[4, 2, 1]);
+        queue_reply(&mut transport, 0, 0, &[EFFECTS]);
+        queue_no_answer(&mut transport);
+
+        assert_eq!(
+            probe(&mut transport, DEVICE_INDEX_DIRECT, &software_ids()),
+            (Probe::Lighting(UNNAMED.to_owned()), false)
+        );
+    }
+
+    #[test]
+    fn lighting_that_could_not_be_asked_for_is_not_certain() {
+        let mut transport = MockTransport::new();
+        queue_reply(&mut transport, 0, 1, &[4, 2, 1]);
+        queue_no_answer(&mut transport);
+
+        assert_eq!(
+            probe(&mut transport, DEVICE_INDEX_DIRECT, &software_ids()),
+            (Probe::NoLighting, false)
+        );
+    }
+
+    #[test]
+    fn silence_and_a_receiver_are_certain() {
+        let mut transport = MockTransport::new();
+        queue_no_answer(&mut transport);
+
+        assert_eq!(
+            probe(&mut transport, DEVICE_INDEX_DIRECT, &software_ids()),
+            (Probe::Silent, true)
+        );
     }
 
     #[test]
