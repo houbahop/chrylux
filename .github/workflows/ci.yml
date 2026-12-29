@@ -92,8 +92,6 @@ jobs:
         run: cargo install cargo-about --locked --features cli --version 0.9.3
       - name: Build the package
         run: sh packaging/linux/build-deb.sh
-      # The package holds the files that are expected and no others, and
-      # nothing that runs at installation.
       - name: Check what the package holds
         run: sh packaging/linux/check-deb.sh target/package/*.deb
       # A release sets its version with this script, from the name of its

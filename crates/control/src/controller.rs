@@ -30,9 +30,9 @@ const RECEIVER_SLOTS: std::ops::RangeInclusive<u8> = 1..=6;
 /// gave no certain answer.
 const LOOKS_AGAIN: u8 = 3;
 
-/// The report ID of a short HID++ report, and the sub ID with which a
-/// receiver says that a device linked to it or left.
+/// The report ID of a short HID++ report.
 const SHORT_REPORT: u8 = 0x10;
+/// The sub ID with which a receiver says that a device linked to it or left.
 const DEVICE_CONNECTION: u8 = 0x41;
 
 /// Set in that report if the link is not there: the device left.
@@ -94,8 +94,9 @@ pub struct Controller {
     /// `connected`, so that the next look takes them as having just come.
     asked_again: Vec<(Connection, u8)>,
     /// The interfaces that are listened to, after a scan that found no
-    /// device: a receiver says on its own when a device links to it.
-    /// Nothing is sent to them.
+    /// device. A wireless device that wakes up changes nothing in what is
+    /// connected, but its receiver says on its own that it linked. Nothing
+    /// is sent to them.
     listening: Vec<HidTransport>,
     /// The software IDs of the requests of every scan and session.
     software_ids: SoftwareIds,
@@ -136,7 +137,7 @@ impl Controller {
         // running.
         let _ = self.close();
         self.found.clear();
-        // Their reports would be missing in what the scan reads.
+        // The scan opens the same interfaces and reads them alone.
         self.listening.clear();
 
         let enumerator = match HidEnumerator::new() {
@@ -167,9 +168,6 @@ impl Controller {
         self.connected = Some(interfaces.iter().map(HidInterface::connection).collect());
         self.asked_again.clear();
 
-        // Without a device, the interfaces are listened to: a wireless
-        // device that wakes up changes nothing in what is connected, and
-        // its receiver says that it linked.
         if self.found.is_empty() {
             self.listening = interfaces
                 .iter()
@@ -197,8 +195,8 @@ impl Controller {
     /// asked last. A scan may find the device now.
     ///
     /// Reads what the interfaces sent on their own and sends nothing. Every
-    /// other report is dropped unread. An interface that cannot be read any
-    /// more, as one that was unplugged, is no longer listened to.
+    /// other report is dropped. An interface that cannot be read any more,
+    /// as one that was unplugged, is no longer listened to.
     pub fn heard_a_device(&mut self) -> bool {
         let mut heard = false;
         self.listening
@@ -240,8 +238,7 @@ impl Controller {
     ///
     /// A change is reported once. An interface that came and gives no
     /// answer yet, or not to every question, is asked again by the next
-    /// looks, a few times. Each interface has its own count for that,
-    /// which starts again when the interface went and came.
+    /// looks, a few times since it came.
     ///
     /// After a scan that could not list the devices, the first look that
     /// can says that a scan is due if anything is connected.
@@ -370,9 +367,8 @@ impl Controller {
         // validity. That handing back failed says nothing about the device
         // to open.
         let _ = self.close();
-        // An ID that was valid a moment ago and is not any more: it was
-        // the one of the session that was just closed, and another device
-        // answers in its place. No session is open now.
+        // It was the ID of the session that was just closed, and another
+        // device answers in its place.
         let Some(found) = self.found.iter().find(|found| found.id == id) else {
             return Err(ControlError::DeviceChanged);
         };
@@ -887,7 +883,7 @@ mod tests {
 
     #[test]
     fn each_interface_is_asked_again_as_often_whenever_it_came() {
-        // One was asked again as often as it is, and another one came.
+        // One was asked again as often as is allowed, and another one came.
         assert_eq!(ask_again(&[(7, LOOKS_AGAIN)], &[7, 8]), vec![(8, 1)]);
         assert_eq!(ask_again(&[(7, 2)], &[7, 8]), vec![(7, 3), (8, 1)]);
     }

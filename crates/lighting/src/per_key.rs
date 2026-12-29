@@ -157,7 +157,7 @@ pub fn set_zones_to_one_color<T: Transport>(
         };
         let mut params = Vec::with_capacity(3 + ZONES_PER_COLOR_REQUEST);
         params.extend_from_slice(&color.to_bytes());
-        // Unused places repeat the last zone, so that no other zone is touched.
+        // Unused places repeat the last zone, as in `set_zones`.
         params.extend(
             chunk
                 .iter()

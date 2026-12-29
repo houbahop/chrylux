@@ -47,7 +47,7 @@ interface Wish {
   readonly settled?: () => void;
 }
 
-/** The controls a wish can be for, besides the effect of each cluster. */
+/** The controls a wish can be for. The functions name one for each profile, device or cluster. */
 const DEVICE = 'device';
 const CONTROL = 'control';
 const BRIGHTNESS = 'brightness';
@@ -113,7 +113,6 @@ export class App {
    * settings above run ahead of it while a choice waits to be sent.
    */
   private readonly confirmed = new Map<number, ClusterSettings>();
-  /** The key colors that the device confirmed last. */
   private confirmedKeyColors: ReadonlyMap<number, string> = new Map();
 
   /** What waits to be sent, by control, in the order it was asked for. */
@@ -166,7 +165,7 @@ export class App {
     () => this.device()?.clusters.find((cluster) => cluster.location === 'primary') ?? null,
   );
 
-  /** The index of the cluster that holds the keys, if the device has one. */
+  /** The index of that cluster, or `null`. */
   protected readonly keysCluster = computed(() => this.keys()?.index ?? null);
 
   /** Whether the keys take a color each, and so get the picture of the keyboard. */
@@ -529,7 +528,6 @@ export class App {
     });
   }
 
-  /** Reads the battery and the firmware once a device was opened. */
   private readAboutOfOpened(): void {
     if (this.device() !== null) {
       this.readAbout();

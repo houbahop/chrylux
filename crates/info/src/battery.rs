@@ -6,9 +6,7 @@
 //! charged. It does not report how full the battery is. That figure is
 //! estimated here from the voltage, along a general curve of a lithium
 //! cell. How the voltage falls as a battery empties differs from one
-//! device to the next, so the estimate is a rough one, and it is not made
-//! while the battery is being charged, when the voltage is above what the
-//! charge alone would give.
+//! device to the next, so the estimate is a rough one.
 
 use chrylux_device::Device;
 use chrylux_policy::FeatureId;
@@ -118,8 +116,8 @@ impl Battery {
     /// On battery it is read off a general curve of a lithium cell at the
     /// voltage the device reports. A battery that the device calls full
     /// is at 100. There is no estimate while the device has power from
-    /// outside otherwise: the voltage of a battery that is being charged
-    /// says little about its charge.
+    /// outside otherwise: a battery that is being charged has a voltage
+    /// above what its charge alone would give.
     #[must_use]
     pub fn estimated_percent(&self) -> Option<u8> {
         match self.supply {

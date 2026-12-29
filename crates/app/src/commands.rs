@@ -7,27 +7,26 @@
 //! there and waits for the result without blocking the window. Commands are
 //! therefore handled one after the other, in the order they arrive.
 //!
-//! While a device shows lighting of the host, the worker also looks a few
-//! times a second whether the device sent an event, and shows the lighting
-//! again if the device took it back. No command is needed for that, so it
-//! also happens while the window is closed.
+//! Between commands the worker does by itself what needs no command, so
+//! that it also happens while the window is closed:
 //!
-//! Every few seconds the worker also looks at which interfaces are
-//! connected, without sending anything for it. If the connection of the
-//! open device went, or the device came on another one, it notes that a
-//! scan is due, and the user interface asks for that note. A device that
-//! goes from its receiver to a cable is found again that way.
-//!
-//! A wireless device that wakes up changes nothing in the connected
-//! interfaces. After a scan that found no device, the worker therefore
-//! listens to the interfaces, without sending anything: a receiver says on
-//! its own when a device links to it. The worker then looks for devices by
-//! itself, and notes that a scan is due if it finds one. It also looks a
-//! few times without having heard anything, with a longer wait before
-//! each time, for a device that linked while a scan was reading.
-//!
-//! The worker also keeps what the user chose for each device, see
-//! [`crate::kept`], and writes it to its file when no command waits.
+//! - While a device shows lighting of the host, it looks a few times a
+//!   second whether the device sent an event, and shows the lighting again
+//!   if the device took it back.
+//! - Every few seconds it looks at which interfaces are connected, see
+//!   [`Controller::scan_is_due`]. If the connection of the open device
+//!   went, or the device came on another one, it notes that a scan is due,
+//!   and the user interface asks for that note. A device that goes from
+//!   its receiver to a cable is found again that way.
+//! - After a scan that found no device it listens to the interfaces,
+//!   without sending anything. A wireless device that wakes up changes
+//!   nothing in the connected interfaces, but its receiver says on its own
+//!   when a device links to it. The worker then looks for devices, and
+//!   notes that a scan is due if it finds one. It also looks a few times
+//!   without having heard anything, for a device that linked while a scan
+//!   was reading.
+//! - It writes what the user chose for each device to its file, see
+//!   [`crate::kept`].
 //!
 //! Only a few commands can wait for the worker. The user interface sends
 //! one at a time, so more than that is not its normal use, and a command
@@ -151,8 +150,6 @@ struct Core {
     scan_due: Arc<AtomicBool>,
     /// The names of the devices that the last scan found.
     connected: Vec<String>,
-    /// When the worker looks for devices again by itself, after a scan
-    /// that found none or after a receiver said that a device linked.
     again: Again,
 }
 
@@ -325,11 +322,8 @@ impl AppState {
 }
 
 impl Core {
-    /// How long the worker waits for a command at most, if it has
-    /// something to do without one: looking for events of a device that
-    /// shows lighting of the host, writing what is kept, looking at which
-    /// interfaces are connected, listening to them, and looking for
-    /// devices again.
+    /// How long the worker waits for a command at most. `None` if it has
+    /// nothing to do without one.
     fn wait(&self, now: Instant) -> Option<Duration> {
         let attend = self.controller.wants_attention().then_some(ATTEND_EVERY);
         let listen = self.controller.listens().then_some(LISTEN_EVERY);
@@ -413,9 +407,9 @@ impl Core {
         Ok(found)
     }
 
-    /// Looks for connected devices with lighting, which closes the open
-    /// one. A scan that was due is this one. If it finds none, the worker
-    /// looks again by itself a few times.
+    /// The scan of a command, see [`Core::find`]. A scan that was due is
+    /// this one. If it finds no device, the worker looks again by itself
+    /// a few times.
     fn scan(&mut self) -> Result<Vec<DeviceEntry>, CommandError> {
         self.last_profile = None;
         self.scan_due.store(false, Ordering::Release);
@@ -829,7 +823,6 @@ pub async fn delete_profile(
 /// bring it back: without it, such a desktop would have no way to quit.
 #[tauri::command]
 pub fn quit(app: tauri::AppHandle) {
-    // Ends the event loop, which hands the lighting back.
     app.exit(0);
 }
 

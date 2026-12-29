@@ -62,7 +62,7 @@ impl FunctionMask {
 /// One allowlisted feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AllowedFeature {
-    /// Feature ID.
+    /// Which feature the entry allows.
     pub id: FeatureId,
     /// Name used in logs and in the probe output.
     pub name: &'static str,
@@ -82,8 +82,9 @@ pub struct AllowedFeature {
 /// set an effect, hand lighting control to the host and back, make the
 /// device show the lighting again after it stopped on its own, and set key
 /// colors. The remaining functions of these features, such as those that
-/// change the lighting stored in the device, stay refused. Onboard profiles (`0x8100`) are deliberately absent:
-/// that feature can also write stored macros.
+/// change the lighting stored in the device, stay refused. Onboard profiles
+/// (`0x8100`) are deliberately absent: that feature can also write stored
+/// macros.
 pub const ALLOWED_FEATURES: &[AllowedFeature] = &[
     allow(0x0000, "root"),
     allow(0x0001, "feature set"),

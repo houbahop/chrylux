@@ -89,11 +89,9 @@ enum Failure {
     /// A command for every device failed on at least one. The single
     /// failures are printed as they happen.
     NotEveryDevice,
-    /// Lighting control could not be handed back.
     NotHandedBack {
-        /// What went wrong before that, if anything.
+        /// What went wrong before the handback, if anything.
         applying: Option<LightingError>,
-        /// What went wrong while handing control back.
         handback: LightingError,
     },
 }
@@ -203,18 +201,15 @@ fn main() -> ExitCode {
 /// The features a device must have for a command.
 #[derive(Debug, Clone, Copy)]
 enum Needs {
-    /// Every one of these.
     All(&'static [FeatureId]),
-    /// At least one of these.
     Any(&'static [FeatureId]),
 }
 
 /// Which of the devices with the needed features a command works on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scope {
-    /// The first one found.
     First,
-    /// Every one. A failure on one device does not keep the others out.
+    /// A failure on one device does not keep the others out.
     Every,
 }
 
@@ -627,7 +622,8 @@ mod tests {
     fn devices_are_chosen_by_the_features_a_command_needs() {
         use chrylux_transport::mock::MockTransport;
 
-        // Root lookups: brightness present, effects absent, per-key absent.
+        // One reply of the root feature per lookup: the index of the
+        // feature, or 0 if the device does not have it.
         fn lookups(transport: &mut MockTransport, indexes: &[u8]) {
             for index in indexes {
                 let reply = Frame::request(

@@ -46,7 +46,6 @@ pub enum OnClose {
 }
 
 impl Tray {
-    /// What closing the window does at this moment.
     pub fn on_close(&self) -> OnClose {
         if self.hides_window.load(Ordering::Relaxed) {
             OnClose::Hide

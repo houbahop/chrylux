@@ -32,6 +32,5 @@ export class ClusterCard {
     }
   });
 
-  /** What the cluster shows, in a few words. */
   protected readonly summary = computed(() => summaryOf(this.settings()));
 }

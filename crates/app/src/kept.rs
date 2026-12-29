@@ -83,12 +83,10 @@ impl Kept {
         }
     }
 
-    /// The names of the profiles of the device with the name `device`.
     pub fn profiles(&self, device: &str) -> Vec<String> {
         self.saved.profiles(device).map(str::to_owned).collect()
     }
 
-    /// The lighting of the profile `name` of the device.
     pub fn profile(&self, device: &str, name: &str) -> Option<&Lighting> {
         self.saved.profile(device, name)
     }

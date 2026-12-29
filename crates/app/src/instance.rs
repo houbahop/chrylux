@@ -63,11 +63,10 @@ pub fn start() -> Start {
     }
 }
 
-/// The directory for the two files, which only this user can write to.
+/// The directory for the two files.
 ///
 /// A user without a run time directory, as after a login without a
-/// session, has the files next to the settings. That directory is checked
-/// in the same way before it is used.
+/// session, has the files next to the settings.
 fn directory() -> Option<PathBuf> {
     directory_from(cfg!(windows), |name| env::var_os(name).map(PathBuf::from))
         .or_else(settings_directory)

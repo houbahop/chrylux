@@ -9,11 +9,9 @@
 //! - [`Controller::scan`] lists the connected devices that have lighting,
 //!   each under an ID that means something only to the controller.
 //! - [`Controller::open`] starts a [`Session`] with one of them.
-//! - The session shows an effect, sets the brightness and hands the
-//!   lighting back to the device. It also tells what it shows as a
-//!   [`Lighting`], and shows one that was kept from an earlier session.
-//! - The session reads what the device reports about its battery and its
-//!   firmware, as an [`About`].
+//! - The session sets the lighting, tells what it shows as a [`Lighting`]
+//!   and hands the lighting back to the device. It reads what the device
+//!   reports about its battery and its firmware, as an [`About`].
 //!
 //! Every value is checked against what the device reported when the session
 //! was opened, and every request still passes the allowlist in the device

@@ -4,10 +4,8 @@
 //!
 //! The window shows a user interface that is compiled into the binary. The
 //! user interface is the least trusted part of the application, so it gets
-//! exactly twelve commands, ten about lighting, one that reads the battery
-//! and the firmware of a device and one that ends the application, and no
-//! other way to reach the device, the file system, the network or other
-//! programs:
+//! the commands in [`commands`] and no other way to reach a device, the
+//! file system, the network or other programs:
 //!
 //! - The commands are declared in `build.rs`, and the single capability in
 //!   `capabilities/main.json` allows them for the main window and allows
@@ -27,10 +25,10 @@
 //! The application runs once per user, see [`instance`]. Starting it again
 //! brings the window of the running application back and opens no device.
 //!
-//! What the user chose for a device is kept in a file of the user and shown
-//! again when the device is opened, see [`kept`]. So are the profiles of a
-//! device. The user interface names a profile and nothing else of that
-//! file: the lighting in it is what a device confirmed.
+//! What the user chose for a device and the profiles of the device are
+//! kept in a file of the user, see [`kept`]. The user interface names a
+//! profile or a device of that file and nothing else: the lighting in it
+//! is what a device confirmed.
 //!
 //! A release build has no developer tools, and it shows its window only
 //! in an environment that does not switch on the debugging interface of

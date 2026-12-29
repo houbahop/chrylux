@@ -6,7 +6,6 @@ use chrylux_device::{Device, SOFTWARE_ID};
 use chrylux_hidpp::{Frame, ReportKind};
 use chrylux_transport::mock::MockTransport;
 
-/// Device index used in tests.
 pub const DEVICE_INDEX: u8 = 0x01;
 
 /// A long report with the given feature index, function and parameters.
