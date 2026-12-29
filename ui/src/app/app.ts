@@ -2,6 +2,7 @@
 
 import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@angular/core';
 import { ClusterCard } from './cluster-card';
+import { DeviceRow, DevicesCard } from './devices-card';
 import { ClusterSettings, effectOf, settingsOf } from './effect-controls';
 import { KeysCard } from './keys-card';
 import {
@@ -12,6 +13,7 @@ import {
   DeviceEntry,
   DeviceState,
   FirmwarePart,
+  KnownDevice,
   Lighting,
   ShownLighting,
   toCommandError,
@@ -54,6 +56,7 @@ const SHOW_PROFILE = 'show profile';
 const ABOUT = 'about';
 const saveOf = (profile: string) => `save profile ${profile}`;
 const deleteOf = (profile: string) => `delete profile ${profile}`;
+const forgetOf = (device: string) => `forget device ${device}`;
 const effectOn = (cluster: number) => `effect ${cluster}`;
 
 const DEFAULT_COLOR = '#ffd23f';
@@ -61,7 +64,7 @@ const DEFAULT_PERIOD_MS = 5000;
 
 @Component({
   selector: 'app-root',
-  imports: [ClusterCard, KeysCard],
+  imports: [ClusterCard, DevicesCard, KeysCard],
   templateUrl: './app.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: {
@@ -74,6 +77,8 @@ export class App {
   protected readonly phase = signal<Phase>('scanning');
   protected readonly devices = signal<readonly DeviceEntry[]>([]);
   protected readonly selectedId = signal<number | null>(null);
+  /** The devices that lighting or profiles are kept for, connected or not. */
+  private readonly known = signal<readonly KnownDevice[]>([]);
   /**
    * The device the application core has open, as far as the window knows.
    * The window can show none of it while another device is being opened.
@@ -124,6 +129,29 @@ export class App {
   protected readonly searching = computed(() => {
     const phase = this.phase();
     return phase === 'scanning' || phase === 'opening';
+  });
+
+  /**
+   * The list of devices: the ones of the last scan first, then the ones
+   * that are not connected and have lighting or profiles kept for them.
+   */
+  protected readonly deviceRows = computed<readonly DeviceRow[]>(() => {
+    const devices = this.devices();
+    const known = this.known();
+    const connected = devices.map(({ id, name }) => {
+      const kept = known.find((device) => device.name === name);
+      return {
+        key: `id ${id}`,
+        name,
+        id,
+        hasLighting: kept?.hasLighting ?? false,
+        profiles: kept?.profiles ?? 0,
+      };
+    });
+    const others = known
+      .filter(({ name }) => !devices.some((device) => device.name === name))
+      .map((device) => ({ ...device, key: `name ${device.name}`, id: null }));
+    return [...connected, ...others];
   });
 
   protected readonly hostInControl = computed(() => this.state()?.hostInControl ?? false);
@@ -244,8 +272,14 @@ export class App {
     this.wishes.clear();
     await this.ask(DEVICE, {
       send: async () => {
-        const devices = await this.lighting.scan();
-        this.devices.set(devices);
+        let devices: DeviceEntry[] = [];
+        try {
+          devices = await this.lighting.scan();
+        } finally {
+          // After a scan that failed, no device counts as connected.
+          this.devices.set(devices);
+          await this.readKnown();
+        }
         const first = devices[0];
         if (first === undefined) {
           this.selectedId.set(null);
@@ -258,10 +292,33 @@ export class App {
     this.readAboutOfOpened();
   }
 
+  /**
+   * Reads which devices have lighting or profiles kept for them. If that
+   * fails, the list stays as it was: it says nothing about a device.
+   */
+  private async readKnown(): Promise<void> {
+    try {
+      this.known.set(await this.lighting.knownDevices());
+    } catch {
+      // Read again with the next scan.
+    }
+  }
+
+  /**
+   * Gives up what is kept for a device that is not connected. The core
+   * refuses a device that the last scan found.
+   */
+  protected forgetDevice(name: string): void {
+    void this.ask(forgetOf(name), {
+      send: async () => {
+        this.known.set(await this.lighting.forgetDevice(name));
+      },
+    });
+  }
+
   /** Opens another device of the last scan. */
-  protected async select(text: string): Promise<void> {
-    const id = Number.parseInt(text, 10);
-    if (!Number.isFinite(id) || id === this.selectedId()) {
+  protected async select(id: number): Promise<void> {
+    if (!Number.isFinite(id) || id === this.selectedId() || this.searching()) {
       return;
     }
     // The controls of the device that was open go away at once, so that

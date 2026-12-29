@@ -43,5 +43,5 @@ mod format;
 pub use directory::{DIRECTORY, private_directory, settings_directory};
 pub use file::{LightingFile, LoadError};
 pub use format::{
-    FormatError, MAX_DEVICES, MAX_FILE_BYTES, MAX_PROFILES, ProfileError, SavedLighting,
+    FormatError, KeptDevice, MAX_DEVICES, MAX_FILE_BYTES, MAX_PROFILES, ProfileError, SavedLighting,
 };

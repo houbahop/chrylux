@@ -16,9 +16,17 @@ A keyboard that is put on its cable leaves its receiver and shows up as a USB de
 
 A device whose connection is still there is left alone, whatever else is plugged in, so a second device with lighting shows up after "Scan again" only. A wireless device that was switched off while the application looked for devices does not change that list when it is switched on, so it takes "Scan again" as well.
 
+## The list of devices
+
+The window lists the devices it knows. First come the ones that answered when the application last looked for devices, marked "Connected", of which one is open and marked "Selected". "Select" opens another one, which hands the lighting of the open one back to that device.
+
+After them come the devices that did not answer and have lighting or profiles kept for them, marked "Not connected", with what is kept for each. They are there from the start of the application, also when no device is connected. "Remove" gives up the lighting and the profiles of such a device, after a second click that confirms it, and this cannot be undone. A connected device is not removed as a whole: its lighting is given up with "Hand back to the device" and its profiles one by one.
+
+"Connected" says what the last look for devices found. A wireless device that is asleep or switched off counts as not connected until it answers one, and a device that is plugged in while another one is open shows up as connected after "Scan again". The list goes by the name a device reports, so two devices of the same model are one entry while they are not connected. A device that nothing was ever chosen for is in the list only while it is connected.
+
 ## What is kept
 
-The application keeps what was chosen for a device, the effect of each cluster and the colors of the keys, and the device shows it again when the application opens it: when Chrylux is started, after "Scan again" and after the application looked for devices by itself. Opening such a device puts the application in control of its lighting. "Hand back to the device" ends that, and nothing is shown again on the device until the next choice. Quitting Chrylux does not end it. The brightness is not kept, because it is a setting of the device itself. What is kept goes by the name a device reports, so two devices of the same model share it. It is in the file `lighting.json`, in `%LOCALAPPDATA%\io.github.houbahop.chrylux` on Windows and in `io.github.houbahop.chrylux` below the configuration directory of the user on Linux. Removing the file removes what is kept.
+The application keeps what was chosen for a device, the effect of each cluster and the colors of the keys, and the device shows it again when the application opens it: when Chrylux is started, after "Scan again" and after the application looked for devices by itself. Opening such a device puts the application in control of its lighting. "Hand back to the device" ends that, and nothing is shown again on the device until the next choice. Quitting Chrylux does not end it. The brightness is not kept, because it is a setting of the device itself. What is kept goes by the name a device reports, so two devices of the same model share it. It is in the file `lighting.json`, in `%LOCALAPPDATA%\io.github.houbahop.chrylux` on Windows and in `io.github.houbahop.chrylux` below the configuration directory of the user on Linux. Removing the file removes what is kept, and "Remove" in the list of devices does so for one device.
 
 ## Profiles
 

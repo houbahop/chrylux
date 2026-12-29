@@ -40,8 +40,9 @@ use tauri::State;
 use tauri::async_runtime::Receiver;
 
 use crate::dto::{
-    AboutView, CommandError, DeviceEntry, DeviceView, EffectSettings, KeyColorInput, LightingView,
-    ProfileMarks, ProfileShownView, ShownView, StateView, key_colors,
+    AboutView, CommandError, DeviceEntry, DeviceView, EffectSettings, KeyColorInput,
+    KnownDeviceView, LightingView, ProfileMarks, ProfileShownView, ShownView, StateView,
+    key_colors,
 };
 use crate::kept::Kept;
 
@@ -69,6 +70,8 @@ struct Core {
     look_at: Instant,
     /// Set when a look found that a scan is due, until the next scan.
     scan_due: Arc<AtomicBool>,
+    /// The names of the devices that the last scan found.
+    connected: Vec<String>,
 }
 
 /// One piece of work for the worker.
@@ -124,6 +127,7 @@ impl AppState {
                     last_profile: None,
                     look_at: Instant::now(),
                     scan_due: due,
+                    connected: Vec::new(),
                 };
                 // Leaving the loop drops the work that still waits.
                 while let Some(job) = next_job(&inbox, core.wait(Instant::now())) {
@@ -274,10 +278,14 @@ impl Core {
     fn scan(&mut self) -> Result<Vec<DeviceEntry>, CommandError> {
         self.last_profile = None;
         self.scan_due.store(false, Ordering::Release);
+        // A scan that fails found no device.
+        self.connected.clear();
         let found = self.controller.scan();
         // The scan took its own look at what is connected.
         self.look_at = Instant::now() + LOOK_EVERY;
-        Ok(found?.into_iter().map(DeviceEntry::from).collect())
+        let found = found?;
+        self.connected = found.iter().map(|device| device.name.clone()).collect();
+        Ok(found.into_iter().map(DeviceEntry::from).collect())
     }
 
     /// Keeps what the open device shows as what the user chose for it.
@@ -348,6 +356,35 @@ fn profile_marks<T: Transport>(
     }
 }
 
+/// The devices that lighting or profiles are kept for, in the order of
+/// their names.
+fn known_views(kept: &Kept) -> Vec<KnownDeviceView> {
+    let mut known: Vec<_> = kept.devices().map(KnownDeviceView::from).collect();
+    known.sort_by(|a, b| a.name.cmp(&b.name));
+    known
+}
+
+/// Gives up everything that is kept for the device with the name `name`,
+/// and returns the devices something is kept for then. A name nothing is
+/// kept for changes nothing.
+///
+/// A device of the last scan is refused, by the names in `connected`: it
+/// may be the open one, which shows what is kept for it, and its next
+/// change would keep that again. Its lighting is given up by handing it
+/// back, and its profiles one by one.
+fn forget_known_device(
+    kept: &mut Kept,
+    connected: &[String],
+    name: &str,
+    now: Instant,
+) -> Result<Vec<KnownDeviceView>, CommandError> {
+    if connected.iter().any(|device| device == name) {
+        return Err(CommandError::device_connected());
+    }
+    kept.forget(name, now);
+    Ok(known_views(kept))
+}
+
 /// Waits for the next piece of work. `None` means that the application is
 /// ending.
 ///
@@ -389,6 +426,33 @@ pub async fn scan_devices(state: State<'_, AppState>) -> Result<Vec<DeviceEntry>
 #[tauri::command]
 pub fn scan_is_due(state: State<'_, AppState>) -> bool {
     state.scan_due.load(Ordering::Acquire)
+}
+
+/// The devices that lighting or profiles are kept for, connected or not.
+/// Nothing is sent to a device.
+#[tauri::command]
+pub async fn known_devices(
+    state: State<'_, AppState>,
+) -> Result<Vec<KnownDeviceView>, CommandError> {
+    state.run(|core| Ok(known_views(&core.kept))).await
+}
+
+/// Gives up the lighting and the profiles that are kept for the device
+/// with the name `name`, which the last scan did not find. Returns the
+/// devices something is kept for then. Nothing is sent to a device.
+///
+/// The name is compared with the names that are kept and used for nothing
+/// else.
+#[tauri::command]
+pub async fn forget_device(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<Vec<KnownDeviceView>, CommandError> {
+    state
+        .run(move |core| {
+            forget_known_device(&mut core.kept, &core.connected, &name, Instant::now())
+        })
+        .await
 }
 
 /// Opens a device of the last scan and returns what it can do and what it
@@ -724,6 +788,67 @@ mod tests {
     fn on_both(color: Rgb) -> Lighting {
         let effect = Effect::Static { color };
         Lighting::new(BTreeMap::from([(0, effect), (1, effect)]), BTreeMap::new())
+    }
+
+    #[test]
+    fn known_devices_say_what_is_kept_for_each_in_the_order_of_the_names() {
+        let now = Instant::now();
+        let mut kept = Kept::load(None);
+        assert_eq!(known_views(&kept), []);
+        kept.save_profile("Mouse", "Work", &lighting(RED), now)
+            .unwrap();
+        kept.note(Some("Kb"), &lighting(RED), now);
+        kept.note(Some("Headset"), &lighting(RED), now);
+        let view = |name: &str, has_lighting, profiles| KnownDeviceView {
+            name: name.to_owned(),
+            has_lighting,
+            profiles,
+        };
+
+        assert_eq!(
+            known_views(&kept),
+            [
+                view("Headset", true, 0),
+                view("Kb", true, 0),
+                view("Mouse", false, 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn device_that_is_not_connected_is_forgotten_and_a_connected_one_is_not() {
+        let directory = TestDirectory::new("forget");
+        let now = Instant::now();
+        let mut kept = Kept::load(Some(directory.file()));
+        kept.save_profile("Mouse", "Work", &lighting(RED), now)
+            .unwrap();
+        kept.note(Some("Kb"), &lighting(RED), now);
+        kept.save();
+        let connected = ["Kb".to_owned()];
+
+        // The connected device keeps everything.
+        let refused = forget_known_device(&mut kept, &connected, "Kb", now).unwrap_err();
+        assert_eq!(refused.code, "device_connected");
+        assert_eq!(kept.of("Kb"), Some(&lighting(RED)));
+        assert_eq!(kept.due_in(now), None);
+
+        // A name nothing is kept for changes nothing.
+        let known = forget_known_device(&mut kept, &connected, "Other", now).unwrap();
+        assert_eq!(known.len(), 2);
+        assert_eq!(kept.due_in(now), None);
+
+        let known = forget_known_device(&mut kept, &connected, "Mouse", now).unwrap();
+        assert_eq!(
+            known.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(),
+            ["Kb"]
+        );
+        assert!(kept.profiles("Mouse").is_empty());
+        // The file follows, and the next start reads it without the device.
+        assert!(kept.due_in(now).is_some());
+        kept.save();
+        let read = Kept::load(Some(directory.file()));
+        assert_eq!(read.devices().count(), 1);
+        assert_eq!(read.of("Kb"), Some(&lighting(RED)));
     }
 
     #[test]

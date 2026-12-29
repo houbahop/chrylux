@@ -12,6 +12,8 @@
 const COMMANDS: &[&str] = &[
     "scan_devices",
     "scan_is_due",
+    "known_devices",
+    "forget_device",
     "open_device",
     "device_state",
     "device_about",

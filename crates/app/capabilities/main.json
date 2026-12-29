@@ -1,12 +1,14 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "The only capability. It lets the main window call the lighting commands of the application, the command that reads the battery and the firmware of a device and the command that ends the application, and nothing else: no core, window, event, file, shell or network permission.",
+  "description": "The only capability. It lets the main window call the lighting commands of the application, the commands for what is kept for each device, the command that reads the battery and the firmware of a device and the command that ends the application, and nothing else: no core, window, event, file, shell or network permission.",
   "local": true,
   "windows": ["main"],
   "permissions": [
     "allow-scan-devices",
     "allow-scan-is-due",
+    "allow-known-devices",
+    "allow-forget-device",
     "allow-open-device",
     "allow-device-state",
     "allow-device-about",

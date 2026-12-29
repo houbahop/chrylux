@@ -11,7 +11,7 @@ use chrylux_info::battery::{Battery, Supply};
 use chrylux_info::firmware::{Kind, Part};
 use chrylux_lighting::Rgb;
 use chrylux_lighting::effects::{Cluster, Effect, Location, MAX_PERIOD_MS, MIN_PERIOD_MS};
-use chrylux_store::ProfileError;
+use chrylux_store::{KeptDevice, ProfileError};
 use serde::{Deserialize, Serialize};
 
 /// One device with lighting that a scan found.
@@ -29,6 +29,28 @@ impl From<DeviceSummary> for DeviceEntry {
         Self {
             id: summary.id.0,
             name: summary.name,
+        }
+    }
+}
+
+/// One device that lighting or profiles are kept for, connected or not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownDeviceView {
+    /// The name the device reports. What is kept goes by it.
+    pub name: String,
+    /// Whether lighting is kept to be shown again on the device.
+    pub has_lighting: bool,
+    /// How many profiles the device has.
+    pub profiles: usize,
+}
+
+impl From<KeptDevice<'_>> for KnownDeviceView {
+    fn from(kept: KeptDevice<'_>) -> Self {
+        Self {
+            name: kept.name.to_owned(),
+            has_lighting: kept.has_lighting,
+            profiles: kept.profiles,
         }
     }
 }
@@ -538,6 +560,16 @@ impl CommandError {
         Self {
             code: "profile_shown_in_part",
             message: "the device shows a part of the profile: it took the lighting back, or its keys keep colors from before"
+                .to_owned(),
+        }
+    }
+
+    /// The error for giving up what is kept for a device that is
+    /// connected.
+    pub fn device_connected() -> Self {
+        Self {
+            code: "device_connected",
+            message: "the last scan found a device of this name, and what is kept for a connected device is not removed as a whole"
                 .to_owned(),
         }
     }

@@ -114,6 +114,8 @@ fn main() -> ExitCode {
         .invoke_handler(tauri::generate_handler![
             commands::scan_devices,
             commands::scan_is_due,
+            commands::known_devices,
+            commands::forget_device,
             commands::open_device,
             commands::device_state,
             commands::device_about,

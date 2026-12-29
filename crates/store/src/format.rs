@@ -68,6 +68,17 @@ impl Device {
     }
 }
 
+/// One device that something is kept for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptDevice<'a> {
+    /// The name the device reports.
+    pub name: &'a str,
+    /// Whether lighting is kept to be shown again on the device.
+    pub has_lighting: bool,
+    /// How many profiles the device has.
+    pub profiles: usize,
+}
+
 /// The lighting the user chose for each device, and the profiles of each
 /// device, by the name the device reports. Devices that report the same
 /// name share both.
@@ -100,6 +111,29 @@ impl SavedLighting {
         {
             Some(oldest) => {
                 self.devices.remove(oldest);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The devices something is kept for. The device whose lighting
+    /// changed last comes first.
+    pub fn devices(&self) -> impl Iterator<Item = KeptDevice<'_>> {
+        self.devices.iter().map(|kept| KeptDevice {
+            name: &kept.name,
+            has_lighting: !kept.lighting.is_empty(),
+            profiles: kept.profiles.len(),
+        })
+    }
+
+    /// Gives up everything that is kept for the device with the name
+    /// `device`: its lighting and its profiles. Returns whether there was
+    /// anything.
+    pub fn forget(&mut self, device: &str) -> bool {
+        match self.place(device) {
+            Some(place) => {
+                self.devices.remove(place);
                 true
             }
             None => false,
@@ -739,6 +773,38 @@ pub(crate) mod tests {
     }
 
     const STATIC: &str = r##"{"cluster":0,"effect":{"kind":"static","color":"#ff0000"}}"##;
+
+    #[test]
+    fn devices_are_listed_with_what_is_kept_for_them_and_can_be_forgotten() {
+        let mut saved = SavedLighting::default();
+        assert_eq!(saved.devices().count(), 0);
+        saved.set_profile("Mouse", "Work", &static_red()).unwrap();
+        saved.set_profile("Mouse", "Play", &static_red()).unwrap();
+        saved.set("Kb", &static_red());
+        let kept = |name, has_lighting, profiles| KeptDevice {
+            name,
+            has_lighting,
+            profiles,
+        };
+        // The device whose lighting changed last comes first.
+        assert_eq!(
+            saved.devices().collect::<Vec<_>>(),
+            [kept("Kb", true, 0), kept("Mouse", false, 2)]
+        );
+
+        // A device that is not kept leaves everything as it is.
+        assert!(!saved.forget("Other"));
+        assert_eq!(saved.devices().count(), 2);
+
+        assert!(saved.forget("Mouse"));
+        assert_eq!(saved.devices().collect::<Vec<_>>(), [kept("Kb", true, 0)]);
+        assert_eq!(saved.profiles("Mouse").count(), 0);
+        assert_eq!(saved.of("Kb"), Some(&static_red()));
+        // What is written holds nothing of the device any more.
+        let written = String::from_utf8(saved.to_json().unwrap()).unwrap();
+        assert!(!written.contains("Mouse"));
+        assert_eq!(read(&written), Ok(saved));
+    }
 
     #[test]
     fn lighting_is_written_in_a_fixed_form_and_read_back() {
