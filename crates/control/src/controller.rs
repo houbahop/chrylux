@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use chrylux_device::{Device, DeviceError, SoftwareIds};
 use chrylux_hidpp::{DEVICE_INDEX_DIRECT, ReportKind};
 use chrylux_lighting::{brightness, effects};
-use chrylux_transport::Transport;
 use chrylux_transport::hid::{Connection, HidEnumerator, HidInterface, HidTransport};
+use chrylux_transport::{Transport, TransportError};
 
 use crate::{ControlError, Session};
 
@@ -29,6 +29,18 @@ const RECEIVER_SLOTS: std::ops::RangeInclusive<u8> = 1..=6;
 /// How many further looks ask an interface again that had just come and
 /// gave no certain answer.
 const LOOKS_AGAIN: u8 = 3;
+
+/// The report ID of a short HID++ report, and the sub ID with which a
+/// receiver says that a device linked to it or left.
+const SHORT_REPORT: u8 = 0x10;
+const DEVICE_CONNECTION: u8 = 0x41;
+
+/// Set in that report if the link is not there: the device left.
+const LINK_NOT_ESTABLISHED: u8 = 0x40;
+
+/// How many reports are read from one interface at a time while it is
+/// listened to. More than that wait for the next time.
+const HEARD_AT_ONCE: usize = 32;
 
 /// Shown for a device that does not report a name.
 const UNNAMED: &str = "Logitech device";
@@ -81,6 +93,10 @@ pub struct Controller {
     /// the number of looks that asked it again. They are left out of
     /// `connected`, so that the next look takes them as having just come.
     asked_again: Vec<(Connection, u8)>,
+    /// The interfaces that are listened to, after a scan that found no
+    /// device: a receiver says on its own when a device links to it.
+    /// Nothing is sent to them.
+    listening: Vec<HidTransport>,
     /// The software IDs of the requests of every scan and session.
     software_ids: SoftwareIds,
     /// Keeps the controller from being sent to another thread.
@@ -103,6 +119,7 @@ impl Controller {
             connected: None,
             watcher: None,
             asked_again: Vec::new(),
+            listening: Vec::new(),
             software_ids: SoftwareIds::of_this_process(),
             one_thread: PhantomData,
         }
@@ -119,6 +136,8 @@ impl Controller {
         // running.
         let _ = self.close();
         self.found.clear();
+        // Their reports would be missing in what the scan reads.
+        self.listening.clear();
 
         let enumerator = match HidEnumerator::new() {
             Ok(enumerator) => enumerator,
@@ -148,6 +167,16 @@ impl Controller {
         self.connected = Some(interfaces.iter().map(HidInterface::connection).collect());
         self.asked_again.clear();
 
+        // Without a device, the interfaces are listened to: a wireless
+        // device that wakes up changes nothing in what is connected, and
+        // its receiver says that it linked.
+        if self.found.is_empty() {
+            self.listening = interfaces
+                .iter()
+                .filter_map(|interface| enumerator.open(interface).ok().flatten())
+                .collect();
+        }
+
         Ok(self
             .found
             .iter()
@@ -156,6 +185,31 @@ impl Controller {
                 name: found.name.clone(),
             })
             .collect())
+    }
+
+    /// Whether interfaces are listened to: after a scan that found no
+    /// device, until the next scan.
+    pub fn listens(&self) -> bool {
+        !self.listening.is_empty()
+    }
+
+    /// Whether a receiver said that a device linked to it, since this was
+    /// asked last. A scan may find the device now.
+    ///
+    /// Reads what the interfaces sent on their own and sends nothing. Every
+    /// other report is dropped unread. An interface that cannot be read any
+    /// more, as one that was unplugged, is no longer listened to.
+    pub fn heard_a_device(&mut self) -> bool {
+        let mut heard = false;
+        self.listening
+            .retain_mut(|listener| match heard_a_link(listener) {
+                Ok(linked) => {
+                    heard |= linked;
+                    true
+                }
+                Err(_) => false,
+            });
+        heard
     }
 
     /// Whether there was a scan, so that [`Controller::scan_is_due`] has
@@ -322,6 +376,8 @@ impl Controller {
         let Some(found) = self.found.iter().find(|found| found.id == id) else {
             return Err(ControlError::DeviceChanged);
         };
+        // A session reads its interface alone.
+        self.listening.clear();
 
         let enumerator = HidEnumerator::new()?;
         let Some(transport) = enumerator.open(&found.interface)? else {
@@ -399,6 +455,30 @@ impl Controller {
         }
         handed_back
     }
+}
+
+/// Reads what waits on an interface, without waiting for more. Returns
+/// whether a report among it says that a device linked.
+fn heard_a_link<T: Transport>(listener: &mut T) -> Result<bool, TransportError> {
+    let mut heard = false;
+    for _ in 0..HEARD_AT_ONCE {
+        match listener.read_report(Duration::ZERO)? {
+            Some(report) => heard |= says_a_device_linked(&report),
+            None => break,
+        }
+    }
+    Ok(heard)
+}
+
+/// Whether `report` is the one with which a receiver says that the device
+/// in one of its slots linked to it. The same report with the link not
+/// established says that the device left.
+fn says_a_device_linked(report: &[u8]) -> bool {
+    matches!(
+        report,
+        [SHORT_REPORT, slot, DEVICE_CONNECTION, _, info, ..]
+            if RECEIVER_SLOTS.contains(slot) && info & LINK_NOT_ESTABLISHED == 0
+    )
 }
 
 /// What a look at the connected interfaces found.
@@ -532,6 +612,72 @@ mod tests {
 
     const EFFECTS: u8 = 0x0A;
     const NAME: u8 = 0x03;
+
+    #[test]
+    fn report_of_a_receiver_that_a_device_linked_is_told_from_the_others() {
+        // What a receiver sent when its keyboard woke up.
+        assert!(says_a_device_linked(&[
+            0x10, 1, 0x41, 0x04, 0xA2, 0x5E, 0x40
+        ]));
+        assert!(says_a_device_linked(&[
+            0x10, 6, 0x41, 0x11, 0xA1, 0x7C, 0x40
+        ]));
+        // The same report for a device that left.
+        assert!(!says_a_device_linked(&[
+            0x10, 1, 0x41, 0x04, 0xE2, 0x5E, 0x40
+        ]));
+        // Not from a slot, another sub ID, a long report, and too short.
+        assert!(!says_a_device_linked(&[
+            0x10, 0xFF, 0x41, 0x04, 0xA2, 0x5E, 0x40
+        ]));
+        assert!(!says_a_device_linked(&[
+            0x10, 0, 0x41, 0x04, 0xA2, 0x5E, 0x40
+        ]));
+        assert!(!says_a_device_linked(&[
+            0x10, 1, 0x40, 0x04, 0xA2, 0x5E, 0x40
+        ]));
+        let mut long = vec![0x11, 1, 0x41, 0x04, 0xA2];
+        long.resize(20, 0);
+        assert!(!says_a_device_linked(&long));
+        assert!(!says_a_device_linked(&[0x10, 1, 0x41, 0x04]));
+        assert!(!says_a_device_linked(&[]));
+    }
+
+    #[test]
+    fn listening_reads_what_waits_and_sends_nothing() {
+        let mut transport = MockTransport::new();
+        // Nothing waits.
+        assert_eq!(heard_a_link(&mut transport), Ok(false));
+
+        // An event of a device, then the report of the receiver.
+        let mut event = vec![0x11, 1, 0x04, 0x00, 0x01, 0x01, 0x01];
+        event.resize(20, 0);
+        transport.queue_waiting_report(event);
+        transport.queue_waiting_report([0x10, 1, 0x41, 0x04, 0xA2, 0x5E, 0x40]);
+        assert_eq!(heard_a_link(&mut transport), Ok(true));
+        // It is heard once.
+        assert_eq!(heard_a_link(&mut transport), Ok(false));
+
+        // A device that left is not one that linked.
+        transport.queue_waiting_report([0x10, 1, 0x41, 0x04, 0xE2, 0x5E, 0x40]);
+        assert_eq!(heard_a_link(&mut transport), Ok(false));
+
+        // More than is read at a time waits for the next time.
+        for _ in 0..HEARD_AT_ONCE {
+            transport.queue_waiting_report([0x10, 1, 0x40, 0, 0, 0, 0]);
+        }
+        transport.queue_waiting_report([0x10, 1, 0x41, 0x04, 0xA2, 0x5E, 0x40]);
+        assert_eq!(heard_a_link(&mut transport), Ok(false));
+        assert_eq!(heard_a_link(&mut transport), Ok(true));
+
+        // An interface that is gone says so.
+        transport.disconnect();
+        assert_eq!(
+            heard_a_link(&mut transport),
+            Err(TransportError::Disconnected)
+        );
+        assert!(transport.written().is_empty());
+    }
 
     /// What a keyboard with effects and the name "Kb" answers to a probe
     /// that comes after `unanswered` requests without a reply.

@@ -18,6 +18,14 @@
 //! scan is due, and the user interface asks for that note. A device that
 //! goes from its receiver to a cable is found again that way.
 //!
+//! A wireless device that wakes up changes nothing in the connected
+//! interfaces. After a scan that found no device, the worker therefore
+//! listens to the interfaces, without sending anything: a receiver says on
+//! its own when a device links to it. The worker then looks for devices by
+//! itself, and notes that a scan is due if it finds one. It also looks a
+//! few times without having heard anything, with a longer wait before
+//! each time, for a device that linked while a scan was reading.
+//!
 //! The worker also keeps what the user chose for each device, see
 //! [`crate::kept`], and writes it to its file when no command waits.
 //!
@@ -33,7 +41,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use chrylux_control::{Controller, DeviceId, Session};
+use chrylux_control::{ControlError, Controller, DeviceId, DeviceSummary, Session};
 use chrylux_store::LightingFile;
 use chrylux_transport::Transport;
 use tauri::State;
@@ -57,6 +65,77 @@ const ATTEND_EVERY: Duration = Duration::from_millis(250);
 /// connected.
 const LOOK_EVERY: Duration = Duration::from_secs(3);
 
+/// How long the worker waits for a command before it reads what the
+/// interfaces sent that it listens to.
+const LISTEN_EVERY: Duration = Duration::from_millis(500);
+
+/// How long after a scan that found no device the worker looks for
+/// devices again by itself. Before each further time it waits twice as
+/// long as before the last.
+const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(1);
+
+/// How many times the worker looks for devices again by itself after a
+/// scan that found none: after 1, 3, 7, 15 and 31 seconds.
+const LOOKS_AGAIN: u8 = 5;
+
+/// How many times it looks at least after a receiver said that a device
+/// linked to it: after 1 and 3 seconds.
+const LOOKS_AFTER_LINK: u8 = 2;
+
+/// When the worker looks for devices again by itself, if it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Again(Option<NextLook>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NextLook {
+    at: Instant,
+    /// How long the wait for this look is.
+    wait: Duration,
+    /// How many looks are left, this one among them.
+    left: u8,
+}
+
+impl Again {
+    /// After a scan that found no device.
+    fn begin(now: Instant) -> Self {
+        Self(Some(NextLook {
+            at: now + LOOK_AGAIN_AFTER,
+            wait: LOOK_AGAIN_AFTER,
+            left: LOOKS_AGAIN,
+        }))
+    }
+
+    /// How long until the next look, if there is one.
+    fn due_in(self, now: Instant) -> Option<Duration> {
+        self.0.map(|next| next.at.saturating_duration_since(now))
+    }
+
+    fn is_due(self, now: Instant) -> bool {
+        self.due_in(now) == Some(Duration::ZERO)
+    }
+
+    /// After a receiver said that a device linked to it: the waits start
+    /// anew, and there are at least the looks for that.
+    fn hurry(self, now: Instant) -> Self {
+        let left = self.0.map_or(0, |next| next.left);
+        Self(Some(NextLook {
+            at: now + LOOK_AGAIN_AFTER,
+            wait: LOOK_AGAIN_AFTER,
+            left: left.max(LOOKS_AFTER_LINK),
+        }))
+    }
+
+    /// After a look that found no device either: the next one comes after
+    /// twice the wait, unless this was the last.
+    fn later(self, now: Instant) -> Self {
+        Self(self.0.filter(|next| next.left > 1).map(|next| NextLook {
+            at: now + next.wait * 2,
+            wait: next.wait * 2,
+            left: next.left - 1,
+        }))
+    }
+}
+
 /// What the worker owns: the devices, and what is kept of their lighting.
 #[derive(Debug)]
 struct Core {
@@ -72,6 +151,9 @@ struct Core {
     scan_due: Arc<AtomicBool>,
     /// The names of the devices that the last scan found.
     connected: Vec<String>,
+    /// When the worker looks for devices again by itself, after a scan
+    /// that found none or after a receiver said that a device linked.
+    again: Again,
 }
 
 /// One piece of work for the worker.
@@ -128,6 +210,7 @@ impl AppState {
                     look_at: Instant::now(),
                     scan_due: due,
                     connected: Vec::new(),
+                    again: Again::default(),
                 };
                 // Leaving the loop drops the work that still waits.
                 while let Some(job) = next_job(&inbox, core.wait(Instant::now())) {
@@ -148,6 +231,8 @@ impl AppState {
                         job(&mut core);
                     }
                     core.look(Instant::now());
+                    core.listen(Instant::now());
+                    core.look_again(Instant::now());
                     core.kept.save_if_due(Instant::now());
                 }
                 // The application is ending. The file comes first: handing
@@ -242,18 +327,26 @@ impl AppState {
 impl Core {
     /// How long the worker waits for a command at most, if it has
     /// something to do without one: looking for events of a device that
-    /// shows lighting of the host, writing what is kept, and looking at
-    /// which interfaces are connected.
+    /// shows lighting of the host, writing what is kept, looking at which
+    /// interfaces are connected, listening to them, and looking for
+    /// devices again.
     fn wait(&self, now: Instant) -> Option<Duration> {
         let attend = self.controller.wants_attention().then_some(ATTEND_EVERY);
+        let listen = self.controller.listens().then_some(LISTEN_EVERY);
         let look = self
             .controller
             .watches()
             .then(|| self.look_at.saturating_duration_since(now));
-        [attend, self.kept.due_in(now), look]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            attend,
+            listen,
+            self.kept.due_in(now),
+            look,
+            self.again.due_in(now),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Looks at which interfaces are connected if it is time for that, and
@@ -273,11 +366,43 @@ impl Core {
         }
     }
 
+    /// Reads what the interfaces sent that are listened to. If a receiver
+    /// said that a device linked to it, the worker looks for devices in a
+    /// moment: the device may need that long to answer.
+    fn listen(&mut self, now: Instant) {
+        if self.controller.heard_a_device() {
+            self.again = self.again.hurry(now);
+        }
+    }
+
+    /// Looks for devices again if a scan found none and it is time for
+    /// that, and notes that a scan is due if there is one now: the user
+    /// interface scans then, and opens the device.
+    ///
+    /// Only while no device is open, because a scan closes the open one.
+    /// Not while a scan is due anyway: that one starts this anew if it
+    /// finds no device.
+    fn look_again(&mut self, now: Instant) {
+        if !self.again.is_due(now) {
+            return;
+        }
+        if self.controller.open_device().is_some() || self.scan_due.load(Ordering::Acquire) {
+            self.again = Again::default();
+            return;
+        }
+        match self.find() {
+            Ok(found) if !found.is_empty() => {
+                self.again = Again::default();
+                self.scan_due.store(true, Ordering::Release);
+            }
+            // Nothing yet, or the devices could not be listed this time.
+            Ok(_) | Err(_) => self.again = self.again.later(Instant::now()),
+        }
+    }
+
     /// Looks for connected devices with lighting, which closes the open
-    /// one. A scan that was due is this one.
-    fn scan(&mut self) -> Result<Vec<DeviceEntry>, CommandError> {
-        self.last_profile = None;
-        self.scan_due.store(false, Ordering::Release);
+    /// one, and keeps their names.
+    fn find(&mut self) -> Result<Vec<DeviceSummary>, ControlError> {
         // A scan that fails found no device.
         self.connected.clear();
         let found = self.controller.scan();
@@ -285,6 +410,20 @@ impl Core {
         self.look_at = Instant::now() + LOOK_EVERY;
         let found = found?;
         self.connected = found.iter().map(|device| device.name.clone()).collect();
+        Ok(found)
+    }
+
+    /// Looks for connected devices with lighting, which closes the open
+    /// one. A scan that was due is this one. If it finds none, the worker
+    /// looks again by itself a few times.
+    fn scan(&mut self) -> Result<Vec<DeviceEntry>, CommandError> {
+        self.last_profile = None;
+        self.scan_due.store(false, Ordering::Release);
+        self.again = Again::default();
+        let found = self.find()?;
+        if found.is_empty() {
+            self.again = Again::begin(Instant::now());
+        }
         Ok(found.into_iter().map(DeviceEntry::from).collect())
     }
 
@@ -788,6 +927,53 @@ mod tests {
     fn on_both(color: Rgb) -> Lighting {
         let effect = Effect::Static { color };
         Lighting::new(BTreeMap::from([(0, effect), (1, effect)]), BTreeMap::new())
+    }
+
+    #[test]
+    fn worker_looks_again_five_times_with_twice_the_wait_each_time() {
+        let start = Instant::now();
+        assert_eq!(Again::default().due_in(start), None);
+        assert!(!Again::default().is_due(start));
+
+        let mut again = Again::begin(start);
+        let mut now = start;
+        let mut waits = Vec::new();
+        while let Some(wait) = again.due_in(now) {
+            assert!(!again.is_due(now));
+            now += wait;
+            assert!(again.is_due(now));
+            waits.push(wait.as_secs());
+            again = again.later(now);
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16]);
+        assert_eq!(again, Again::default());
+        // A look that is late does not bring the next one closer.
+        let late = Again::begin(start).later(start + Duration::from_secs(10));
+        assert_eq!(
+            late.due_in(start + Duration::from_secs(10)),
+            Some(Duration::from_secs(2))
+        );
+    }
+
+    #[test]
+    fn worker_looks_in_a_moment_and_twice_at_least_after_a_device_linked() {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        // No look was due: two looks, after 1 and 3 seconds.
+        let again = Again::default().hurry(start);
+        assert_eq!(again.due_in(start), Some(second));
+        let again = again.later(start + second);
+        assert_eq!(again.due_in(start + second), Some(2 * second));
+        assert_eq!(again.later(start + 3 * second), Again::default());
+
+        // Looks that were due later come earlier, and none is lost.
+        let waiting = Again::begin(start).later(start).later(start).later(start);
+        assert_eq!(waiting.due_in(start), Some(8 * second));
+        let hurried = waiting.hurry(start);
+        assert_eq!(hurried.due_in(start), Some(second));
+        assert_eq!(hurried.later(start).later(start), Again::default());
+        let all = Again::begin(start).hurry(start + second);
+        assert_eq!(all, Again::begin(start + second));
     }
 
     #[test]

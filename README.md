@@ -66,7 +66,7 @@ On Linux, a udev rule gives the logged-in user access to the device, and a scrip
 
 Chrylux finds the connected devices with lighting and opens the first one. Choosing an effect or a key color puts Chrylux in control of the lighting, and "Hand back to the device" ends that.
 
-A keyboard that goes from its receiver to its cable, or back, is found again without a click.
+A keyboard that goes from its receiver to its cable, or back, is found again without a click, and so is a wireless keyboard that was asleep when Chrylux looked for devices and wakes up with a key.
 
 The list of devices shows the connected ones and, as not connected, every device that has saved lighting or profiles. "Select" opens another connected device, and "Remove" gives up what is saved for one that is not connected.
 
